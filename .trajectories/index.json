@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "lastUpdated": "2026-07-30T12:51:42.275Z",
+  "lastUpdated": "2026-10-04T16:07:55.245Z",
   "trajectories": {
     "traj_4pvrlmqfnzng": {
       "title": "Review PR #278 in AgentWorkforce/relayfile",
@@ -183,6 +183,300 @@
       "startedAt": "2026-07-30T12:46:12.964Z",
       "completedAt": "2026-07-30T12:51:42.114Z",
       "path": "/Users/will/Projects/AgentWorkforce/relayfile-wt-379-b/.trajectories/completed/2026-07/traj_fksma6kiqy93.json"
+    },
+    "traj_1pmb0dufncg0": {
+      "title": "Replace delegated credential shell-out with direct SDK mint",
+      "status": "completed",
+      "startedAt": "2026-08-15T21:38:24.295Z",
+      "completedAt": "2026-08-15T21:42:38.104Z",
+      "path": ".trajectories/completed/2026-08/traj_1pmb0dufncg0.json"
+    },
+    "traj_2ng1fbz1wsxb": {
+      "title": "Address final Relayfile self-serve onboarding review feedback and merge",
+      "status": "completed",
+      "startedAt": "2026-08-23T14:42:40.801Z",
+      "completedAt": "2026-08-23T14:45:33.103Z",
+      "path": ".trajectories/completed/2026-08/traj_2ng1fbz1wsxb.json"
+    },
+    "traj_7n063n1f3wai": {
+      "title": "Fix TypeScript SDK write-attempt read-cache invalidation",
+      "status": "completed",
+      "startedAt": "2026-08-27T20:19:59.085Z",
+      "completedAt": "2026-08-27T20:20:27.355Z",
+      "path": ".trajectories/completed/2026-08/traj_7n063n1f3wai.json"
+    },
+    "traj_7745k45nt2wr": {
+      "title": "Repair PR #477 resumable exit classification",
+      "status": "completed",
+      "startedAt": "2026-09-08T16:34:03.552Z",
+      "completedAt": "2026-09-08T16:42:13.645Z",
+      "path": ".trajectories/completed/2026-09/traj_7745k45nt2wr.json"
+    },
+    "traj_05hwkc0aqw57": {
+      "title": "Address PR 477 shutdown races from current reviews",
+      "status": "completed",
+      "startedAt": "2026-09-08T17:26:03.157Z",
+      "completedAt": "2026-09-08T17:30:16.592Z",
+      "path": ".trajectories/completed/2026-09/traj_05hwkc0aqw57.json"
+    },
+    "traj_vi6hsxq2kfs9": {
+      "title": "Make Relayfile PR 477 shutdown retry regression deterministic",
+      "status": "completed",
+      "startedAt": "2026-09-08T19:13:47.472Z",
+      "completedAt": "2026-09-08T19:14:19.279Z",
+      "path": ".trajectories/completed/2026-09/traj_vi6hsxq2kfs9.json"
+    },
+    "traj_y5d5akywgn83": {
+      "title": "Historical decisions from an earlier relayfile#478 repair branch",
+      "status": "completed",
+      "startedAt": "2026-09-08T16:19:00.597Z",
+      "completedAt": "2026-09-08T16:25:59.738Z",
+      "path": ".trajectories/completed/2026-09/traj_y5d5akywgn83.json"
+    },
+    "traj_rfzd9eqgrwev": {
+      "title": "Historical decisions on action pinning and dispatch input handling",
+      "status": "completed",
+      "startedAt": "2026-09-08T16:39:17.422Z",
+      "completedAt": "2026-09-08T16:39:46.883Z",
+      "path": ".trajectories/completed/2026-09/traj_rfzd9eqgrwev.json"
+    },
+    "traj_2mzsi08gw9ht": {
+      "title": "Historical decision record for release snapshot review blockers",
+      "status": "completed",
+      "startedAt": "2026-09-08T16:49:16.555Z",
+      "completedAt": "2026-09-08T16:56:07.870Z",
+      "path": ".trajectories/completed/2026-09/traj_2mzsi08gw9ht.json"
+    },
+    "traj_9ecscwloe7cl": {
+      "title": "Historical review record for Relayfile release snapshot 1f049cdd",
+      "status": "completed",
+      "startedAt": "2026-09-08T17:04:02.501Z",
+      "completedAt": "2026-09-08T17:09:06.028Z",
+      "path": ".trajectories/completed/2026-09/traj_9ecscwloe7cl.json"
+    },
+    "traj_gar68vc7e6r8": {
+      "title": "Historical self-report about release snapshot safeguards",
+      "status": "completed",
+      "startedAt": "2026-09-08T19:22:07.834Z",
+      "completedAt": "2026-09-08T19:22:28.321Z",
+      "path": ".trajectories/completed/2026-09/traj_gar68vc7e6r8.json"
+    },
+    "traj_thvemykn51bx": {
+      "title": "Historical decisions on release digest and provenance binding",
+      "status": "completed",
+      "startedAt": "2026-09-08T19:48:31.181Z",
+      "completedAt": "2026-09-08T19:48:41.454Z",
+      "path": ".trajectories/completed/2026-09/traj_thvemykn51bx.json"
+    },
+    "traj_qtxkeaa5cphq": {
+      "title": "Repair ACL pathless provider deletion reconciliation",
+      "status": "completed",
+      "startedAt": "2026-09-08T15:41:42.556Z",
+      "completedAt": "2026-09-08T15:47:16.049Z",
+      "path": ".trajectories/completed/2026-09/traj_qtxkeaa5cphq.json"
+    },
+    "traj_l5ctfmv1nb5j": {
+      "title": "Repair ACL-safe provider upserts and healthy realtime reconciliation",
+      "status": "completed",
+      "startedAt": "2026-09-08T18:05:42.152Z",
+      "completedAt": "2026-09-08T18:12:02.896Z",
+      "path": "/private/tmp/relayfile-acl423-fix-0908/.trajectories/completed/2026-09/traj_l5ctfmv1nb5j.json"
+    },
+    "traj_f5e9ezrw8o6g": {
+      "title": "Fail closed on ambiguous provider-object pathless upserts",
+      "status": "completed",
+      "startedAt": "2026-09-08T18:17:10.022Z",
+      "completedAt": "2026-09-08T18:17:10.768Z",
+      "path": "/private/tmp/relayfile-acl423-fix-0908/.trajectories/completed/2026-09/traj_f5e9ezrw8o6g.json"
+    },
+    "traj_jcnfpte7ncnb": {
+      "title": "Fix PR 477 shutdown regression unhandled rejection ordering",
+      "status": "completed",
+      "startedAt": "2026-09-08T19:52:36.316Z",
+      "completedAt": "2026-09-08T19:52:45.712Z",
+      "path": ".trajectories/completed/2026-09/traj_jcnfpte7ncnb.json"
+    },
+    "traj_i42n2cyvnl75": {
+      "title": "Fix PR 477 resumable readiness timeout contract",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:05:48.457Z",
+      "completedAt": "2026-09-08T20:12:17.950Z",
+      "path": ".trajectories/completed/2026-09/traj_i42n2cyvnl75.json"
+    },
+    "traj_9i36a7py61ph": {
+      "title": "Historical decisions on release tag and attestation safeguards",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:03:36.554Z",
+      "completedAt": "2026-09-08T20:13:37.765Z",
+      "path": ".trajectories/completed/2026-09/traj_9i36a7py61ph.json"
+    },
+    "traj_dyetw0ajjit2": {
+      "title": "Historical session report for PR #479 repair decisions at aa6248c",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:24:35.669Z",
+      "completedAt": "2026-09-08T20:28:02.969Z",
+      "path": ".trajectories/completed/2026-09/traj_dyetw0ajjit2.json"
+    },
+    "traj_3r6zk2fhua5h": {
+      "title": "Historical decision record for optional npm digest validation",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:37:56.999Z",
+      "completedAt": "2026-09-08T20:39:34.044Z",
+      "path": ".trajectories/completed/2026-09/traj_3r6zk2fhua5h.json"
+    },
+    "traj_y0ud3lb6tkt0": {
+      "title": "Historical decisions on release entrypoints and registry retries",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:45:57.250Z",
+      "completedAt": "2026-09-08T20:50:19.439Z",
+      "path": ".trajectories/completed/2026-09/traj_y0ud3lb6tkt0.json"
+    },
+    "traj_ku42xm2erukv": {
+      "title": "Historical PR #479 repair decision record through 601d162c",
+      "status": "completed",
+      "startedAt": "2026-09-08T20:53:38.056Z",
+      "completedAt": "2026-09-08T23:26:25.667Z",
+      "path": ".trajectories/completed/2026-09/traj_ku42xm2erukv.json"
+    },
+    "traj_jm05ulo6q9n9": {
+      "title": "Historical decisions on cryptographic release-baseline provenance",
+      "status": "completed",
+      "startedAt": "2026-09-08T18:34:14.911Z",
+      "completedAt": "2026-09-08T18:35:41.168Z",
+      "path": ".trajectories/completed/2026-09/traj_jm05ulo6q9n9.json"
+    },
+    "traj_xnlvfueuuj35": {
+      "title": "Historical decisions on release digest and package-set validation",
+      "status": "completed",
+      "startedAt": "2026-09-08T18:56:21.883Z",
+      "completedAt": "2026-09-08T18:56:55.631Z",
+      "path": ".trajectories/completed/2026-09/traj_xnlvfueuuj35.json"
+    },
+    "traj_4ntwa9vayb9p": {
+      "title": "Repair PR #479 pre-publish integrity validation",
+      "status": "completed",
+      "startedAt": "2026-09-09T00:55:35.562Z",
+      "completedAt": "2026-09-09T00:58:28.631Z",
+      "path": ".trajectories/completed/2026-09/traj_4ntwa9vayb9p.json"
+    },
+    "traj_exs0cxg89t7s": {
+      "title": "Address final hosted review findings for release snapshot",
+      "status": "completed",
+      "startedAt": "2026-09-09T01:15:54.392Z",
+      "completedAt": "2026-09-09T01:16:16.495Z",
+      "path": ".trajectories/completed/2026-09/traj_exs0cxg89t7s.json"
+    },
+    "traj_xq9s9vigbhum": {
+      "title": "Fix relayfile SDK package version resolution in compiled Bun binaries",
+      "status": "completed",
+      "startedAt": "2026-09-09T22:35:53.204Z",
+      "completedAt": "2026-09-09T22:38:01.543Z",
+      "path": ".trajectories/completed/2026-09/traj_xq9s9vigbhum.json"
+    },
+    "traj_jcnhoywu08ve": {
+      "title": "Expose @relayfile/sdk/relay-cli CLI surface for agent-relay file",
+      "status": "completed",
+      "startedAt": "2026-09-17T21:00:11.799Z",
+      "completedAt": "2026-09-17T21:27:43.737Z",
+      "path": "/home/khaliqgant/Projects/AgentWorkforce/relayfile/.trajectories/completed/2026-09/traj_jcnhoywu08ve.json"
+    },
+    "traj_r0q3qwvib91g": {
+      "title": "Ship relayfile-cli as per-platform npm packages so agent-relay file resolves a binary on a clean install",
+      "status": "completed",
+      "startedAt": "2026-09-17T22:41:57.895Z",
+      "completedAt": "2026-09-17T22:42:19.937Z",
+      "path": "/home/khaliqgant/Projects/AgentWorkforce/relayfile/.trajectories/completed/2026-09/traj_r0q3qwvib91g.json"
+    },
+    "traj_brbbw28655f0": {
+      "title": "Fix Bugbot findings on PR #507 relay-cli surface",
+      "status": "completed",
+      "startedAt": "2026-09-17T23:29:02.805Z",
+      "completedAt": "2026-09-17T23:32:47.819Z",
+      "path": "/home/khaliqgant/Projects/AgentWorkforce/relayfile/.trajectories/completed/2026-09/traj_brbbw28655f0.json"
+    },
+    "traj_3lyio30tipf8": {
+      "title": "Fix four Devin findings on relayfile PR #507 (CLI surface)",
+      "status": "completed",
+      "startedAt": "2026-09-18T06:29:04.757Z",
+      "completedAt": "2026-09-18T06:29:37.710Z",
+      "path": "/home/khaliqgant/Projects/AgentWorkforce/relayfile/.trajectories/completed/2026-09/traj_3lyio30tipf8.json"
+    },
+    "traj_p2o6b2q8epj1": {
+      "title": "PR #507 round-3 bugbot: supervisor install detach flags + go-run build path races",
+      "status": "completed",
+      "startedAt": "2026-09-18T13:58:18.225Z",
+      "completedAt": "2026-09-18T14:07:19.346Z",
+      "path": "/home/khaliqgant/Projects/AgentWorkforce/relayfile/.trajectories/completed/2026-09/traj_p2o6b2q8epj1.json"
+    },
+    "traj_6qsrb702mx1s": {
+      "title": "Implement content-hash client cache and jittered Retry-After handling",
+      "status": "completed",
+      "startedAt": "2026-09-27T19:55:27.193Z",
+      "completedAt": "2026-09-27T20:01:45.765Z",
+      "path": "/home/daytona/.relayflow-v2-supervisor/durable/repository/.trajectories/completed/2026-09/traj_6qsrb702mx1s.json"
+    },
+    "traj_0d21k8ac1mdg": {
+      "title": "Repair SDK/mount cache and retry changes from branch check failures",
+      "status": "completed",
+      "startedAt": "2026-09-27T20:02:30.999Z",
+      "completedAt": "2026-09-27T20:11:31.271Z",
+      "path": "/home/daytona/.relayflow-v2-supervisor/durable/repository/.trajectories/completed/2026-09/traj_0d21k8ac1mdg.json"
+    },
+    "traj_60dloiqfxbjn": {
+      "title": "Implement backend-neutral Relayfile conformance and E2E suite",
+      "status": "completed",
+      "startedAt": "2026-10-03T06:34:33.099Z",
+      "completedAt": "2026-10-03T08:19:07.562Z",
+      "path": ".trajectories/completed/2026-10/traj_60dloiqfxbjn.json"
+    },
+    "traj_2e49zhqkzvs6": {
+      "title": "Measure and accelerate Relayfile mount bulk bootstrap",
+      "status": "completed",
+      "startedAt": "2026-10-03T06:25:41.952Z",
+      "completedAt": "2026-10-03T07:25:09.723Z",
+      "path": ".trajectories/completed/2026-10/traj_2e49zhqkzvs6.json"
+    },
+    "traj_ys8v0ia099wi": {
+      "title": "Harden descending clone cursor pagination",
+      "status": "completed",
+      "startedAt": "2026-10-03T07:31:30.162Z",
+      "completedAt": "2026-10-03T07:33:18.387Z",
+      "path": ".trajectories/completed/2026-10/traj_ys8v0ia099wi.json"
+    },
+    "traj_teattd4y6wmc": {
+      "title": "Close PR #523 raised conformance evidence gates F1-F7",
+      "status": "completed",
+      "startedAt": "2026-10-03T15:30:50.703Z",
+      "completedAt": "2026-10-03T16:08:06.028Z",
+      "path": ".trajectories/completed/2026-10/traj_teattd4y6wmc.json"
+    },
+    "traj_1p4an8ifdgfv": {
+      "title": "Use retained GitHub source archive for verified mount bootstrap",
+      "status": "completed",
+      "startedAt": "2026-10-03T15:42:22.196Z",
+      "completedAt": "2026-10-03T16:08:45.325Z",
+      "path": ".trajectories/completed/2026-10/traj_1p4an8ifdgfv.json"
+    },
+    "traj_t8ngcsdcvvc7": {
+      "title": "Prove bootstrap-complete full re-pull preserves snapshot files after agent edit",
+      "status": "completed",
+      "startedAt": "2026-10-04T15:50:26.132Z",
+      "completedAt": "2026-10-04T16:07:54.908Z",
+      "path": ".trajectories/completed/2026-10/traj_t8ngcsdcvvc7.json"
+    },
+    "traj_0qdrmrp6ijnu": {
+      "title": "Repair upstream event cursor checkpoint validation",
+      "status": "completed",
+      "startedAt": "2026-10-04T08:43:18.694Z",
+      "completedAt": "2026-10-04T08:43:23.917Z",
+      "path": ".trajectories/completed/2026-10/traj_0qdrmrp6ijnu.json"
+    },
+    "traj_36h89bsoig5x": {
+      "title": "Accept upstream event cursors in mountsync checkpoints",
+      "status": "completed",
+      "startedAt": "2026-10-04T08:46:27.242Z",
+      "completedAt": "2026-10-04T08:50:31.407Z",
+      "path": ".trajectories/completed/2026-10/traj_36h89bsoig5x.json"
     }
   }
 }

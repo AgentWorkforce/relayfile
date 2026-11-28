@@ -40,6 +40,8 @@ export interface TreeResponse {
   path: string;
   entries: TreeEntry[];
   nextCursor: string | null;
+  /** Total caller-visible files below `path`, before pagination. */
+  totalFiles?: number;
 }
 
 export interface FileSemantics {
@@ -63,9 +65,11 @@ export interface ContentIdentity {
 }
 
 export interface RelayFileReadCacheOptions {
-  /** Cache TTL in ms. Default: 5000. */
+  /** Maximum decoded content bytes retained by the content-addressed LRU. Default: 32 MiB. */
+  maxBytes?: number;
+  /** @deprecated Content-hash entries are revalidated on every read. */
   ttlMs?: number;
-  /** Max cached entries before LRU eviction. Default: 500. */
+  /** @deprecated Eviction is byte-capped; use maxBytes. */
   maxEntries?: number;
 }
 
@@ -74,6 +78,8 @@ export interface FileReadResponse {
   revision: string;
   contentType: string;
   content: string;
+  /** SHA-256 content identity returned by Relayfile. */
+  contentHash?: string;
   encoding?: "utf-8" | "base64";
   provider?: string;
   providerObjectId?: string;
@@ -138,6 +144,152 @@ export interface BulkWriteResponse {
   correlationId: string;
 }
 
+export interface CheckpointSeal {
+  sealId: string;
+  sealToken?: string;
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  digest: string;
+  workspaceRevision: string;
+  eventCursor: string;
+  issuedAt: string;
+  expiresAt: string;
+  consumedAt?: string;
+}
+
+export type CheckpointSealOwnershipStatus =
+  | "unconsumed"
+  | "consumed"
+  | "released"
+  | "source-resumed";
+
+export interface CheckpointSealRetentionRecord {
+  sealId: string;
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  ownershipStatus: CheckpointSealOwnershipStatus;
+  issuedAt: string;
+  expiresAt: string;
+  consumedAt?: string;
+  handbackReleasedAt?: string;
+  sourceResumedAt?: string;
+  adminReconciledAt?: string;
+}
+
+export interface CheckpointSealRetentionSummary {
+  generatedAt: string;
+  unresumedTotal: number;
+  unresumedByWorkspace: Record<string, number>;
+  records: CheckpointSealRetentionRecord[];
+}
+
+export interface GetAdminCheckpointSealRetentionOptions {
+  workspaceId?: string;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ReconcileAdminCheckpointSealSourceInput {
+  sealId: string;
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  expectedOwnershipStatus: "unconsumed" | "released";
+  reconciliationIdempotencyKey: string;
+  confirmSourceReady: true;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ConsumedCheckpointSeal extends Omit<CheckpointSeal, "sealToken" | "consumedAt"> {
+  sealToken?: never;
+  consumedAt: string;
+}
+
+export interface IssueCheckpointSealInput {
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  expectedDigest: string;
+  /** Stable per-attempt key. Response-loss retries rotate the lost bearer safely. */
+  issuanceIdempotencyKey: string;
+  ttlSeconds?: number;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ConsumeCheckpointSealInput {
+  workspaceId: string;
+  sealToken: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  consumerIdempotencyKey: string;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface RecoverConsumedCheckpointSealInput {
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  consumerIdempotencyKey: string;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface VerifyCheckpointSealInput {
+  workspaceId: string;
+  receipt: ConsumedCheckpointSeal;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface CheckpointSealOwnership {
+  sealId: string;
+  workspaceId: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  status: "prepared" | "released" | "source-resumed";
+  digest: string;
+  workspaceRevision: string;
+  eventCursor: string;
+  consumedAt?: string;
+  preparedAt?: string;
+  releasedAt?: string;
+  sourceResumedAt?: string;
+}
+
+export interface HandbackCheckpointSealInput {
+  workspaceId: string;
+  phase: "prepare" | "commit";
+  receipt: ConsumedCheckpointSeal;
+  consumerIdempotencyKey: string;
+  handbackIdempotencyKey: string;
+  expectedDigest: string;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ResumeCheckpointSealInput {
+  workspaceId: string;
+  sealToken: string;
+  root: string;
+  sessionId: string;
+  generation: number;
+  resumeIdempotencyKey: string;
+  correlationId?: string;
+  signal?: AbortSignal;
+}
+
 export interface FileQueryItem {
   path: string;
   revision: string;
@@ -180,6 +332,7 @@ export type FilesystemEventType =
   | "sync.ignored"
   | "sync.suppressed"
   | "sync.stale"
+  | "sync.reconcile"
   | "writeback.failed"
   | "writeback.succeeded";
 
@@ -340,6 +493,22 @@ export interface LayoutManifest {
 export interface SubscribeOptions {
   coalesce?: "none" | "fire-once";
   coalesceMs?: number;
+  /**
+   * Narrow the server-side event stream to one or more path scopes.
+   *
+   * A **wildcard-free** entry is a DIRECTORY SUBTREE scope: `"/ramp/transactions"`
+   * matches that path AND everything under it. A bare path is NOT treated as an
+   * exact-file match — Relayfile creates descendants under file-looking paths
+   * (e.g. `/linear/issues/ENG-1.json/replies/draft.json`), so a wildcard-free
+   * scope always means "this directory and its subtree".
+   *
+   * To scope to something more precise, pass an explicit glob: a trailing `**`
+   * (`"/ramp/transactions/**"`) for a subtree, or per-segment `*` wildcards
+   * (`"/github/repos/acme/api/pulls/*"`); these are honored verbatim. For an
+   * exact single file, pass that exact path as a glob in the first `subscribe`
+   * argument (`subscribe(globs, ...)`, e.g. `["/linear/issues/ENG-1.json"]`) —
+   * the `globs` list is matched exactly unless it contains a `*`/`**` wildcard.
+   */
   pathScope?: string[];
   from?: "now" | "legacy";
   cursor?: string;

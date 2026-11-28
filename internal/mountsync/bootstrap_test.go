@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -43,6 +45,30 @@ type bootstrapClient struct {
 	readFileCalls atomic.Int64
 	activeReads   atomic.Int64
 	maxActiveRead atomic.Int64
+}
+
+type invalidCursorBootstrapClient struct {
+	*bootstrapClient
+	mu                  sync.Mutex
+	cursors             []string
+	rejectEveryNonEmpty bool
+	failFirstFresh      bool
+}
+
+func (c *invalidCursorBootstrapClient) ListTree(ctx context.Context, workspaceID, path string, depth int, cursor string) (TreeResponse, error) {
+	c.mu.Lock()
+	c.cursors = append(c.cursors, cursor)
+	if cursor != "" && (c.rejectEveryNonEmpty || strings.HasPrefix(cursor, "tc2.") || strings.HasPrefix(cursor, "/")) {
+		c.mu.Unlock()
+		return TreeResponse{}, &HTTPError{StatusCode: http.StatusBadRequest, Code: "bad_request", Message: "invalid tree cursor"}
+	}
+	if cursor == "" && c.failFirstFresh {
+		c.failFirstFresh = false
+		c.mu.Unlock()
+		return TreeResponse{}, &HTTPError{StatusCode: http.StatusServiceUnavailable, Code: "unavailable", Message: "retry"}
+	}
+	c.mu.Unlock()
+	return c.bootstrapClient.ListTree(ctx, workspaceID, path, depth, cursor)
 }
 
 func newBootstrapClient(fileCount, pageSize int) *bootstrapClient {
@@ -111,7 +137,7 @@ func (c *bootstrapClient) ListTree(ctx context.Context, workspaceID, path string
 		f := c.files[p]
 		entries = append(entries, TreeEntry{Path: p, Type: "file", Revision: f.Revision, ContentHash: f.ContentHash})
 	}
-	resp := TreeResponse{Path: normalizeRemotePath(path), Entries: entries}
+	resp := TreeResponse{Path: normalizeRemotePath(path), Entries: entries, TotalFiles: len(paths)}
 	if end < len(paths) {
 		next := paths[end-1]
 		resp.NextCursor = &next
@@ -625,6 +651,158 @@ func TestBootstrapResumesFromPersistedCursor(t *testing.T) {
 	}
 }
 
+func TestBootstrapInvalidPersistedCursorClearsCheckpointAndRestartsSafely(t *testing.T) {
+	base := newBootstrapClient(2, 2)
+	client := &invalidCursorBootstrapClient{
+		bootstrapClient: base,
+		failFirstFresh:  true,
+	}
+	localDir := t.TempDir()
+	staleLocal := filepath.Join(localDir, "stale-local.txt")
+	if err := os.WriteFile(staleLocal, []byte("preserve me"), 0o644); err != nil {
+		t.Fatalf("write stale local file: %v", err)
+	}
+	s := newBootstrapSyncer(t, client, localDir, SyncerOptions{RootCtx: context.Background()})
+	s.loaded = true
+	s.state = mountState{
+		Files: map[string]trackedFile{
+			"/stale-local.txt": {Revision: "rev_stale", Hash: hashString("preserve me")},
+		},
+		BootstrapDirectories: []string{"/"},
+		BootstrapCursor:      "tc2.persisted-cursor",
+		BootstrapPageOffset:  17,
+		BootstrapFilesSynced: 17,
+	}
+
+	err := s.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{})
+	var unavailable *HTTPError
+	if !errors.As(err, &unavailable) || unavailable.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("first traversal error = %v, want 503", err)
+	}
+	st := loadPersistedState(t, localDir)
+	if st.BootstrapCursor != "" || st.BootstrapPageOffset != 0 {
+		t.Fatalf("recovered checkpoint = cursor %q offset %d, want cleared", st.BootstrapCursor, st.BootstrapPageOffset)
+	}
+	if _, err := os.Stat(staleLocal); err != nil {
+		t.Fatalf("cursor recovery failure deleted local state: %v", err)
+	}
+
+	if err := s.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("fresh traversal after cursor recovery: %v", err)
+	}
+	if _, err := os.Stat(staleLocal); err != nil {
+		t.Fatalf("recovered traversal performed unsafe snapshot delete: %v", err)
+	}
+	for remotePath := range base.files {
+		localPath, err := s.remoteToLocalPath(remotePath)
+		if err != nil {
+			t.Fatalf("map %s: %v", remotePath, err)
+		}
+		if _, err := os.Stat(localPath); err != nil {
+			t.Fatalf("recovered traversal did not materialize %s: %v", remotePath, err)
+		}
+	}
+	client.mu.Lock()
+	cursors := append([]string(nil), client.cursors...)
+	client.mu.Unlock()
+	if !reflect.DeepEqual(cursors, []string{"tc2.persisted-cursor", "", ""}) {
+		t.Fatalf("tree cursors = %#v, want invalid then fresh restart per traversal", cursors)
+	}
+}
+
+func TestCompleteGithubBootstrapInvalidCursorRestartsExactCountFromRoot(t *testing.T) {
+	base := newBootstrapClient(3, 3)
+	client := &invalidCursorBootstrapClient{bootstrapClient: base}
+	localDir := t.TempDir()
+	s := newBootstrapSyncer(t, client, localDir, SyncerOptions{RootCtx: context.Background()})
+	s.loaded = true
+	expected := 3
+	s.githubWorkingTree = &githubWorkingTreeMount{}
+	s.state = mountState{
+		Files:                          map[string]trackedFile{},
+		BootstrapDirectories:           []string{"/"},
+		BootstrapCursor:                "tc2.persisted-cursor",
+		BootstrapPageOffset:            2,
+		BootstrapFilesSynced:           2,
+		BootstrapStrictFilesSeen:       2,
+		BootstrapDirectoriesDiscovered: 1,
+		GithubWorkingTreeSourceProfile: "complete-v1",
+		GithubWorkingTreeFilesExpected: &expected,
+	}
+
+	if err := s.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("complete-v1 cursor recovery: %v", err)
+	}
+	if !s.state.BootstrapComplete {
+		t.Fatal("complete-v1 traversal did not complete after root restart")
+	}
+	if got := countLocalFiles(t, localDir); got != 3 {
+		t.Fatalf("materialized files = %d, want 3", got)
+	}
+	st := loadPersistedState(t, localDir)
+	if st.BootstrapCursor != "" || st.BootstrapPageOffset != 0 {
+		t.Fatalf("recovered checkpoint = cursor %q offset %d, want cleared", st.BootstrapCursor, st.BootstrapPageOffset)
+	}
+	client.mu.Lock()
+	cursors := append([]string(nil), client.cursors...)
+	client.mu.Unlock()
+	if !reflect.DeepEqual(cursors, []string{"tc2.persisted-cursor", ""}) {
+		t.Fatalf("tree cursors = %#v, want rejected cursor then root restart", cursors)
+	}
+}
+
+func TestBootstrapInvalidCursorRecoveryIsBoundedAndNeverPersistsRejectedCursor(t *testing.T) {
+	base := newBootstrapClient(2, 1)
+	client := &invalidCursorBootstrapClient{
+		bootstrapClient:     base,
+		rejectEveryNonEmpty: true,
+	}
+	localDir := t.TempDir()
+	s := newBootstrapSyncer(t, client, localDir, SyncerOptions{RootCtx: context.Background()})
+	s.loaded = true
+	s.state = mountState{
+		Files:                map[string]trackedFile{},
+		BootstrapDirectories: []string{"/"},
+		BootstrapCursor:      "tc2.persisted-cursor",
+		BootstrapPageOffset:  4,
+	}
+
+	err := s.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{})
+	if err == nil || !strings.Contains(err.Error(), "tree cursor recovery exhausted") {
+		t.Fatalf("bounded cursor recovery error = %v", err)
+	}
+	st := loadPersistedState(t, localDir)
+	if st.BootstrapCursor != "" || st.BootstrapPageOffset != 0 {
+		t.Fatalf("exhausted recovery persisted rejected cursor %q offset %d", st.BootstrapCursor, st.BootstrapPageOffset)
+	}
+	client.mu.Lock()
+	cursors := append([]string(nil), client.cursors...)
+	client.mu.Unlock()
+	if !reflect.DeepEqual(cursors, []string{"tc2.persisted-cursor", "", "/f/00000.txt"}) {
+		t.Fatalf("cursor recovery calls = %#v, want one bounded restart", cursors)
+	}
+}
+
+func TestInvalidTreeCursorErrorClassificationIsNarrow(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"tc3 server shape", &HTTPError{StatusCode: 400, Code: "bad_request", Message: "invalid tree cursor"}, true},
+		{"future explicit code", &HTTPError{StatusCode: 400, Code: "invalid_tree_cursor"}, true},
+		{"unrelated bad request", &HTTPError{StatusCode: 400, Code: "bad_request", Message: "invalid depth"}, false},
+		{"wrong status", &HTTPError{StatusCode: 403, Code: "invalid_tree_cursor"}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isInvalidTreeCursorError(tc.err); got != tc.want {
+				t.Fatalf("isInvalidTreeCursorError(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBootstrapConvergesOnFirstUnversionedObservation reproduces #360's
 // empty-revision bootstrap shape. A complete traversal with no remote
 // revision is still a legitimate first observation: it must not be counted as
@@ -731,6 +909,282 @@ func TestBootstrapStallCycleGuardPersistsAndFailsHard(t *testing.T) {
 	if st.LastError == nil || st.LastError.Kind != "bootstrap_stalled" || st.LastError.Code != "bootstrap_stall_cycle_limit" {
 		t.Fatalf("expected structured persisted bootstrap stall error, got %#v", st.LastError)
 	}
+	if !strings.Contains(st.LastError.Message, `path "/"`) || !strings.Contains(st.LastError.Message, "page cursor") {
+		t.Fatalf("stall error must identify the full directory/page checkpoint, got %q", st.LastError.Message)
+	}
+	pub := readPublicStateFile(t, localDir)
+	if pub.Status != "stalled" || pub.Bootstrap == nil || pub.Bootstrap.Phase != "stalled" {
+		t.Fatalf("hard stall must override bootstrapping health, got status=%q bootstrap=%+v", pub.Status, pub.Bootstrap)
+	}
+	if pub.Bootstrap.CurrentPath != "/" || pub.Bootstrap.FilesTotal != 30 || pub.Bootstrap.FilesSynced > pub.Bootstrap.FilesTotal {
+		t.Fatalf("unexpected actionable stalled bootstrap progress: %+v", pub.Bootstrap)
+	}
+
+	// A supervisor restart must not spend another request at a checkpoint that
+	// already exhausted the configured limit. The private cursor/directory
+	// checkpoint remains intact and raising the limit deliberately re-arms it.
+	callsBeforeRestart := client.listTreeCalls.Load()
+	s = newBootstrapSyncer(t, client, localDir, opts)
+	err = s.Reconcile(context.Background())
+	if !errors.As(err, &stalled) {
+		t.Fatalf("expected persisted terminal stall after restart, got %v", err)
+	}
+	if got := client.listTreeCalls.Load(); got != callsBeforeRestart {
+		t.Fatalf("terminal restart made %d new tree requests, want 0", got-callsBeforeRestart)
+	}
+}
+
+func TestBootstrapDirectoryTraversalLimitFailsLoudlyAndPersistsPath(t *testing.T) {
+	client := &hierarchicalTreeClient{fakeClient: &fakeClient{files: map[string]RemoteFile{
+		"/a/one/two/three/file.md": {Path: "/a/one/two/three/file.md", Revision: "rev_a", Content: "a"},
+		"/b/one/two/three/file.md": {Path: "/b/one/two/three/file.md", Revision: "rev_b", Content: "b"},
+	}}}
+	localDir := t.TempDir()
+	s, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:             "ws_directory_limit",
+		RemoteRoot:              "/",
+		LocalRoot:               localDir,
+		RootCtx:                 context.Background(),
+		BootstrapMaxDirectories: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer: %v", err)
+	}
+
+	err = s.Reconcile(context.Background())
+	var limitErr *BootstrapTraversalLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("expected terminal directory traversal limit, got %v", err)
+	}
+	if limitErr.Path != "/b/one/two" || limitErr.DirectoriesDiscovered != 2 || limitErr.Limit != 2 {
+		t.Fatalf("unexpected traversal limit detail: %#v", limitErr)
+	}
+	st := loadPersistedState(t, localDir)
+	if st.LastError == nil || st.LastError.Kind != "bootstrap_stalled" || st.LastError.Code != "bootstrap_traversal_limit" {
+		t.Fatalf("expected persisted traversal-limit status, got %#v", st.LastError)
+	}
+	pub := readPublicStateFile(t, localDir)
+	if pub.Status != "stalled" || pub.Bootstrap == nil || pub.Bootstrap.CurrentPath != "/b/one/two" {
+		t.Fatalf("traversal limit must expose the blocked path, got status=%q bootstrap=%+v", pub.Status, pub.Bootstrap)
+	}
+
+	callsBeforeRestart := len(client.calls)
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:             "ws_directory_limit",
+		RemoteRoot:              "/",
+		LocalRoot:               localDir,
+		RootCtx:                 context.Background(),
+		BootstrapMaxDirectories: 2,
+	})
+	if err != nil {
+		t.Fatalf("restart NewSyncer: %v", err)
+	}
+	if err := restarted.Reconcile(context.Background()); !errors.As(err, &limitErr) {
+		t.Fatalf("expected persisted traversal limit on restart, got %v", err)
+	}
+	if len(client.calls) != callsBeforeRestart {
+		t.Fatalf("terminal traversal-limit restart issued %d new tree calls", len(client.calls)-callsBeforeRestart)
+	}
+
+	// Raising the bound after operator inspection re-arms the same persisted
+	// directory checkpoint; no bootstrap state is discarded.
+	rearmed, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:             "ws_directory_limit",
+		RemoteRoot:              "/",
+		LocalRoot:               localDir,
+		RootCtx:                 context.Background(),
+		BootstrapMaxDirectories: 3,
+	})
+	if err != nil {
+		t.Fatalf("rearm NewSyncer: %v", err)
+	}
+	if err := rearmed.Reconcile(context.Background()); err != nil {
+		t.Fatalf("raised traversal bound did not resume saved checkpoint: %v", err)
+	}
+	if st := loadPersistedState(t, localDir); !st.BootstrapComplete {
+		t.Fatalf("re-armed traversal did not complete: %#v", st)
+	}
+}
+
+// TestResumedBootstrapAboveMaxDirectoriesFailsWithoutListTree covers a
+// checkpoint that already sits at/over BootstrapMaxDirectories when a
+// traversal resumes (e.g. an operator lowered the limit, or the frontier was
+// persisted by a build predating this guard). The in-loop guard only fires
+// on a NEWLY discovered directory, so without an up-front check this
+// oversized, already-blocked frontier would issue a live ListTree request
+// every cycle instead of failing immediately as a terminal error.
+func TestResumedBootstrapAboveMaxDirectoriesFailsWithoutListTree(t *testing.T) {
+	client := &hierarchicalTreeClient{fakeClient: &fakeClient{files: map[string]RemoteFile{
+		"/a/file.md": {Path: "/a/file.md", Revision: "rev_a", Content: "a"},
+	}}}
+	localDir := t.TempDir()
+	stateFile := filepath.Join(localDir, ".relayfile-mount-state.json")
+	if err := writeMountState(stateFile, mountState{
+		Files:                          map[string]trackedFile{},
+		BootstrapComplete:              false,
+		BootstrapDirectories:           []string{"/a", "/b", "/c"},
+		BootstrapCursor:                "",
+		BootstrapPageOffset:            0,
+		BootstrapDirectoriesDiscovered: 3,
+		BootstrapStartedAt:             "2026-08-01T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	s, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:             "ws_resumed_over_limit",
+		RemoteRoot:              "/",
+		LocalRoot:               localDir,
+		RootCtx:                 context.Background(),
+		BootstrapMaxDirectories: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer: %v", err)
+	}
+
+	err = s.Reconcile(context.Background())
+	var limitErr *BootstrapTraversalLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("expected terminal directory traversal limit on resume, got %v", err)
+	}
+	if limitErr.Path != "/a" || limitErr.DirectoriesDiscovered != 3 || limitErr.Limit != 2 {
+		t.Fatalf("unexpected traversal limit detail: %#v", limitErr)
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("an already-over-limit resumed frontier issued %d ListTree calls, want 0", len(client.calls))
+	}
+	st := loadPersistedState(t, localDir)
+	if st.LastError == nil || st.LastError.Code != "bootstrap_traversal_limit" {
+		t.Fatalf("expected persisted traversal-limit status, got %#v", st.LastError)
+	}
+}
+
+// TestWriteOnlyMountBypassesPersistedBootstrapTerminalError covers a mount
+// reconfigured write-only after a prior read-side bootstrap terminally
+// stalled. Write-only mounts never run the read-side traversal (they call
+// markBootstrapComplete unconditionally), so the persisted terminal error
+// must not permanently block them.
+func TestWriteOnlyMountBypassesPersistedBootstrapTerminalError(t *testing.T) {
+	localDir := t.TempDir()
+	stateFile := filepath.Join(localDir, ".relayfile-mount-state.json")
+	if err := writeMountState(stateFile, mountState{
+		Files:                map[string]trackedFile{},
+		BootstrapComplete:    false,
+		BootstrapDirectories: []string{"/neon/advisors/by-project"},
+		BootstrapCursor:      "",
+		BootstrapPageOffset:  0,
+		BootstrapStallCycles: 2,
+		BootstrapStartedAt:   "2026-08-01T00:00:00Z",
+		LastError: &statusError{
+			Kind:    "bootstrap_stalled",
+			Code:    "bootstrap_stall_cycle_limit",
+			Message: "bootstrap stalled for 2 consecutive checkpoint-stable cycles",
+			At:      "2026-08-01T00:00:00Z",
+		},
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	client := &fakeClient{files: map[string]RemoteFile{}}
+	s, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_write_only_unblock",
+		RemoteRoot:  "/",
+		LocalRoot:   localDir,
+		RootCtx:     context.Background(),
+		SyncMode:    "write-only",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer: %v", err)
+	}
+
+	var stalled *BootstrapStalledError
+	if err := s.Reconcile(context.Background()); err != nil {
+		if errors.As(err, &stalled) {
+			t.Fatalf("write-only mount must not be blocked by a stale read-side bootstrap terminal error: %v", err)
+		}
+		t.Fatalf("unexpected Reconcile error: %v", err)
+	}
+	st := loadPersistedState(t, localDir)
+	if !st.BootstrapComplete {
+		t.Fatalf("write-only mount did not mark bootstrap complete: %#v", st)
+	}
+	if st.LastError != nil {
+		t.Fatalf("expected LastError cleared after a successful write-only cycle, got %#v", st.LastError)
+	}
+}
+
+// TestPersistedBootstrapTerminalErrorStillFlushesDueOutbox covers a mount
+// whose read-side bootstrap already hit its persisted terminal stall. Local
+// writes do not depend on the read-side traversal completing, so a pending,
+// due outbox record must still be dispatched on restart instead of queuing
+// indefinitely behind a wedge that may never clear without operator action.
+func TestPersistedBootstrapTerminalErrorStillFlushesDueOutbox(t *testing.T) {
+	localDir := t.TempDir()
+	stateFile := filepath.Join(localDir, ".relayfile-mount-state.json")
+	if err := writeMountState(stateFile, mountState{
+		Files:                map[string]trackedFile{},
+		BootstrapComplete:    false,
+		BootstrapDirectories: []string{"/neon/advisors/by-project"},
+		BootstrapStallCycles: 2,
+		BootstrapStartedAt:   "2026-08-01T00:00:00Z",
+		LastError: &statusError{
+			Kind:    "bootstrap_stalled",
+			Code:    "bootstrap_stall_cycle_limit",
+			Message: "bootstrap stalled for 2 consecutive checkpoint-stable cycles",
+			At:      "2026-08-01T00:00:00Z",
+		},
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	client := &fakeClient{files: map[string]RemoteFile{}}
+	s, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:          "ws_terminal_outbox_flush",
+		RemoteRoot:           "/",
+		LocalRoot:            localDir,
+		RootCtx:              context.Background(),
+		BootstrapStallCycles: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer: %v", err)
+	}
+
+	record := outboxRecord{
+		CommandID:     "cmd_due_during_stall",
+		WorkspaceID:   "ws_terminal_outbox_flush",
+		RemotePath:    "/a.md",
+		ContentType:   "text/markdown",
+		Content:       "hello",
+		Status:        outboxStatusPending,
+		FirstSeenAt:   time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano),
+		NextAttemptAt: time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal outbox record: %v", err)
+	}
+	if err := os.MkdirAll(s.outboxPendingDir(), 0o755); err != nil {
+		t.Fatalf("mkdir outbox pending dir: %v", err)
+	}
+	if err := os.WriteFile(s.pendingOutboxPath(record.CommandID), data, 0o644); err != nil {
+		t.Fatalf("write pending outbox record: %v", err)
+	}
+
+	var stalled *BootstrapStalledError
+	err = s.Reconcile(context.Background())
+	if !errors.As(err, &stalled) {
+		t.Fatalf("expected the persisted bootstrap terminal error to still surface, got %v", err)
+	}
+	if client.bulkWriteCalls != 1 {
+		t.Fatalf("expected the due outbox record to be dispatched despite the terminal bootstrap stall, got %d bulk write calls", client.bulkWriteCalls)
+	}
+	if pending := readPendingOutboxRecordsForTest(t, localDir); len(pending) != 0 {
+		t.Fatalf("expected pending outbox drained after dispatch, got %+v", pending)
+	}
+	acked := readOutboxRecordsInDirForTest(t, filepath.Join(localDir, ".relay", "outbox", "acked"))
+	if len(acked) != 1 || acked[0].CommandID != record.CommandID {
+		t.Fatalf("expected acked outbox record for %s, got %+v", record.CommandID, acked)
+	}
 }
 
 func TestBootstrapStallCycleGuardIgnoresCanceledContext(t *testing.T) {
@@ -828,6 +1282,24 @@ func TestBootstrapStallCycleLimitUsesOptionThenEnvThenDefault(t *testing.T) {
 	t.Setenv("RELAYFILE_BOOTSTRAP_STALL_CYCLES", "not-a-number")
 	if got := newSyncer(t, SyncerOptions{}).bootstrapStallCycles; got != defaultBootstrapStallCycles {
 		t.Fatalf("invalid env bootstrap stall limit = %d, want default %d", got, defaultBootstrapStallCycles)
+	}
+}
+
+func TestBootstrapDirectoryLimitUsesOptionThenEnvThenDefault(t *testing.T) {
+	newSyncer := func(t *testing.T, opts SyncerOptions) *Syncer {
+		t.Helper()
+		return newBootstrapSyncer(t, newBootstrapClient(1, 1), t.TempDir(), opts)
+	}
+	t.Setenv("RELAYFILE_BOOTSTRAP_MAX_DIRECTORIES", "123")
+	if got := newSyncer(t, SyncerOptions{}).bootstrapMaxDirectories; got != 123 {
+		t.Fatalf("env bootstrap directory limit = %d, want 123", got)
+	}
+	if got := newSyncer(t, SyncerOptions{BootstrapMaxDirectories: 7}).bootstrapMaxDirectories; got != 7 {
+		t.Fatalf("explicit bootstrap directory limit = %d, want 7", got)
+	}
+	t.Setenv("RELAYFILE_BOOTSTRAP_MAX_DIRECTORIES", "invalid")
+	if got := newSyncer(t, SyncerOptions{}).bootstrapMaxDirectories; got != defaultBootstrapMaxDirectories {
+		t.Fatalf("invalid env bootstrap directory limit = %d, want default %d", got, defaultBootstrapMaxDirectories)
 	}
 }
 
@@ -1016,6 +1488,49 @@ func TestBootstrapStatusSurfacesPhase(t *testing.T) {
 	}
 	if pub.Status == "bootstrapping" {
 		t.Fatalf("expected status to leave bootstrapping after completion, got %q", pub.Status)
+	}
+}
+
+// TestBootstrapStatusDoesNotHideOutboxNeedsAttention: a long-running
+// bootstrap must not mask an already-actionable outbox state. Unlike a
+// routine "offline" retry (TestBootstrapStatusSurfacesPhase, intentionally
+// still masked by "bootstrapping"), writeback-needs-attention is a distinct
+// operator action and must remain the surfaced top-level status.
+func TestBootstrapStatusDoesNotHideOutboxNeedsAttention(t *testing.T) {
+	localDir := t.TempDir()
+	s := newBootstrapSyncer(t, &fakeClient{files: map[string]RemoteFile{}}, localDir, SyncerOptions{RootCtx: context.Background()})
+
+	record := outboxRecord{
+		CommandID:      "cmd_needs_attention",
+		WorkspaceID:    "ws_bootstrap",
+		RemotePath:     "/a.md",
+		Status:         outboxStatusPending,
+		FirstSeenAt:    time.Now().UTC().Format(time.RFC3339Nano),
+		NeedsAttention: true,
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal outbox record: %v", err)
+	}
+	if err := os.MkdirAll(s.outboxPendingDir(), 0o755); err != nil {
+		t.Fatalf("mkdir outbox pending dir: %v", err)
+	}
+	if err := os.WriteFile(s.pendingOutboxPath(record.CommandID), data, 0o644); err != nil {
+		t.Fatalf("write pending outbox record: %v", err)
+	}
+
+	s.state.BootstrapComplete = false
+	s.state.BootstrapStartedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.savePublicState(); err != nil {
+		t.Fatalf("savePublicState: %v", err)
+	}
+
+	pub := readPublicStateFile(t, localDir)
+	if pub.Status != "writeback-needs-attention" {
+		t.Fatalf("expected an in-progress bootstrap to leave an actionable outbox status surfaced, got %q", pub.Status)
+	}
+	if pub.Bootstrap == nil || pub.Bootstrap.Phase != "bootstrapping" {
+		t.Fatalf("expected the bootstrap detail block to still be populated, got %+v", pub.Bootstrap)
 	}
 }
 

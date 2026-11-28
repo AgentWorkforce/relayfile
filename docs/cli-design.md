@@ -12,7 +12,7 @@ The `relayfile` CLI is the primary interface for humans and CI systems to intera
 ### Design principles
 
 - **Minimal flags, sensible defaults.** The happy path should require as few arguments as possible.
-- **Canonical auth over local fallbacks.** Cloud login and active workspace selection are owned by `agent-relay cloud login` and the `@agent-relay/cloud` session. Explicit Relayfile tokens (`--token`, `RELAYFILE_TOKEN`, or self-hosted `relayfile login --api-key`) remain available for CI and self-hosted deployments.
+- **Canonical auth over local fallbacks.** The npm entrypoint uses a bundled, login-only slice of `@agent-relay/cloud` to establish or refresh the shared session before setup starts. That setup-auth path never invokes the `agent-relay` CLI. The legacy explicit `relayfile login` command may still delegate to an installed Agent Relay CLI; it is not part of the zero-install setup path. Explicit Relayfile tokens (`--token`, `RELAYFILE_TOKEN`, or self-hosted `relayfile login --api-key`) remain available for CI and self-hosted deployments.
 - **Composable with pipes and scripts.** All commands emit structured JSON when `--json` is passed; human-readable tables otherwise.
 - **No implicit destructive actions.** Deletes require confirmation unless `--yes` is passed.
 
@@ -26,22 +26,67 @@ The `relayfile` CLI is the primary interface for humans and CI systems to intera
 |----------|--------|----------|
 | 1 | `--token` flag | One-off override |
 | 2 | `RELAYFILE_TOKEN` env var | CI/CD pipelines |
-| 3 | `~/.agentworkforce/relay/cloud-auth.json` (or `CLOUD_API_*`) + `agent-relay workspace active --json` | Cloud-hosted interactive use |
+| 3 | `~/.agentworkforce/relay/cloud-auth.json` (or `CLOUD_API_*`) | Cloud-hosted interactive use |
 | 4 | `~/.relayfile/credentials.json` | Self-hosted/API-key compatibility |
+
+These stores may coexist. Hosted commands do not migrate, rewrite, or delete
+the self-hosted file. Resolution is first-match-wins in the table above: an
+explicit flag or environment token overrides the hosted session, a configured
+hosted session overrides the self-hosted file, and the self-hosted file remains
+the fallback when no hosted session exists. A configured but malformed hosted
+session is an error rather than an implicit switch to another server.
+
+### Cached delegated workspace grants
+
+One-shot workspace commands try the exact requested scope cache first. If it is
+missing, the CLI may reuse one covering grant from the uniquely bound
+workspace's catalog-recorded scopes or the existing default join scopes. It does
+not scan cache directories, copy credentials into another scope shard, mint a
+broader grant, or require the legacy Agent Relay active workspace when a suitable
+cached grant exists. Multiple suitable files are an error; callers can select an
+existing file explicitly with `RELAYFILE_DELEGATED_CREDENTIALS_FILE`.
+
+Automatic reuse checks the JWT's workspace, expiry and actual scope claims using
+the existing scope policy; bundle scope aliases cannot add rights. This decodes
+claims, without adding signature verification: the server still authorizes the
+token. The requested catalog workspace, server and scopes remain bound across
+initial renewal and 401-triggered credential-file reloads. A replacement file
+cannot supply its own expected server. Optional Cloud `workspaceId` metadata
+must match the catalog's Cloud ID; covering re-mint uses that captured Cloud ID
+and validates the returned grant before replacing the original file. The existing local
+bundle's `relayauthUrl` remains its refresh trust anchor. URLs must use HTTPS
+(except loopback development), and `refreshUrl` must be that base's exact
+`v1/tokens/refresh` endpoint without credentials, queries or fragments.
+
+When the existing SDK policy requires renewal (including expired access), the
+cached refresh token must be present with a parseable future expiry, and any
+delegation deadline must still be valid. Renewal uses the existing SDK on the
+original file; it does not create a new scope shard. A warm access grant needs no
+refresh-expiry metadata until renewal. Invalid renewal candidates fail before
+bootstrap or network access; a forced refresh after a 401 retains the existing
+behavior. Automatic covering refresh does not follow redirects. Existing
+local credential-file ownership and rotation remain the trust model.
+Malformed, mismatched or ambiguous covering credentials fail closed. If no
+covering grant exists, the existing bootstrap path remains available. Explicit
+credential-file and exact-cache behavior are unchanged.
 
 ### Auth flow: Cloud-hosted
 
 ```
-agent-relay cloud login
-agent-relay workspace switch my-project
-relayfile mount
+npx relayfile@latest
 ```
 
-1. `agent-relay cloud login` writes the canonical cloud session in the relay SDK store.
-2. `agent-relay workspace switch <name>` selects the active relay workspace.
-3. `relayfile` commands resolve the cloud session without running any CLI, and
-   call `agent-relay workspace active --json` for the canonical
-   `relayfileWorkspaceId`. Session resolution order:
+1. The npm launcher calls `ensureCloudSession` from its bundled Agent Relay
+   Cloud SDK slice. The SDK opens hosted login when needed, refreshes existing
+   credentials, and writes the canonical shared session.
+2. The quickstart creates a Cloud workspace named after the current directory,
+   connects GitHub, and mounts it at `./relayfile-mount`. If another local
+   project with the same directory name is already tracked, Relayfile adds a
+   stable path suffix instead of reusing that project's workspace or mirror.
+3. `relayfile setup` resolves the Cloud session without invoking
+   `agent-relay`. Some other workspace-resolution paths still call
+   `agent-relay workspace active --json` for the canonical
+   `relayfileWorkspaceId`. Cloud session resolution itself uses this order:
    - A `CLOUD_API_ACCESS_TOKEN` in the environment wins, together with
      `CLOUD_API_URL`, `CLOUD_API_REFRESH_TOKEN`,
      `CLOUD_API_ACCESS_TOKEN_EXPIRES_AT` and
@@ -100,7 +145,7 @@ relayfile login --api-key --server https://api.relayfile.dev
 
 - `server` — base URL for all API calls. Default: `https://api.relayfile.dev`.
 - `token` — Bearer JWT or API key.
-- `refreshToken` / `expiresAt` — legacy fields. Cloud-hosted refresh is owned by `agent-relay`.
+- `refreshToken` / `expiresAt` — legacy fields. Cloud-hosted refresh uses the shared canonical Cloud session instead.
 - File permissions: `0600` (user-only read/write).
 
 ---
@@ -116,6 +161,10 @@ relayfile
 relayfile setup [--provider github] [--workspace my-project] [--local-dir ./relayfile-mount]
 ```
 
+With no arguments, `relayfile` supplies `github`, the current directory name,
+and `./relayfile-mount` automatically. The flag defaults below describe the
+explicit `relayfile setup` wizard.
+
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--cloud-api-url` | `https://agentrelay.com/cloud` | Relayfile Cloud API URL |
@@ -129,22 +178,31 @@ relayfile setup [--provider github] [--workspace my-project] [--local-dir ./rela
 
 **Behavior:**
 
-1. Ensure the user has run `agent-relay cloud login`; `relayfile setup` reads the canonical relay session instead of starting its own login flow.
-2. Read the Cloud access token from the canonical credential file
+1. The npm launcher asks the bundled Agent Relay Cloud SDK to establish or
+   refresh the canonical shared session. The native runtime then reads that
+   same store directly; the launcher does not copy file-backed credentials
+   into `CLOUD_API_*` environment variables.
+2. The native runtime reads the Cloud access token from
    `~/.agentworkforce/relay/cloud-auth.json` (or the `CLOUD_API_*`
    environment), refreshing it in place when it is inside its expiry window.
-3. Use `agent-relay workspace active --json` for the canonical workspace descriptor and `relayfileWorkspaceId`.
-4. Create/join the Cloud workspace when needed, minting Relayfile runtime credentials without persisting them as a second login.
+3. Create or reuse the named Cloud workspace directly; setup does not require
+   an installed `agent-relay` binary or a preselected Agent Relay workspace.
+4. Mint Relayfile runtime credentials without persisting them as a second login.
 5. Request a hosted Nango connect session for the selected integration and wait until the Cloud status endpoint reports it ready.
 6. Start the existing `relayfile mount` sync loop so the user and agent see ordinary files.
 
 Re-running `relayfile setup` with the same workspace name reuses the locally
-tracked workspace ID, refreshes the Cloud session if needed, re-joins to mint a
-fresh Relayfile JWT, preserves the existing local mirror directory, and only
+tracked workspace ID, refreshes the Cloud session if needed, mints a fresh
+Relayfile JWT through the client-specific renewal route, preserves the existing
+local mirror directory, and only
 opens a new integration connect flow when the requested provider is not already
 connected.
 
 This path is intentionally a wrapper over the lower-level commands and Cloud APIs. Existing `login`, `workspace`, `mount`, `tree`, and `read` commands remain available for CI, self-hosted servers, and scripted workflows.
+
+The bundled SDK surface is intentionally limited to Cloud session creation and
+refresh. This keeps the published package small while retaining Agent Relay's
+canonical browser/device flow, auth-file locking, and refresh behavior.
 
 ---
 
@@ -158,7 +216,7 @@ relayfile login [--no-open] [--provision-messaging-only]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--no-open` | `false` | Forwarded to `agent-relay cloud login --no-open` |
+| `--no-open` | `false` | Forwarded as `agent-relay cloud login --device` (prints a sign-in URL and code instead of opening a browser) |
 | `--api-key` | `false` | Preserve the self-hosted/API-key credential path |
 | `--server` | `https://api.relayfile.dev` | Server base URL for `--api-key` |
 | `--provision-messaging-only` | `false` | When the active Agent Relay workspace exists only in Relaycast, create a separate Relayfile-backed workspace with a ` (Relayfile)` display-name suffix. |
@@ -194,9 +252,23 @@ relayfile workspace create <name>
 
 **Behavior:**
 
-1. `POST /v1/workspaces` with `{ "name": "<name>" }`.
-2. Store the workspace ID mapping in `~/.relayfile/workspaces.json`.
-3. Print the workspace ID.
+1. With the canonical hosted session, reuse a stored hosted binding only when
+   `GET /api/v1/workspaces` confirms its exact Cloud workspace ID for the
+   current session. Otherwise, `POST /api/v1/workspaces` with
+   `{ "name": "<name>" }`.
+2. Resolve the returned Cloud app workspace ID through
+   `GET /api/v1/workspaces/{id}/resolve`. Relayfile data-plane and delegated
+   credential routes use the returned `relayfileWorkspaceId`, never the Cloud
+   app UUID.
+3. Mint delegated Relayfile credentials for that resolved workspace and store
+   the Cloud-ID ↔ Relayfile-ID mapping in `~/.relayfile/workspaces.json`.
+4. With only `~/.relayfile/credentials.json`, preserve the existing
+   self-hosted/API-key compatibility behavior and leave that file unchanged.
+   The catalog is shared by both modes, so hosted setup never reuses a row by
+   display name alone. A stored hosted binding is reusable only when the
+   current Cloud session lists its exact Cloud workspace ID; otherwise the CLI
+   creates a new hosted workspace and leaves the self-hosted or stale row
+   untouched.
 
 **`~/.relayfile/workspaces.json`:**
 
@@ -227,9 +299,22 @@ relayfile workspace list [--json]
 
 **Behavior:**
 
-1. `GET /v1/workspaces` (paginated).
-2. Print table: `ID | Name | Files | Last Activity`.
-3. With `--json`, emit the raw API response.
+1. With the canonical hosted session, `GET /api/v1/workspaces` and print the
+   reachable Cloud workspaces.
+2. Otherwise use the explicit/environment/self-hosted token against the
+   Relayfile admin listing, retaining the local catalog fallback.
+
+---
+
+### `relayfile logout`
+
+Logout revokes the refresh token in the canonical hosted session before
+removing `cloud-auth.json` and `cloud-identity.json`, then clears Relayfile's
+local self-hosted and delegated credentials. If revocation cannot be verified,
+the hosted credential is kept for a retry and the command returns an error; it
+does not report that the user is already logged out. A session supplied through
+`CLOUD_API_*` must be unset in the parent process and cannot be cleared by a
+child CLI.
 
 ---
 
@@ -441,13 +526,173 @@ Manage provider integrations after initial setup.
 relayfile integration connect <provider> [--workspace NAME] [--no-open] [--timeout 5m]
 relayfile integration list      [--workspace NAME] [--json]
 relayfile integration disconnect <provider> [--workspace NAME] [--yes]
+relayfile integration set-metadata <provider> (KEY=VALUE... | --metadata-file FILE) [--workspace NAME] [--yes]
 ```
+
+**Event discovery** (`events`, `describe`):
+
+```
+relayfile integration events   <provider> [--subscribable] [--json] [--refresh] [--cloud-api-url URL]
+relayfile integration describe <provider> [--event EVENT] [--subscribable] [--json] [--refresh] [--cloud-api-url URL]
+```
+
+Both read the provider's `events` list from the cloud integration catalog
+(`GET /api/v1/integrations/catalog?dynamic=true`, cached like
+`integration available`). The CLI ships no per-provider event list: when the
+catalog entry has no `events`, both commands fail with
+`event catalog not published by <cloud-api-url> for <provider>; ...` and exit
+code 3. `integration available --search` also matches event names, so
+`relayfile integration available --search comment.created` finds `jira`.
+
+`events` prints one row per event, sorted by name (values below are
+placeholders, not the published Jira event set):
+
+```
+event            native           object   action   support       mode                   backend  paths
+comment.created  comment_created  comment  created  subscribable  oauth-dynamic-webhook  nango    /jira/issues/*/comments/*.json
+project.created  project_created  project  created  known-only    -                      nango    /jira/projects/*.json
+source: <eventsSource> version: <eventsVersion> backend: <eventsBackend>
+```
+
+(The real output is tab-separated; `support` is `unknown` when the catalog does
+not say.) `support` rates one thing: whether the backend can register an
+**exact provider-event** (`event_types`) subscription for that event.
+`support: known-only` means the adapter recognizes the event but no backend
+path registers it as an exact typed subscription; `reason` says why. It does
+not mean the provider's webhooks or path-glob delivery of the listed paths are
+unavailable: path-glob subscriptions to those paths (existing runtime bridges
+that subscribe by path) are a separate mechanism that this status neither
+assesses nor disables, and the human output says so in a trailing `note:`
+line. That mechanism is receiver-version dependent, and the note says so too:
+catalog paths with an embedded wildcard (for example
+`/jira/issues/*/comments/*.json`) only match on receivers that carry the
+segment matcher, which shipped with the `?capabilities=eventTypes` probe
+(relayfile-cloud #414); an older receiver matches exact paths and trailing
+`*`/`**` only, so such a path silently never delivers there. The CLI does not
+probe the receiver, so it never represents a catalog path glob as live on a
+given receiver. Durable resource subscriptions are different again: their `resourceRef`
+must be one exact canonical by-id leaf plus `eventTypes`, so a catalog event
+path glob or a candidate handoff `resource` can never be used directly as a
+durable `resourceRef`. Webhook subscriptions take `pathGlobs` selectors; the
+provider-event runtime handoff reports `available: false` because its readiness
+is unconfirmed for the session, not because the runtime is unsupported (see
+`describe` below). Each event's
+`schema` is the catalog's `{status, reason}` object (`status: unknown` means no
+typed payload capture exists, and the CLI never presents its example as the
+schema). `--subscribable` keeps only events with `support: subscribable`.
+
+Coverage is whatever the cloud catalog publishes: today that is the providers
+with connection metadata (a subset of the adapters in relayfile-adapters, whose
+own trigger catalog is far larger). A provider absent from the cloud catalog
+is not discoverable here, and the CLI carries no hardcoded fallback list of
+providers or events.
+
+`describe` adds what a subscriber needs: `--event` accepts the normalized name
+or any native name (`--event comment_created` resolves to `comment.created`).
+Its sections are the provider entry, the events, subscription options (the
+durable-subscription request fields from
+`openapi/relayfile-v1.openapi.yaml#CreateOrRenewDurableResourceSubscriptionRequest`
+and the relayfile-cloud webhook-subscription fields, including the
+`?capabilities=eventTypes` probe), handoff values (one
+`{provider, resource, event_types}` entry per delivered path glob, built only
+from events the catalog marks `subscribable`; every other selected event is
+listed under `handoffExcluded` with its support level and reason so a
+known-only event stays describable but never becomes a subscribe request the
+backend cannot register; this is the exact body of the runtime
+`POST /integrations/subscribe` request, which the CLI does not send), the
+runtime readiness contract, the delivered
+`FilesystemEvent` envelope, and an illustrative example event (labelled as
+such; not a captured payload or schema).
+
+`runtime.subscribe.available` is always `false` and its `reason` says why:
+the CLI has no runtime client, so exact provider-event readiness is
+*unconfirmed for this session*, never "the runtime does not support it". The
+`contract` block documents how a subscribing agent establishes readiness.
+There is no version to read: adding an optional parameter changes neither the
+relay `bridge_version` nor `hello.methods`, so the only positive signal is the
+echo. `contract.readiness` spells it out: send `event_types` on the
+current-session socket `POST /integrations/subscribe` (preferred, because it
+rejects unknown request keys, so a runtime without the feature fails the
+request rather than silently dropping the filter) and require the subscribe
+response (and later setup status) to echo the same canonical set. The runtime
+normalizes the list before echoing it (Jira aliases such as `comment_created`
+map to `comment.created`; entries are sorted and deduplicated; at most 32), so
+the comparison is set equality after that normalization, not request order.
+Unconfirmed means `event_types` is absent, the canonical set differs, or the
+request is rejected: the runtime did not honour the filter. An older bridge
+path may have created an *unfiltered* subscription and omitted the echo, so the
+agent fails closed: unsubscribe that resource immediately, never leave a broad
+subscription active, and never fall back to an unfiltered subscription. That
+check is the subscribing agent's, run per session at subscribe time; the CLI
+performs no probe, never sends `event_types`, and keeps no second catalog.
+`contract.source` names the relay runtime change that defines the request and
+echo (relay PR 2087). `--json`
+emits the same sections as keys
+(`provider`, `events`, `subscription`, `handoff`, `handoffExcluded`, `runtime`,
+`envelope`, `example`). `describe --subscribable` on a provider whose published
+events are all known-only returns empty `events`/`handoff` and omits `example`,
+matching `events --subscribable`; exit code 3 is reserved for a provider whose
+catalog publishes no event list. Catalog loading for `events` and `describe` is
+strict: a transport failure, a non-2xx status (including 401/403/503) or a
+malformed body is a general error (exit 1) with no discovery output, and the
+local metadata-only catalog that `integration available` falls back to is never
+substituted, so a failed request cannot masquerade as an unknown provider or as
+missing event data. A dynamic catalog cache written by an older CLI (before
+events were decoded) is refetched instead of being trusted for the rest of its
+TTL.
+
+`set-metadata` updates the existing connection through Cloud; it does not
+reconnect the provider. `KEY=VALUE` values remain strings. Use
+`--metadata-file` for a JSON object containing arrays, booleans, or nested
+objects, such as GitLab project selection. The preview masks secret/token
+fields, including nested fields. Exactly one input form is required. JSON files
+must be regular files with no group or other permissions (`chmod 600`). The
+file form currently requires Unix; Windows is refused until private ACLs can
+be validated.
+
+For a GitLab bot with Developer access, select its project and use an
+externally managed hook. Generate the matching secret locally:
+
+```bash
+node --input-type=module <<'NODE'
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+writeFileSync('gitlab-settings.json', JSON.stringify({
+  projectIds: ['12345'], // Replace with the intended GitLab project ID.
+  manageWebhooks: false,
+  webhookSecret: randomBytes(32).toString('hex'),
+}, null, 2), { mode: 0o600, flag: 'wx' });
+NODE
+relayfile integration set-metadata gitlab --workspace demo --metadata-file gitlab-settings.json
+```
+
+The same command is exposed as
+`agent-relay file integration set-metadata gitlab --workspace demo --metadata-file gitlab-settings.json`.
+Both use the normal Cloud login and workspace authorization. In the current
+Cloud GitLab route, saving selection requests the selected-project syncs. A
+project Maintainer must still install the webhook using the same secret and
+the Cloud webhook URL; manual mode does not create a GitLab hook. Keep the
+settings file private. Review existing metadata before changing a configured
+connection: replacement and merge behavior is owned by the provider's Cloud
+route, and an unsuccessful save may have partial effects.
 
 **`connect` behavior:**
 
 1. Call `POST /api/v1/workspaces/{id}/integrations/connect-session` with the provider.
 2. Print the `connectLink`; open browser unless `--no-open`.
 3. Poll `GET /api/v1/workspaces/{id}/integrations/{provider}/status` every 2 s.
+   Before step 1 the CLI records a baseline from the same status endpoint so a
+   ready row that already existed (for example a stale earlier connection) is
+   not mistaken for this attempt. A connected status is accepted only when
+   Cloud binds it to the minted `connectionId` (`connectionMatched: true` with
+   a matching `currentConnectionId`), or when it evidences a connection newer
+   than the baseline (a different `currentConnectionId`, or an
+   `oauth.lastAuthAt` / `oauth.connectedAt` strictly later than the baseline's
+   own parseable value for that field; a timestamp the baseline lacked is not
+   comparable and proves nothing). When the baseline cannot be read,
+   only a Cloud-bound status is accepted. The CLI never silently falls back to
+   a pre-existing connection id. The mint response carries no attempt id, so
+   this is post-baseline evidence, not attempt correlation.
 4. On ready: `<provider> connected. Files will appear under <local-dir>/<provider> within ~30s.`
 5. On timeout (default 5 m): print progress hint and exit 0 (sync continues in background).
 6. Persist Nango connection ID to `.relay/integrations/<provider>.json`.
@@ -598,8 +843,11 @@ The CLI resolves tokens in this order, first match wins:
 If no token is found, the CLI prints:
 
 ```
-Error: not authenticated. Run 'agent-relay cloud login' for Cloud or set RELAYFILE_TOKEN.
+Error: not authenticated. Run 'npx relayfile@latest' for Cloud or set RELAYFILE_TOKEN.
 ```
+
+An existing Agent Relay installation may use `agent-relay cloud login` as a
+legacy alternative.
 
 ---
 
@@ -619,7 +867,7 @@ Error: not authenticated. Run 'agent-relay cloud login' for Cloud or set RELAYFI
 | 0 | Success |
 | 1 | General error (network, server error, invalid input) |
 | 2 | Authentication failure (no token, token rejected) |
-| 3 | Resource not found (workspace doesn't exist) |
+| 3 | Resource not found (workspace doesn't exist; `integration events`/`describe` provider publishes no event catalog) |
 | 10 | Cloud login failed (OAuth state mismatch or error) |
 | 11 | Cloud login timed out |
 | 20 | Workspace create/join failed |

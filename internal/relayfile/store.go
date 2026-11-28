@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,6 +66,8 @@ func (e *ParentMovedError) Is(target error) bool {
 type TreeEntry struct {
 	Path             string `json:"path"`
 	Type             string `json:"type"`
+	Target           string `json:"target,omitempty"`
+	Mode             uint32 `json:"mode,omitempty"`
 	Revision         string `json:"revision"`
 	ContentHash      string `json:"contentHash,omitempty"`
 	Provider         string `json:"provider,omitempty"`
@@ -81,6 +84,11 @@ type TreeResponse struct {
 	Path       string      `json:"path"`
 	Entries    []TreeEntry `json:"entries"`
 	NextCursor *string     `json:"nextCursor"`
+	// TotalFiles is the authoritative number of files below Path before
+	// pagination. HTTP handlers replace it with the caller-visible count after
+	// permission filtering. Clients can therefore render real N/M bootstrap
+	// progress instead of treating a missing total as zero.
+	TotalFiles int `json:"totalFiles,omitempty"`
 }
 
 type FileSemantics struct {
@@ -92,6 +100,9 @@ type FileSemantics struct {
 
 type File struct {
 	Path             string        `json:"path"`
+	Type             string        `json:"type,omitempty"`
+	Target           string        `json:"target,omitempty"`
+	Mode             uint32        `json:"mode,omitempty"`
 	Revision         string        `json:"revision"`
 	ContentHash      string        `json:"contentHash,omitempty"`
 	ContentType      string        `json:"contentType"`
@@ -101,6 +112,15 @@ type File struct {
 	ProviderObjectID string        `json:"providerObjectId,omitempty"`
 	LastEditedAt     string        `json:"lastEditedAt,omitempty"`
 	Semantics        FileSemantics `json:"semantics,omitempty"`
+}
+
+// FileTypeMetadata is the filesystem identity carried with a file event.  It
+// is deliberately kept separate from content so clients can materialize
+// symlinks and executable modes without guessing from the payload.
+type FileTypeMetadata struct {
+	Type   string `json:"type,omitempty"`
+	Target string `json:"target,omitempty"`
+	Mode   uint32 `json:"mode,omitempty"`
 }
 
 type ForkHandle struct {
@@ -169,15 +189,20 @@ type forkState struct {
 }
 
 type Event struct {
-	EventID       string `json:"eventId"`
-	Type          string `json:"type"`
-	Path          string `json:"path"`
-	Revision      string `json:"revision"`
-	ContentHash   string `json:"contentHash,omitempty"`
-	Origin        string `json:"origin"`
-	Provider      string `json:"provider,omitempty"`
-	CorrelationID string `json:"correlationId"`
-	Timestamp     string `json:"timestamp"`
+	EventID       string            `json:"eventId"`
+	Type          string            `json:"type"`
+	Path          string            `json:"path"`
+	Revision      string            `json:"revision"`
+	ContentHash   string            `json:"contentHash,omitempty"`
+	Origin        string            `json:"origin"`
+	Provider      string            `json:"provider,omitempty"`
+	CorrelationID string            `json:"correlationId"`
+	Timestamp     string            `json:"timestamp"`
+	TypeMetadata  *FileTypeMetadata `json:"typeMetadata,omitempty"`
+	// ACLPermissions is an internal snapshot used to keep delete and rename
+	// events subject to the permissions that governed the file revision. It is
+	// deliberately excluded from the public event payload.
+	ACLPermissions []string `json:"-"`
 }
 
 type EventFeed struct {
@@ -192,6 +217,9 @@ type WriteRequest struct {
 	ContentType   string
 	Content       string
 	Encoding      string
+	Type          string
+	Target        string
+	Mode          uint32
 	Semantics     FileSemantics
 	CorrelationID string
 }
@@ -215,14 +243,17 @@ func cloneContentIdentity(identity *ContentIdentity) *ContentIdentity {
 
 type BulkWriteFile struct {
 	Path            string           `json:"path"`
+	Type            string           `json:"type,omitempty"`
+	Target          string           `json:"target,omitempty"`
+	Mode            uint32           `json:"mode,omitempty"`
 	ContentType     string           `json:"contentType"`
 	Content         string           `json:"content"`
 	Encoding        string           `json:"encoding"`
 	ContentIdentity *ContentIdentity `json:"contentIdentity,omitempty"`
 	WritebackIntent string           `json:"writebackIntent,omitempty"`
 	// IfMatch is an optional per-file optimistic-concurrency precondition,
-	// same semantics as WriteRequest.IfMatch: "0" or "*" to create only if
-	// absent, an exact revision to require an unchanged base, "*" to force.
+	// same semantics as WriteRequest.IfMatch: "0" creates only if absent, an
+	// exact revision requires an unchanged base, and "*" forces.
 	// Empty means no check (preserves prior unconditional-overwrite
 	// behavior for callers that don't track revisions, e.g. tarball import).
 	IfMatch string `json:"ifMatch,omitempty"`
@@ -519,7 +550,17 @@ type WebhookEnvelopeRequest struct {
 	CorrelationID string            `json:"correlationId"`
 }
 
+type eventSubscriber struct {
+	events     chan<- Event
+	overflow   chan<- struct{}
+	overflowed atomic.Bool
+}
+
 type Store struct {
+	// loadErr records the state backend Load error observed at construction
+	// (#569). It is written once in NewStoreWithOptions before the Store is
+	// shared and is read-only afterwards.
+	loadErr                 error
 	mu                      sync.RWMutex
 	queueMu                 sync.Mutex
 	subscriberMu            sync.RWMutex
@@ -546,6 +587,9 @@ type Store struct {
 	envelopeAttempts        map[string]int
 	envelopeNextAttempt     map[string]time.Time
 	deadLetters             map[string]EnvelopeDeadLetter
+	checkpointSeals         map[string]checkpointSealRecord
+	checkpointGenerations   map[string]uint64
+	checkpointConsumerKeys  map[string]checkpointConsumerBinding
 	providerWrite           ProviderWriteFunc
 	providerWriteConfigured bool
 	providerWriteAction     ProviderWriteActionFunc
@@ -571,7 +615,7 @@ type Store struct {
 	providerMaxConcurrency  int
 	providerSemMu           sync.Mutex
 	providerSemaphores      map[string]chan struct{}
-	subscribers             map[string]map[uint64]chan<- Event
+	subscribers             map[string]map[uint64]*eventSubscriber
 	subscriberCounter       uint64
 	deleteStormThreshold    int
 	deleteStormWindow       time.Duration
@@ -585,13 +629,14 @@ type Store struct {
 }
 
 type workspaceState struct {
-	Revision           string                     `json:"revision,omitempty"`
-	Files              map[string]File            `json:"files"`
-	Events             []Event                    `json:"events"`
-	Ops                map[string]OperationStatus `json:"ops"`
-	RequestedWrites    map[string]requestedWrite  `json:"requestedWrites,omitempty"`
-	ProviderIndex      map[string]string          `json:"providerIndex,omitempty"`
-	ProviderWatermarks map[string]string          `json:"providerWatermarks,omitempty"`
+	Revision              string                     `json:"revision,omitempty"`
+	Files                 map[string]File            `json:"files"`
+	Events                []Event                    `json:"events"`
+	ACLPermissionsByEvent map[string][]string        `json:"aclPermissionsByEvent,omitempty"`
+	Ops                   map[string]OperationStatus `json:"ops"`
+	RequestedWrites       map[string]requestedWrite  `json:"requestedWrites,omitempty"`
+	ProviderIndex         map[string]string          `json:"providerIndex,omitempty"`
+	ProviderWatermarks    map[string]string          `json:"providerWatermarks,omitempty"`
 }
 
 // requestedWrite is the immutable provider input captured when an operation
@@ -636,19 +681,22 @@ type providerIngressCounter struct {
 }
 
 type persistedState struct {
-	RevCounter          uint64                            `json:"revCounter"`
-	OpCounter           uint64                            `json:"opCounter"`
-	EventCounter        uint64                            `json:"eventCounter"`
-	Workspaces          map[string]*workspaceState        `json:"workspaces"`
-	Forks               map[string]*forkState             `json:"forks,omitempty"`
-	EnvelopesByID       map[string]WebhookEnvelopeRequest `json:"envelopesById"`
-	DeliveryIndex       map[string]string                 `json:"deliveryIndex"`
-	ProcessedEnvs       map[string]bool                   `json:"processedEnvs"`
-	IngressByWorkspace  map[string]ingressCounter         `json:"ingressByWorkspace"`
-	EnvelopeAttempts    map[string]int                    `json:"envelopeAttempts"`
-	EnvelopeNextAttempt map[string]time.Time              `json:"envelopeNextAttempt"`
-	DeadLetters         map[string]EnvelopeDeadLetter     `json:"deadLetters"`
-	Suppressions        map[string]time.Time              `json:"suppressions"`
+	RevCounter             uint64                               `json:"revCounter"`
+	OpCounter              uint64                               `json:"opCounter"`
+	EventCounter           uint64                               `json:"eventCounter"`
+	Workspaces             map[string]*workspaceState           `json:"workspaces"`
+	Forks                  map[string]*forkState                `json:"forks,omitempty"`
+	EnvelopesByID          map[string]WebhookEnvelopeRequest    `json:"envelopesById"`
+	DeliveryIndex          map[string]string                    `json:"deliveryIndex"`
+	ProcessedEnvs          map[string]bool                      `json:"processedEnvs"`
+	IngressByWorkspace     map[string]ingressCounter            `json:"ingressByWorkspace"`
+	EnvelopeAttempts       map[string]int                       `json:"envelopeAttempts"`
+	EnvelopeNextAttempt    map[string]time.Time                 `json:"envelopeNextAttempt"`
+	DeadLetters            map[string]EnvelopeDeadLetter        `json:"deadLetters"`
+	Suppressions           map[string]time.Time                 `json:"suppressions"`
+	CheckpointSeals        map[string]checkpointSealRecord      `json:"checkpointSeals,omitempty"`
+	CheckpointGenerations  map[string]uint64                    `json:"checkpointGenerations,omitempty"`
+	CheckpointConsumerKeys map[string]checkpointConsumerBinding `json:"checkpointConsumerKeys,omitempty"`
 }
 
 type StateBackend interface {
@@ -872,6 +920,16 @@ func (b *JSONFileStateBackend) Save(state *persistedState) error {
 	return os.Rename(tmp, b.Path)
 }
 
+// LoadErr returns the error, if any, returned by the state backend when the
+// Store loaded its persisted state during construction. A non-nil value means
+// the Store is running on empty in-memory state rather than durable state.
+func (s *Store) LoadErr() error {
+	if s == nil {
+		return nil
+	}
+	return s.loadErr
+}
+
 func NewStore() *Store {
 	return NewStoreWithOptions(StoreOptions{})
 }
@@ -976,6 +1034,9 @@ func NewStoreWithOptions(opts StoreOptions) *Store {
 		envelopeAttempts:        map[string]int{},
 		envelopeNextAttempt:     map[string]time.Time{},
 		deadLetters:             map[string]EnvelopeDeadLetter{},
+		checkpointSeals:         map[string]checkpointSealRecord{},
+		checkpointGenerations:   map[string]uint64{},
+		checkpointConsumerKeys:  map[string]checkpointConsumerBinding{},
 		revisionProvenance:      map[string][]revisionProvenanceEntry{},
 		providerWrite:           writer,
 		providerWriteConfigured: legacyWriterConfigured,
@@ -992,7 +1053,7 @@ func NewStoreWithOptions(opts StoreOptions) *Store {
 		maxStoredEnvelopes:      maxStoredEnvelopes,
 		providerMaxConcurrency:  providerMaxConcurrency,
 		providerSemaphores:      map[string]chan struct{}{},
-		subscribers:             map[string]map[uint64]chan<- Event{},
+		subscribers:             map[string]map[uint64]*eventSubscriber{},
 		deleteStormThreshold:    opts.DeleteStormThreshold,
 		deleteStormWindow:       opts.DeleteStormWindow,
 		deleteStormAdmissions:   map[string][]time.Time{},
@@ -1002,7 +1063,10 @@ func NewStoreWithOptions(opts StoreOptions) *Store {
 		queueCancel:             queueCancel,
 	}
 	s.seedQueuedIndexesFromQueues()
-	_ = s.loadFromDisk()
+	// #569: keep the constructor signature, but retain the load error so the
+	// caller (cmd/relayfile) can refuse to start and /health can report the
+	// store as degraded instead of serving an empty in-memory store as ready.
+	s.loadErr = s.loadFromDisk()
 	// #249: quarantine rehydrated delete storms BEFORE the boot re-enqueue
 	// scan below — a deploy is a restart, and the scan would otherwise hand
 	// a pending file_delete burst to the new executor.
@@ -1013,7 +1077,15 @@ func NewStoreWithOptions(opts StoreOptions) *Store {
 	// When ExternalWritebackMode is enabled, writeback workers are not
 	// started so items remain in the queue for external consumers to poll
 	// via /writeback/pending and ACK via /writeback/{id}/ack.
-	if !opts.DisableWorkers {
+	//
+	// #569: when the state backend failed to load, never start workers. A
+	// durable queue can still be readable while state is not (corrupt state
+	// file, Postgres state SELECT failing with queue tables reachable), and
+	// Dequeue persists the removal: a worker would pop an entry, fail to find
+	// its envelope/op in the empty in-memory state and drop it for good before
+	// cmd/relayfile has even seen LoadErr(). Leaving the queue untouched keeps
+	// the work for a healthy consumer or the next, repaired, start.
+	if !opts.DisableWorkers && s.loadErr == nil {
 		workerCount := envelopeWorkers
 		if !opts.ExternalWritebackMode {
 			workerCount += writebackWorkers
@@ -1144,7 +1216,7 @@ func (s *Store) Close() {
 		s.forkTimers = map[string]*time.Timer{}
 		s.mu.Unlock()
 		s.subscriberMu.Lock()
-		s.subscribers = map[string]map[uint64]chan<- Event{}
+		s.subscribers = map[string]map[uint64]*eventSubscriber{}
 		s.subscriberMu.Unlock()
 		if s.queueCancel != nil {
 			s.queueCancel()
@@ -1171,65 +1243,7 @@ func (s *Store) ListTree(workspaceID, path string, depth int, cursor string) (Tr
 		return TreeResponse{Path: normalizePath(path), Entries: []TreeEntry{}, NextCursor: nil}, nil
 	}
 
-	base := normalizePath(path)
-	if depth <= 0 {
-		depth = 1
-	}
-
-	entryMap := map[string]TreeEntry{}
-	for filePath, file := range ws.Files {
-		if !withinBase(base, filePath) {
-			continue
-		}
-		rest := strings.TrimPrefix(filePath, base)
-		rest = strings.TrimPrefix(rest, "/")
-		if rest == "" {
-			continue
-		}
-		parts := strings.Split(rest, "/")
-		if len(parts) == 0 {
-			continue
-		}
-		maxLevel := depth
-		if len(parts) < maxLevel {
-			maxLevel = len(parts)
-		}
-		for level := 1; level <= maxLevel; level++ {
-			child := joinPath(base, strings.Join(parts[:level], "/"))
-			if level == len(parts) {
-				entryMap[child] = TreeEntry{
-					Path:             child,
-					Type:             "file",
-					Revision:         file.Revision,
-					ContentHash:      storedContentHashForFile(file),
-					Provider:         file.Provider,
-					ProviderObjectID: file.ProviderObjectID,
-					Size:             int64(len(file.Content)),
-					UpdatedAt:        file.LastEditedAt,
-					PropertyCount:    len(file.Semantics.Properties),
-					RelationCount:    len(file.Semantics.Relations),
-					PermissionCount:  len(file.Semantics.Permissions),
-					CommentCount:     len(file.Semantics.Comments),
-				}
-				continue
-			}
-			if _, exists := entryMap[child]; !exists {
-				entryMap[child] = TreeEntry{Path: child, Type: "dir", Revision: "dir"}
-			}
-		}
-	}
-
-	entries := make([]TreeEntry, 0, len(entryMap))
-	for _, entry := range entryMap {
-		entries = append(entries, entry)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
-	entries, nextCursor, err := paginateTreeEntries(entries, cursor)
-	if err != nil {
-		return TreeResponse{}, err
-	}
-
-	return TreeResponse{Path: base, Entries: entries, NextCursor: nextCursor}, nil
+	return listTreeFromFiles(ws.Files, path, depth, cursor)
 }
 
 func (s *Store) ReadFile(workspaceID, path string) (File, error) {
@@ -1285,23 +1299,6 @@ func (s *Store) QueryFiles(workspaceID string, req FileQueryRequest) (FileQueryR
 	if workspaceID == "" {
 		return FileQueryResponse{}, ErrInvalidInput
 	}
-	base := normalizePath(req.PathPrefix)
-	if req.PathPrefix == "" {
-		base = "/"
-	}
-	provider := normalizeProvider(req.Provider)
-	relation := strings.TrimSpace(req.Relation)
-	permission := strings.TrimSpace(req.Permission)
-	comment := strings.TrimSpace(req.Comment)
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	properties := normalizeProperties(req.Properties)
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1312,77 +1309,7 @@ func (s *Store) QueryFiles(workspaceID string, req FileQueryRequest) (FileQueryR
 		}
 		return FileQueryResponse{Items: []FileQueryItem{}, NextCursor: nil}, nil
 	}
-	paths := make([]string, 0, len(ws.Files))
-	for path := range ws.Files {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-
-	start := 0
-	cursor := normalizePath(req.Cursor)
-	if strings.TrimSpace(req.Cursor) != "" {
-		found := false
-		for i := range paths {
-			if paths[i] == cursor {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return FileQueryResponse{}, ErrInvalidInput
-		}
-	}
-
-	items := make([]FileQueryItem, 0, limit)
-	var nextCursor *string
-
-	for i := start; i < len(paths); i++ {
-		path := paths[i]
-		if !withinBase(base, path) {
-			continue
-		}
-		file := ws.Files[path]
-		if provider != "" && normalizeProvider(file.Provider) != provider {
-			continue
-		}
-		semantics := normalizeSemantics(file.Semantics)
-		if relation != "" && !stringSliceContains(semantics.Relations, relation) {
-			continue
-		}
-		if permission != "" && !stringSliceContains(semantics.Permissions, permission) {
-			continue
-		}
-		if comment != "" && !stringSliceContains(semantics.Comments, comment) {
-			continue
-		}
-		if !propertiesMatch(semantics.Properties, properties) {
-			continue
-		}
-		if len(items) >= limit {
-			cursorValue := items[len(items)-1].Path
-			nextCursor = &cursorValue
-			break
-		}
-		items = append(items, FileQueryItem{
-			Path:             path,
-			Revision:         file.Revision,
-			ContentType:      file.ContentType,
-			Provider:         file.Provider,
-			ProviderObjectID: file.ProviderObjectID,
-			LastEditedAt:     file.LastEditedAt,
-			Size:             int64(len(file.Content)),
-			Properties:       copyStringMap(semantics.Properties),
-			Relations:        append([]string(nil), semantics.Relations...),
-			Permissions:      append([]string(nil), semantics.Permissions...),
-			Comments:         append([]string(nil), semantics.Comments...),
-		})
-	}
-
-	return FileQueryResponse{
-		Items:      items,
-		NextCursor: nextCursor,
-	}, nil
+	return queryFilesFromMap(ws.Files, req)
 }
 
 func (s *Store) WriteFile(req WriteRequest) (WriteResult, error) {
@@ -1411,6 +1338,11 @@ func (s *Store) WriteFile(req WriteRequest) (WriteResult, error) {
 	}
 
 	existing, exists := ws.Files[path]
+	metadata, metadataErr := normalizeWriteTypeMetadata(req, existing, exists, encoding)
+	if metadataErr != nil {
+		s.mu.Unlock()
+		return WriteResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, metadataErr)
+	}
 	if !exists {
 		if req.IfMatch != "0" && req.IfMatch != "*" {
 			s.mu.Unlock()
@@ -1425,6 +1357,9 @@ func (s *Store) WriteFile(req WriteRequest) (WriteResult, error) {
 			ContentType:  contentType,
 			Content:      req.Content,
 			Encoding:     encoding,
+			Type:         metadata.Type,
+			Target:       metadata.Target,
+			Mode:         metadata.Mode,
 			Provider:     provider,
 			LastEditedAt: now,
 			Semantics:    semantics,
@@ -1451,6 +1386,9 @@ func (s *Store) WriteFile(req WriteRequest) (WriteResult, error) {
 	existing.ContentType = contentType
 	existing.Content = req.Content
 	existing.Encoding = encoding
+	existing.Type = metadata.Type
+	existing.Target = metadata.Target
+	existing.Mode = metadata.Mode
 	existing.ContentHash = contentHashForEncodedContent(req.Content, encoding)
 	existing.LastEditedAt = now
 	if !isZeroSemantics(semantics) {
@@ -1525,6 +1463,11 @@ func (s *Store) BulkWrite(workspaceID string, files []BulkWriteFile) (int, []Bul
 			continue
 		}
 		existingFile, existed := ws.Files[path]
+		metadata, metadataErr := normalizeBulkWriteTypeMetadata(input, existingFile, existed, encoding)
+		if metadataErr != nil {
+			errorsOut = append(errorsOut, BulkWriteError{Path: path, Code: "invalid_type", Message: metadataErr.Error()})
+			continue
+		}
 		ifMatch := strings.TrimSpace(input.IfMatch)
 		if ifMatch != "" {
 			if !existed {
@@ -1556,6 +1499,9 @@ func (s *Store) BulkWrite(workspaceID string, files []BulkWriteFile) (int, []Bul
 		file.Content = input.Content
 		file.Encoding = encoding
 		file.ContentHash = contentHashForEncodedContent(input.Content, encoding)
+		file.Type = metadata.Type
+		file.Target = metadata.Target
+		file.Mode = metadata.Mode
 		if file.Provider == "" {
 			file.Provider = inferProviderFromPath(path)
 		}
@@ -1590,6 +1536,59 @@ func (s *Store) BulkWrite(workspaceID string, files []BulkWriteFile) (int, []Bul
 		s.enqueueWriteback(queued.task)
 	}
 	return written, results, errorsOut
+}
+
+func normalizeBulkWriteTypeMetadata(input BulkWriteFile, existing File, exists bool, encoding string) (FileTypeMetadata, error) {
+	mode := input.Mode
+	typeName := strings.ToLower(strings.TrimSpace(input.Type))
+	if typeName == "" {
+		typeName = "file"
+	}
+	// Older bulk clients omitted mode. Preserve executable bits on an
+	// existing regular file rather than interpreting the omitted uint32 as an
+	// explicit request to clear them.
+	if mode == 0 && exists && typeName == "file" && !strings.EqualFold(strings.TrimSpace(existing.Type), "symlink") {
+		mode = existing.Mode
+	}
+	return normalizeTypeMetadata(input.Type, input.Target, mode, encoding, input.Content)
+}
+
+func normalizeWriteTypeMetadata(input WriteRequest, existing File, exists bool, encoding string) (FileTypeMetadata, error) {
+	mode := input.Mode
+	// A legacy singular PUT has no mode field. Preserve an existing regular
+	// file's executable bits in that case, while an omitted type deliberately
+	// means a regular file so stale symlink identity cannot survive a PUT.
+	if mode == 0 && exists && existing.Type != "symlink" {
+		mode = existing.Mode
+	}
+	return normalizeTypeMetadata(input.Type, input.Target, mode, encoding, input.Content)
+}
+
+func normalizeTypeMetadata(rawType, target string, mode uint32, rawEncoding, content string) (FileTypeMetadata, error) {
+	typeName := strings.ToLower(strings.TrimSpace(rawType))
+	if typeName == "" {
+		typeName = "file"
+	}
+	switch typeName {
+	case "file":
+		if strings.TrimSpace(target) != "" {
+			return FileTypeMetadata{}, errors.New("regular files cannot carry a symlink target")
+		}
+		return FileTypeMetadata{Type: "file", Mode: mode}, nil
+	case "symlink":
+		if strings.TrimSpace(target) == "" {
+			return FileTypeMetadata{}, errors.New("symlink target is required")
+		}
+		if rawEncoding != "" && !strings.EqualFold(strings.TrimSpace(rawEncoding), "utf-8") {
+			return FileTypeMetadata{}, errors.New("symlink content must use utf-8 encoding")
+		}
+		if content != target {
+			return FileTypeMetadata{}, errors.New("symlink content must equal target")
+		}
+		return FileTypeMetadata{Type: "symlink", Target: target, Mode: mode}, nil
+	default:
+		return FileTypeMetadata{}, fmt.Errorf("unsupported file type %q", rawType)
+	}
 }
 
 func findOperationByContentIdentityLocked(ws *workspaceState, identity *ContentIdentity, now time.Time) (OperationStatus, bool) {
@@ -1669,14 +1668,23 @@ func (s *Store) ExportWorkspace(workspaceID string) ([]File, error) {
 	if !ok {
 		return []File{}, nil
 	}
-	files := make([]File, 0, len(ws.Files))
-	for _, file := range ws.Files {
-		files = append(files, file)
+	return sortedFilesFromMap(ws.Files), nil
+}
+
+// ExportForkWorkspace returns the fork's merged view, including overlay
+// writes and deletions. Callers must use this instead of exporting the live
+// workspace when a forkId is supplied.
+func (s *Store) ExportForkWorkspace(workspaceID, forkID string) ([]File, error) {
+	if strings.TrimSpace(workspaceID) == "" || strings.TrimSpace(forkID) == "" {
+		return nil, ErrInvalidInput
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
-	})
-	return files, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fork, err := s.getLiveForkLocked(workspaceID, forkID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return sortedFilesFromMap(s.mergedForkFilesLocked(fork)), nil
 }
 
 func (s *Store) DeleteFile(req DeleteRequest) (WriteResult, error) {
@@ -1710,11 +1718,12 @@ func (s *Store) DeleteFile(req DeleteRequest) (WriteResult, error) {
 		s.mu.Unlock()
 		return WriteResult{}, err
 	}
+	aclPermissions := resolvePermissionsFromFiles(ws.Files, path, true)
 	delete(ws.Files, path)
 
 	revision := s.nextRevisionLocked()
 	ws.Revision = revision
-	result, task := s.recordWriteLocked(ws, path, revision, "file.deleted", existing.Provider, req.CorrelationID)
+	result, task := s.recordWriteWithACLPermissionsLocked(ws, path, revision, "file.deleted", existing.Provider, req.CorrelationID, aclPermissions)
 	_ = s.saveLocked()
 	s.mu.Unlock()
 	s.enqueueWriteback(task)
@@ -1909,10 +1918,11 @@ func (s *Store) CommitForkWithValidator(workspaceID, forkID, correlationID strin
 		case "delete":
 			existing, existed := ws.Files[path]
 			if existed {
+				aclPermissions := resolvePermissionsFromFiles(ws.Files, path, true)
 				delete(ws.Files, path)
 				revision = s.nextRevisionLocked()
 				ws.Revision = revision
-				_, task := s.recordWriteLocked(ws, path, revision, "file.deleted", existing.Provider, correlationID)
+				_, task := s.recordWriteWithACLPermissionsLocked(ws, path, revision, "file.deleted", existing.Provider, correlationID, aclPermissions)
 				tasks = append(tasks, task)
 			}
 			if existed {
@@ -2048,6 +2058,10 @@ func (s *Store) WriteForkFile(req WriteRequest, forkID string) (WriteResult, err
 	}
 	path := normalizePath(req.Path)
 	existing, exists := s.readForkFileLocked(fork, path)
+	metadata, metadataErr := normalizeWriteTypeMetadata(req, existing, exists, encoding)
+	if metadataErr != nil {
+		return WriteResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, metadataErr)
+	}
 	var resolvedBaseRevision *string
 	if exists && req.IfMatch != "*" && req.IfMatch != existing.Revision {
 		// The fork's own overlay revision didn't match. If this path was
@@ -2091,6 +2105,9 @@ func (s *Store) WriteForkFile(req WriteRequest, forkID string) (WriteResult, err
 		ContentType:   req.ContentType,
 		Content:       req.Content,
 		Encoding:      encoding,
+		Type:          metadata.Type,
+		Target:        metadata.Target,
+		Mode:          metadata.Mode,
 		Semantics:     req.Semantics,
 		CorrelationID: req.CorrelationID,
 	}, existing, exists, resolvedBaseRevision)
@@ -2150,6 +2167,11 @@ func (s *Store) BulkWriteFork(workspaceID, forkID string, files []BulkWriteFile)
 			continue
 		}
 		existing, exists := s.readForkFileLocked(fork, path)
+		metadata, metadataErr := normalizeBulkWriteTypeMetadata(input, existing, exists, encoding)
+		if metadataErr != nil {
+			errorsOut = append(errorsOut, BulkWriteError{Path: path, Code: "invalid_type", Message: metadataErr.Error()})
+			continue
+		}
 		ifMatch := strings.TrimSpace(input.IfMatch)
 		if ifMatch != "" {
 			if !exists {
@@ -2180,7 +2202,16 @@ func (s *Store) BulkWriteFork(workspaceID, forkID string, files []BulkWriteFile)
 			ContentType: input.ContentType,
 			Content:     input.Content,
 			Encoding:    encoding,
+			Type:        metadata.Type,
+			Target:      metadata.Target,
+			Mode:        metadata.Mode,
 		}, existing, exists, nil)
+		if entry, ok := fork.Overlay[path]; ok && entry.File != nil {
+			entry.File.Type = metadata.Type
+			entry.File.Target = metadata.Target
+			entry.File.Mode = metadata.Mode
+			fork.Overlay[path] = entry
+		}
 		contentType := strings.TrimSpace(input.ContentType)
 		if contentType == "" {
 			contentType = "text/markdown"
@@ -2278,8 +2309,11 @@ func (s *Store) ListForkTree(workspaceID, forkID, path string, depth int, cursor
 	if err != nil {
 		return TreeResponse{}, err
 	}
-	files := s.mergedForkFilesLocked(fork)
-	return listTreeFromFiles(files, path, depth, cursor)
+	ws := s.workspaces[workspaceID]
+	if ws == nil {
+		return TreeResponse{Path: normalizePath(path), Entries: []TreeEntry{}, NextCursor: nil}, nil
+	}
+	return listTreeFromForkEntries(ws.Files, fork.Overlay, path, depth, cursor)
 }
 
 func (s *Store) QueryForkFiles(workspaceID, forkID string, req FileQueryRequest) (FileQueryResponse, error) {
@@ -2292,8 +2326,14 @@ func (s *Store) QueryForkFiles(workspaceID, forkID string, req FileQueryRequest)
 	if err != nil {
 		return FileQueryResponse{}, err
 	}
-	files := s.mergedForkFilesLocked(fork)
-	return queryFilesFromMap(files, req)
+	ws := s.workspaces[workspaceID]
+	if ws == nil {
+		if strings.TrimSpace(req.Cursor) != "" {
+			return FileQueryResponse{}, ErrInvalidInput
+		}
+		return FileQueryResponse{Items: []FileQueryItem{}, NextCursor: nil}, nil
+	}
+	return queryFilesFromForkEntries(ws.Files, fork.Overlay, req)
 }
 
 func (s *Store) ResolveForkFilePermissions(workspaceID, forkID, path string, includeTarget bool) []string {
@@ -2303,8 +2343,11 @@ func (s *Store) ResolveForkFilePermissions(workspaceID, forkID, path string, inc
 	if err != nil {
 		return nil
 	}
-	files := s.mergedForkFilesLocked(fork)
-	return resolvePermissionsFromFiles(files, path, includeTarget)
+	ws := s.workspaces[workspaceID]
+	if ws == nil {
+		return nil
+	}
+	return resolvePermissionsFromForkEntries(ws.Files, fork.Overlay, path, includeTarget)
 }
 
 func (s *Store) GetEvents(workspaceID, provider, cursor string, limit int) (EventFeed, error) {
@@ -2493,20 +2536,35 @@ func parseEventIDOrdinal(eventID string) (uint64, bool) {
 }
 
 func (s *Store) Subscribe(workspaceID string, ch chan<- Event) func() {
+	return s.SubscribeWithOverflow(workspaceID, ch, nil)
+}
+
+// SubscribeWithOverflow registers a live event subscriber and signals the
+// supplied overflow channel exactly once if its event buffer fills. Once a
+// gap is observed the subscription is latched: no later event is admitted.
+// Consumers can therefore reconnect from their last contiguous event cursor
+// without accidentally advancing past the missing event. The overflow channel
+// is producer-owned and must be empty and buffered with capacity of at least
+// one; the caller must not send to or close it. This guarantees the single
+// latched signal cannot itself be dropped.
+func (s *Store) SubscribeWithOverflow(workspaceID string, ch chan<- Event, overflow chan<- struct{}) func() {
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" || ch == nil {
 		return func() {}
+	}
+	if overflow != nil && (cap(overflow) < 1 || len(overflow) != 0) {
+		panic("relayfile: overflow signal channel must be empty and buffered")
 	}
 	s.subscriberMu.Lock()
 	s.subscriberCounter++
 	subID := s.subscriberCounter
 	if s.subscribers == nil {
-		s.subscribers = map[string]map[uint64]chan<- Event{}
+		s.subscribers = map[string]map[uint64]*eventSubscriber{}
 	}
 	if s.subscribers[workspaceID] == nil {
-		s.subscribers[workspaceID] = map[uint64]chan<- Event{}
+		s.subscribers[workspaceID] = map[uint64]*eventSubscriber{}
 	}
-	s.subscribers[workspaceID][subID] = ch
+	s.subscribers[workspaceID][subID] = &eventSubscriber{events: ch, overflow: overflow}
 	s.subscriberMu.Unlock()
 
 	var once sync.Once
@@ -3803,16 +3861,20 @@ func (s *Store) ensureWorkspaceLocked(workspaceID string) *workspaceState {
 		if ws.ProviderWatermarks == nil {
 			ws.ProviderWatermarks = map[string]string{}
 		}
+		if ws.ACLPermissionsByEvent == nil {
+			ws.ACLPermissionsByEvent = map[string][]string{}
+		}
 		return ws
 	}
 	ws = &workspaceState{
-		Revision:           "0",
-		Files:              map[string]File{},
-		Events:             []Event{},
-		Ops:                map[string]OperationStatus{},
-		RequestedWrites:    map[string]requestedWrite{},
-		ProviderIndex:      map[string]string{},
-		ProviderWatermarks: map[string]string{},
+		Revision:              "0",
+		Files:                 map[string]File{},
+		Events:                []Event{},
+		Ops:                   map[string]OperationStatus{},
+		ACLPermissionsByEvent: map[string][]string{},
+		RequestedWrites:       map[string]requestedWrite{},
+		ProviderIndex:         map[string]string{},
+		ProviderWatermarks:    map[string]string{},
 	}
 	s.workspaces[workspaceID] = ws
 	return ws
@@ -3888,6 +3950,14 @@ func (s *Store) recordWriteLocked(ws *workspaceState, path, revision, eventType,
 }
 
 func (s *Store) recordWriteWithContentIdentityLocked(ws *workspaceState, path, revision, eventType, provider, correlationID string, contentIdentity *ContentIdentity) (WriteResult, writebackTask) {
+	return s.recordWriteWithContentIdentityAndACLPermissionsLocked(ws, path, revision, eventType, provider, correlationID, contentIdentity, nil, false)
+}
+
+func (s *Store) recordWriteWithACLPermissionsLocked(ws *workspaceState, path, revision, eventType, provider, correlationID string, aclPermissions []string) (WriteResult, writebackTask) {
+	return s.recordWriteWithContentIdentityAndACLPermissionsLocked(ws, path, revision, eventType, provider, correlationID, nil, aclPermissions, true)
+}
+
+func (s *Store) recordWriteWithContentIdentityAndACLPermissionsLocked(ws *workspaceState, path, revision, eventType, provider, correlationID string, contentIdentity *ContentIdentity, aclPermissions []string, snapshotACL bool) (WriteResult, writebackTask) {
 	if provider == "" {
 	}
 	workspaceID := s.workspaceIDForStateLocked(ws)
@@ -3941,6 +4011,18 @@ func (s *Store) recordWriteWithContentIdentityLocked(ws *workspaceState, path, r
 		Provider:      provider,
 		CorrelationID: correlationID,
 		Timestamp:     nowTS,
+	}
+	if file, ok := ws.Files[path]; ok && eventType != "file.deleted" {
+		event.TypeMetadata = &FileTypeMetadata{Type: file.Type, Target: file.Target, Mode: file.Mode}
+	}
+	if strings.HasPrefix(eventType, "file.") {
+		if !snapshotACL {
+			aclPermissions = resolvePermissionsFromFiles(ws.Files, path, eventType != "file.deleted")
+		}
+		// Always non-nil (snapshotACLPermissions), even when aclPermissions is
+		// nil/empty: a nil Event.ACLPermissions must mean "never evaluated",
+		// not "evaluated, no rules applied" — see snapshotACLPermissions.
+		event.ACLPermissions = snapshotACLPermissions(aclPermissions)
 	}
 	s.appendWorkspaceEventLocked(workspaceID, ws, event)
 
@@ -4003,11 +4085,48 @@ func (s *Store) writebackWorker() {
 		if !ok {
 			return
 		}
-		s.queueMu.Lock()
-		delete(s.queuedWritebacks, task.OpID)
-		s.queueMu.Unlock()
-		s.processWriteback(task)
+		s.markWritebackDequeued(task)
+		if !s.usesBuiltinNoopWriteback() {
+			s.processWriteback(task)
+			continue
+		}
+
+		// The built-in provider writer is an immediate no-op used when
+		// Relayfile is the authoritative collaboration store. Drain its burst
+		// before persisting completion metadata: otherwise an eleven-file save
+		// rewrites the entire durable workspace once for the bulk mutation and
+		// eleven more times for identical no-op receipts.
+		batch := []writebackTask{task}
+		for len(batch) < 256 {
+			drainCtx, cancel := context.WithTimeout(s.queueCtx, 10*time.Millisecond)
+			next, nextOK := s.writebackQueue.Dequeue(drainCtx)
+			cancel()
+			if !nextOK {
+				break
+			}
+			s.markWritebackDequeued(next)
+			batch = append(batch, next)
+		}
+		mutated := false
+		for _, queued := range batch {
+			mutated = s.processWritebackMutation(queued) || mutated
+		}
+		if mutated {
+			s.mu.Lock()
+			_ = s.saveLocked()
+			s.mu.Unlock()
+		}
 	}
+}
+
+func (s *Store) markWritebackDequeued(task writebackTask) {
+	s.queueMu.Lock()
+	delete(s.queuedWritebacks, task.OpID)
+	s.queueMu.Unlock()
+}
+
+func (s *Store) usesBuiltinNoopWriteback() bool {
+	return !s.providerWriteConfigured && s.providerWriteAction == nil && len(s.adapters) == 0
 }
 
 func (s *Store) tryEnqueueEnvelope(envelopeID string) bool {
@@ -4288,21 +4407,30 @@ func (s *Store) processEnvelope(envelopeID string) {
 }
 
 func (s *Store) processWriteback(task writebackTask) {
+	if !s.processWritebackMutation(task) {
+		return
+	}
+	s.mu.Lock()
+	_ = s.saveLocked()
+	s.mu.Unlock()
+}
+
+func (s *Store) processWritebackMutation(task writebackTask) bool {
 	// Step 1: capture current op state under lock.
 	s.mu.Lock()
 	ws, ok := s.workspaces[task.WorkspaceID]
 	if !ok {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	op, ok := ws.Ops[task.OpID]
 	if !ok {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	if op.Status != "pending" && op.Status != "running" {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	// Backfill path/revision for replay tasks if omitted.
 	if task.Path == "" {
@@ -4380,11 +4508,11 @@ func (s *Store) processWriteback(task writebackTask) {
 	defer s.mu.Unlock()
 	ws, ok = s.workspaces[task.WorkspaceID]
 	if !ok {
-		return
+		return false
 	}
 	op, ok = ws.Ops[task.OpID]
 	if !ok {
-		return
+		return false
 	}
 	op.AttemptCount = attempt
 	op.Path = task.Path
@@ -4436,6 +4564,9 @@ func (s *Store) processWriteback(task writebackTask) {
 			s.reconcileAckedDraftLocked(task.WorkspaceID, ws, op, receiptAck, task.CorrelationID)
 		}
 
+		if s.usesBuiltinNoopWriteback() {
+			return true // The worker persists built-in no-op receipts as a batch.
+		}
 		if saveErr := s.saveLocked(); saveErr != nil {
 			// Delivery is already confirmed. Preserve succeeded and report only
 			// the local bookkeeping failure on its dedicated channel.
@@ -4446,7 +4577,7 @@ func (s *Store) processWriteback(task writebackTask) {
 			// bookkeeping diagnostic without ever re-entering provider dispatch.
 			_ = s.saveLocked()
 		}
-		return
+		return false // The provider receipt has already been saved.
 	}
 
 	errText := err.Error()
@@ -4467,8 +4598,7 @@ func (s *Store) processWriteback(task writebackTask) {
 			CorrelationID: task.CorrelationID,
 			Timestamp:     nowTS,
 		})
-		_ = s.saveLocked()
-		return
+		return true
 	}
 
 	op.Status = "pending"
@@ -4477,7 +4607,6 @@ func (s *Store) processWriteback(task writebackTask) {
 	op.UpdatedAt = nowTS
 	op.CompletedAt = nil
 	ws.Ops[task.OpID] = op
-	_ = s.saveLocked()
 
 	retryTask := task
 	time.AfterFunc(s.retryDelay, func() {
@@ -4488,6 +4617,7 @@ func (s *Store) processWriteback(task writebackTask) {
 			s.enqueueWriteback(retryTask)
 		}
 	})
+	return true
 }
 
 func (s *Store) applyProviderUpsertLocked(ws *workspaceState, provider string, action ApplyAction, correlationID string) {
@@ -4495,11 +4625,22 @@ func (s *Store) applyProviderUpsertLocked(ws *workspaceState, provider string, a
 	path := normalizePath(action.Path)
 	objectID := strings.TrimSpace(action.ProviderObjectID)
 	if path == "/" && objectID != "" {
-		if indexedPath, ok := ws.ProviderIndex[providerObjectKey(provider, objectID)]; ok {
-			path = indexedPath
-		} else {
-			path = fallbackProviderPath(provider, objectID)
+		resolvedPath, ok := resolveProviderObjectUpsertPathLocked(ws, provider, objectID)
+		if !ok {
+			// A pathless provider action must never overwrite a path whose
+			// ownership cannot be proven. Ask mounts to perform an authoritative
+			// reconciliation rather than materializing an unsafe projection.
+			s.appendWorkspaceEventLocked(workspaceID, ws, Event{
+				EventID:       s.nextEventIDLocked(),
+				Type:          "sync.reconcile",
+				Origin:        "provider_sync",
+				Provider:      provider,
+				CorrelationID: correlationID,
+				Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+			})
+			return
 		}
+		path = resolvedPath
 	}
 	if path == "/" {
 		return
@@ -4515,19 +4656,30 @@ func (s *Store) applyProviderUpsertLocked(ws *workspaceState, provider string, a
 	if objectID != "" {
 		key := providerObjectKey(provider, objectID)
 		if previousPath, ok := ws.ProviderIndex[key]; ok && previousPath != path {
-			delete(ws.Files, previousPath)
-			moveRevision := s.nextRevisionLocked()
-			ws.Revision = moveRevision
-			s.appendWorkspaceEventLocked(workspaceID, ws, Event{
-				EventID:       s.nextEventIDLocked(),
-				Type:          "file.deleted",
-				Path:          previousPath,
-				Revision:      moveRevision,
-				Origin:        "provider_sync",
-				Provider:      provider,
-				CorrelationID: correlationID,
-				Timestamp:     now,
-			})
+			previousFile, previousExists := ws.Files[previousPath]
+			if previousExists && providerObjectMatchesFile(previousFile, provider, objectID) {
+				aclPermissions := resolvePermissionsFromFiles(ws.Files, previousPath, true)
+				delete(ws.Files, previousPath)
+				moveRevision := s.nextRevisionLocked()
+				ws.Revision = moveRevision
+				event := Event{
+					EventID:       s.nextEventIDLocked(),
+					Type:          "file.deleted",
+					Path:          previousPath,
+					Revision:      moveRevision,
+					Origin:        "provider_sync",
+					Provider:      provider,
+					CorrelationID: correlationID,
+					Timestamp:     now,
+				}
+				event.ACLPermissions = snapshotACLPermissions(aclPermissions)
+				s.appendWorkspaceEventLocked(workspaceID, ws, event)
+			} else {
+				// The index was stale or pointed at a different object's file.
+				// It is not an authorization to delete that file; discard only
+				// the bad index entry before recording the new projection.
+				delete(ws.ProviderIndex, key)
+			}
 		}
 	}
 
@@ -4562,7 +4714,7 @@ func (s *Store) applyProviderUpsertLocked(ws *workspaceState, provider string, a
 			// Keep update event for sync observability, but still revision-incremented.
 		}
 	}
-	s.appendWorkspaceEventLocked(workspaceID, ws, Event{
+	event := Event{
 		EventID:       s.nextEventIDLocked(),
 		Type:          fsEvent,
 		Path:          path,
@@ -4572,33 +4724,78 @@ func (s *Store) applyProviderUpsertLocked(ws *workspaceState, provider string, a
 		Provider:      provider,
 		CorrelationID: correlationID,
 		Timestamp:     now,
-	})
+	}
+	event.TypeMetadata = &FileTypeMetadata{Type: file.Type, Target: file.Target, Mode: file.Mode}
+	event.ACLPermissions = snapshotACLPermissions(resolvePermissionsFromFiles(ws.Files, path, true))
+	s.appendWorkspaceEventLocked(workspaceID, ws, event)
 }
 
 func (s *Store) applyProviderDeleteLocked(ws *workspaceState, provider string, action ApplyAction, correlationID string) {
 	workspaceID := s.workspaceIDForStateLocked(ws)
-	objectID := action.ProviderObjectID
+	objectID := strings.TrimSpace(action.ProviderObjectID)
 	path := normalizePath(action.Path)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
-	if objectID != "" && path == "/" {
-		if indexed, ok := ws.ProviderIndex[providerObjectKey(provider, objectID)]; ok {
-			path = indexed
+	if objectID != "" {
+		if path == "/" {
+			if resolved, ok := resolveProviderObjectPathLocked(ws, provider, objectID); ok {
+				path = resolved
+			}
+		} else if file, exists := ws.Files[path]; !exists || !providerObjectMatchesFile(file, provider, objectID) {
+			// When an envelope carries both fields, never let a stale path
+			// override the provider object identity. Recover through the same
+			// verified index/unique-metadata resolver used by pathless deletes.
+			if resolved, ok := resolveProviderObjectPathLocked(ws, provider, objectID); ok {
+				path = resolved
+			} else {
+				path = "/"
+			}
 		}
 	}
 	if path == "/" {
+		if strings.TrimSpace(action.Path) == "" || objectID != "" {
+			// A provider delete without a resolvable path cannot safely name a
+			// local file. Emit only a pathless control event so mounts perform
+			// an authoritative reconciliation; never emit file.deleted with an
+			// empty path, which could be confused with malformed persisted data.
+			s.appendWorkspaceEventLocked(workspaceID, ws, Event{
+				EventID:       s.nextEventIDLocked(),
+				Type:          "sync.reconcile",
+				Origin:        "provider_sync",
+				Provider:      provider,
+				CorrelationID: correlationID,
+				Timestamp:     now,
+			})
+		}
 		return
 	}
 	if _, ok := ws.Files[path]; !ok {
+		if strings.TrimSpace(action.Path) == "" {
+			// A stale provider index is no safer than an unknown object: the
+			// server cannot produce a path-backed ACL snapshot for this delete.
+			// Ask mounts to reconcile without exposing the indexed path.
+			s.appendWorkspaceEventLocked(workspaceID, ws, Event{
+				EventID:       s.nextEventIDLocked(),
+				Type:          "sync.reconcile",
+				Origin:        "provider_sync",
+				Provider:      provider,
+				CorrelationID: correlationID,
+				Timestamp:     now,
+			})
+		}
 		return
 	}
+	// A path supplied by the provider is authoritative for path-based
+	// adapters. For object-identity deletes, however, the resolved path must
+	// have been verified by resolveProviderObjectPathLocked above.
+	aclPermissions := resolvePermissionsFromFiles(ws.Files, path, true)
 	delete(ws.Files, path)
 	if objectID != "" {
 		delete(ws.ProviderIndex, providerObjectKey(provider, objectID))
 	}
 	revision := s.nextRevisionLocked()
 	ws.Revision = revision
-	s.appendWorkspaceEventLocked(workspaceID, ws, Event{
+	event := Event{
 		EventID:       s.nextEventIDLocked(),
 		Type:          "file.deleted",
 		Path:          path,
@@ -4607,13 +4804,129 @@ func (s *Store) applyProviderDeleteLocked(ws *workspaceState, provider string, a
 		Provider:      provider,
 		CorrelationID: correlationID,
 		Timestamp:     now,
-	})
+	}
+	event.ACLPermissions = snapshotACLPermissions(aclPermissions)
+	s.appendWorkspaceEventLocked(workspaceID, ws, event)
+}
+
+// resolveProviderObjectPathLocked resolves an object-identity delete to a
+// currently materialized file. The persisted index is only a hint: legacy
+// state and interrupted writes can leave it absent or pointing at an
+// unrelated path. In those cases, a unique metadata match is safe to use and
+// repairs the index. Zero or multiple matches fail closed.
+func resolveProviderObjectPathLocked(ws *workspaceState, provider, objectID string) (string, bool) {
+	if ws == nil || strings.TrimSpace(objectID) == "" {
+		return "", false
+	}
+	normalizedProvider := normalizeProvider(provider)
+	if normalizedProvider == "" {
+		return "", false
+	}
+	objectID = strings.TrimSpace(objectID)
+	if ws.ProviderIndex != nil {
+		if indexed, ok := ws.ProviderIndex[providerObjectKey(provider, objectID)]; ok {
+			if file, exists := ws.Files[indexed]; exists &&
+				providerObjectMatchesFile(file, provider, objectID) {
+				return normalizePath(indexed), true
+			}
+		}
+	}
+
+	candidate := ""
+	matches := 0
+	for filePath, file := range ws.Files {
+		if !providerObjectMatchesFile(file, provider, objectID) {
+			continue
+		}
+		matches++
+		candidate = normalizePath(filePath)
+		if matches > 1 {
+			return "", false
+		}
+	}
+	if matches != 1 {
+		return "", false
+	}
+	if ws.ProviderIndex == nil {
+		ws.ProviderIndex = map[string]string{}
+	}
+	ws.ProviderIndex[providerObjectKey(provider, objectID)] = candidate
+	return candidate, true
+}
+
+func providerObjectMatchesFile(file File, provider, objectID string) bool {
+	return normalizeProvider(file.Provider) == normalizeProvider(provider) &&
+		normalizeProvider(provider) != "" &&
+		strings.TrimSpace(file.ProviderObjectID) == strings.TrimSpace(objectID)
+}
+
+// resolveProviderObjectUpsertPathLocked resolves the identity projection for
+// a pathless provider upsert. The persisted index is only a hint; unlike the
+// old pathless path, every indexed hit is checked against the live file's
+// provider/object identity before it can be overwritten. If no existing
+// identity can be proved, retain the legacy projection when it is free and
+// deterministically disambiguate only when that projection is occupied by a
+// different object.
+func resolveProviderObjectUpsertPathLocked(ws *workspaceState, provider, objectID string) (string, bool) {
+	if ws == nil || strings.TrimSpace(objectID) == "" || normalizeProvider(provider) == "" {
+		return "", false
+	}
+	objectID = strings.TrimSpace(objectID)
+	if resolved, ok := resolveProviderObjectPathLocked(ws, provider, objectID); ok {
+		return resolved, true
+	}
+	// A failed lookup can mean either no projection or an ambiguous corrupt
+	// state with multiple projections for the same identity. Only the former
+	// may allocate a fallback path; choosing one of several matches would make
+	// a pathless upsert mutate an arbitrary duplicate instead of failing closed.
+	for _, file := range ws.Files {
+		if providerObjectMatchesFile(file, provider, objectID) {
+			return "", false
+		}
+	}
+
+	legacyPath := fallbackProviderPath(provider, objectID)
+	if legacyPath == "/" {
+		return "", false
+	}
+	if existing, exists := ws.Files[legacyPath]; !exists || providerObjectMatchesFile(existing, provider, objectID) {
+		return legacyPath, true
+	}
+
+	// Keep the legacy path for the first object (backward compatibility), but
+	// never let sanitized IDs such as "a/b" and "a_b" overwrite one another.
+	// Include the canonical provider and raw object ID in the digest so the
+	// disambiguated projection is stable across restarts and index loss.
+	digest := sha256.Sum256([]byte(normalizeProvider(provider) + "\x00" + objectID))
+	base := strings.TrimSuffix(legacyPath, ".md")
+	for _, suffix := range []string{hex.EncodeToString(digest[:8]), hex.EncodeToString(digest[:])} {
+		candidate := normalizePath(base + "-" + suffix + ".md")
+		if existing, exists := ws.Files[candidate]; !exists || providerObjectMatchesFile(existing, provider, objectID) {
+			return candidate, true
+		}
+	}
+	// A full digest collision is extraordinarily unlikely, but do not turn
+	// that assumption into a destructive overwrite. A bounded deterministic
+	// suffix gives a corrupt/adversarial workspace a safe escape hatch.
+	for attempt := 2; attempt <= 1024; attempt++ {
+		candidate := normalizePath(fmt.Sprintf("%s-%s-%d.md", base, hex.EncodeToString(digest[:]), attempt))
+		if existing, exists := ws.Files[candidate]; !exists || providerObjectMatchesFile(existing, provider, objectID) {
+			return candidate, true
+		}
+	}
+	return "", false
 }
 
 func canonicalizeProviderActionLocked(ws *workspaceState, provider string, action ApplyAction) ApplyAction {
 	switch action.Type {
 	case ActionFileUpsert, ActionFileDelete:
 	default:
+		return action
+	}
+	if strings.TrimSpace(action.Path) == "" {
+		// Preserve object-identity actions without a path. Upserts can fall
+		// back to their provider-object projection; deletes can request a
+		// safe workspace reconciliation when identity cannot resolve locally.
 		return action
 	}
 	canonicalPath, ok := canonicalProviderEnvelopePath(provider, action.Path)
@@ -4697,6 +5010,23 @@ func (s *Store) loadFromDisk() error {
 			if ws.ProviderWatermarks == nil {
 				ws.ProviderWatermarks = map[string]string{}
 			}
+			if ws.ACLPermissionsByEvent == nil {
+				ws.ACLPermissionsByEvent = map[string][]string{}
+			}
+			for index := range ws.Events {
+				// A present map entry (even one whose value is empty/nil)
+				// means this event's ACL snapshot was actually computed —
+				// restore it as a non-nil slice so it stays distinguishable
+				// from a legacy event, which has no entry at all here and is
+				// left with ACLPermissions == nil. httpapi.eventVisibleToClaims
+				// fails closed on Type=="file.deleted" with a nil snapshot,
+				// so an absent entry (pre-dating this snapshot mechanism, or
+				// written by a version with the now-fixed nil-collapse bug)
+				// is hidden rather than assumed unrestricted.
+				if permissions, ok := ws.ACLPermissionsByEvent[ws.Events[index].EventID]; ok {
+					ws.Events[index].ACLPermissions = snapshotACLPermissions(permissions)
+				}
+			}
 		}
 	}
 	if snapshot.Forks != nil {
@@ -4739,6 +5069,15 @@ func (s *Store) loadFromDisk() error {
 	if snapshot.Suppressions != nil {
 		s.suppressions = snapshot.Suppressions
 	}
+	if snapshot.CheckpointSeals != nil {
+		s.checkpointSeals = snapshot.CheckpointSeals
+	}
+	if snapshot.CheckpointGenerations != nil {
+		s.checkpointGenerations = snapshot.CheckpointGenerations
+	}
+	if snapshot.CheckpointConsumerKeys != nil {
+		s.checkpointConsumerKeys = snapshot.CheckpointConsumerKeys
+	}
 	s.revCounter = snapshot.RevCounter
 	s.opCounter = snapshot.OpCounter
 	s.eventCounter = snapshot.EventCounter
@@ -4750,19 +5089,22 @@ func (s *Store) saveLocked() error {
 		return nil
 	}
 	snapshot := persistedState{
-		RevCounter:          s.revCounter,
-		OpCounter:           s.opCounter,
-		EventCounter:        s.eventCounter,
-		Workspaces:          s.workspaces,
-		Forks:               s.forks,
-		EnvelopesByID:       s.envelopesByID,
-		DeliveryIndex:       s.deliveryIndex,
-		ProcessedEnvs:       s.processedEnvs,
-		IngressByWorkspace:  s.ingressByWS,
-		EnvelopeAttempts:    s.envelopeAttempts,
-		EnvelopeNextAttempt: s.envelopeNextAttempt,
-		DeadLetters:         s.deadLetters,
-		Suppressions:        s.suppressions,
+		RevCounter:             s.revCounter,
+		OpCounter:              s.opCounter,
+		EventCounter:           s.eventCounter,
+		Workspaces:             s.workspaces,
+		Forks:                  s.forks,
+		EnvelopesByID:          s.envelopesByID,
+		DeliveryIndex:          s.deliveryIndex,
+		ProcessedEnvs:          s.processedEnvs,
+		IngressByWorkspace:     s.ingressByWS,
+		EnvelopeAttempts:       s.envelopeAttempts,
+		EnvelopeNextAttempt:    s.envelopeNextAttempt,
+		DeadLetters:            s.deadLetters,
+		Suppressions:           s.suppressions,
+		CheckpointSeals:        s.checkpointSeals,
+		CheckpointGenerations:  s.checkpointGenerations,
+		CheckpointConsumerKeys: s.checkpointConsumerKeys,
 	}
 	return s.stateBackend.Save(&snapshot)
 }
@@ -4972,6 +5314,9 @@ func (s *Store) writeForkOverlayLocked(fork *forkState, req WriteRequest, existi
 		ContentType:  contentType,
 		Content:      req.Content,
 		Encoding:     req.Encoding,
+		Type:         req.Type,
+		Target:       req.Target,
+		Mode:         req.Mode,
 		Provider:     provider,
 		LastEditedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		Semantics:    semantics,
@@ -5022,25 +5367,71 @@ func (s *Store) mergedForkFilesLocked(fork *forkState) map[string]File {
 	return files
 }
 
+func sortedFilesFromMap(files map[string]File) []File {
+	result := make([]File, 0, len(files))
+	for _, file := range files {
+		result = append(result, file)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Path < result[j].Path })
+	return result
+}
+
 func listTreeFromFiles(files map[string]File, path string, depth int, cursor string) (TreeResponse, error) {
+	return listTreeFromEntries(func(visit func(string, File)) {
+		for filePath, file := range files {
+			visit(filePath, file)
+		}
+	}, path, depth, cursor)
+}
+
+func listTreeFromForkEntries(files map[string]File, overlay map[string]ForkOverlayEntry, path string, depth int, cursor string) (TreeResponse, error) {
+	return listTreeFromEntries(func(visit func(string, File)) {
+		for filePath, file := range files {
+			if _, touched := overlay[normalizePath(filePath)]; touched {
+				continue
+			}
+			visit(filePath, file)
+		}
+		for filePath, entry := range overlay {
+			if entry.Type != "write" || entry.File == nil {
+				continue
+			}
+			file := *entry.File
+			normalized := normalizePath(filePath)
+			file.Path = normalized
+			file.Revision = entry.Revision
+			visit(normalized, file)
+		}
+	}, path, depth, cursor)
+}
+
+func listTreeFromEntries(iterate func(func(string, File)), path string, depth int, cursor string) (TreeResponse, error) {
 	base := normalizePath(path)
 	if depth <= 0 {
 		depth = 1
 	}
 
-	entryMap := map[string]TreeEntry{}
-	for filePath, file := range files {
+	// Keep one page plus a sentinel entry while walking the source map. The
+	// previous implementation retained every descendant entry before sorting;
+	// a large workspace could therefore consume memory proportional to the
+	// entire tree for a single request.
+	const retainedEntries = maxTreeEntriesPerPage + 1
+	entryMap := make(map[string]TreeEntry, retainedEntries)
+	totalFiles := 0
+	cursorFound := cursor == ""
+	iterate(func(filePath string, file File) {
 		if !withinBase(base, filePath) {
-			continue
+			return
 		}
 		rest := strings.TrimPrefix(filePath, base)
 		rest = strings.TrimPrefix(rest, "/")
 		if rest == "" {
-			continue
+			return
 		}
+		totalFiles++
 		parts := strings.Split(rest, "/")
 		if len(parts) == 0 {
-			continue
+			return
 		}
 		maxLevel := depth
 		if len(parts) < maxLevel {
@@ -5048,10 +5439,23 @@ func listTreeFromFiles(files map[string]File, path string, depth int, cursor str
 		}
 		for level := 1; level <= maxLevel; level++ {
 			child := joinPath(base, strings.Join(parts[:level], "/"))
+			if child == cursor {
+				cursorFound = true
+			}
+			if cursor != "" && child <= cursor {
+				continue
+			}
 			if level == len(parts) {
 				entryMap[child] = TreeEntry{
-					Path:             child,
-					Type:             "file",
+					Path: child,
+					Type: func() string {
+						if strings.TrimSpace(file.Type) == "" {
+							return "file"
+						}
+						return file.Type
+					}(),
+					Target:           file.Target,
+					Mode:             file.Mode,
 					Revision:         file.Revision,
 					ContentHash:      storedContentHashForFile(file),
 					Provider:         file.Provider,
@@ -5063,12 +5467,22 @@ func listTreeFromFiles(files map[string]File, path string, depth int, cursor str
 					PermissionCount:  len(file.Semantics.Permissions),
 					CommentCount:     len(file.Semantics.Comments),
 				}
-				continue
-			}
-			if _, exists := entryMap[child]; !exists {
+			} else if _, exists := entryMap[child]; !exists {
 				entryMap[child] = TreeEntry{Path: child, Type: "dir", Revision: "dir"}
 			}
+			if len(entryMap) > retainedEntries {
+				var greatest string
+				for candidate := range entryMap {
+					if greatest == "" || candidate > greatest {
+						greatest = candidate
+					}
+				}
+				delete(entryMap, greatest)
+			}
 		}
+	})
+	if !cursorFound {
+		return TreeResponse{}, ErrInvalidInput
 	}
 
 	entries := make([]TreeEntry, 0, len(entryMap))
@@ -5076,50 +5490,48 @@ func listTreeFromFiles(files map[string]File, path string, depth int, cursor str
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
-	entries, nextCursor, err := paginateTreeEntries(entries, cursor)
-	if err != nil {
-		return TreeResponse{}, err
+	if len(entries) > maxTreeEntriesPerPage {
+		entries = entries[:maxTreeEntriesPerPage]
+	}
+	var nextCursor *string
+	if len(entryMap) > maxTreeEntriesPerPage {
+		cursorValue := entries[len(entries)-1].Path
+		nextCursor = &cursorValue
 	}
 
-	return TreeResponse{Path: base, Entries: entries, NextCursor: nextCursor}, nil
-}
-
-// paginateTreeEntries slices the supplied entries with the supplied cursor.
-// A non-empty cursor that doesn't match any entry returns ErrInvalidInput so
-// stale/typo cursors are rejected rather than silently restarting pagination
-// at page 1 (which previously caused duplicate-page loops for clients).
-func paginateTreeEntries(entries []TreeEntry, cursor string) ([]TreeEntry, *string, error) {
-	start := 0
-	if cursor != "" {
-		found := false
-		for index, entry := range entries {
-			if entry.Path == cursor {
-				start = index + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, nil, ErrInvalidInput
-		}
-	}
-	if start >= len(entries) {
-		return []TreeEntry{}, nil, nil
-	}
-
-	end := start + maxTreeEntriesPerPage
-	if end > len(entries) {
-		end = len(entries)
-	}
-	page := append([]TreeEntry(nil), entries[start:end]...)
-	if end >= len(entries) {
-		return page, nil, nil
-	}
-	cursorValue := page[len(page)-1].Path
-	return page, &cursorValue, nil
+	return TreeResponse{Path: base, Entries: entries, NextCursor: nextCursor, TotalFiles: totalFiles}, nil
 }
 
 func queryFilesFromMap(files map[string]File, req FileQueryRequest) (FileQueryResponse, error) {
+	return queryFilesFromEntries(func(visit func(string, File)) {
+		for path, file := range files {
+			visit(path, file)
+		}
+	}, req)
+}
+
+func queryFilesFromForkEntries(files map[string]File, overlay map[string]ForkOverlayEntry, req FileQueryRequest) (FileQueryResponse, error) {
+	return queryFilesFromEntries(func(visit func(string, File)) {
+		for path, file := range files {
+			if _, touched := overlay[normalizePath(path)]; touched {
+				continue
+			}
+			visit(path, file)
+		}
+		for path, entry := range overlay {
+			if entry.Type != "write" || entry.File == nil {
+				continue
+			}
+			file := *entry.File
+			normalized := normalizePath(path)
+			file.Path = normalized
+			file.Revision = entry.Revision
+			visit(normalized, file)
+		}
+	}, req)
+}
+
+func queryFilesFromEntries(iterate func(func(string, File)), req FileQueryRequest) (FileQueryResponse, error) {
 	base := normalizePath(req.PathPrefix)
 	if req.PathPrefix == "" {
 		base = "/"
@@ -5137,58 +5549,39 @@ func queryFilesFromMap(files map[string]File, req FileQueryRequest) (FileQueryRe
 	}
 	properties := normalizeProperties(req.Properties)
 
-	paths := make([]string, 0, len(files))
-	for path := range files {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-
-	start := 0
 	cursor := normalizePath(req.Cursor)
-	if strings.TrimSpace(req.Cursor) != "" {
-		found := false
-		for i := range paths {
-			if paths[i] == cursor {
-				start = i + 1
-				found = true
-				break
-			}
+	cursorFound := strings.TrimSpace(req.Cursor) == ""
+	// Retain only one public page plus a sentinel while scanning the map. The
+	// old implementation first materialized and sorted every path in the
+	// workspace, which made each paged request proportional to workspace size.
+	candidates := make(map[string]FileQueryItem, limit+1)
+	iterate(func(path string, file File) {
+		if path == cursor {
+			cursorFound = true
 		}
-		if !found {
-			return FileQueryResponse{}, ErrInvalidInput
+		if strings.TrimSpace(req.Cursor) != "" && path <= cursor {
+			return
 		}
-	}
-
-	items := make([]FileQueryItem, 0, limit)
-	var nextCursor *string
-	for i := start; i < len(paths); i++ {
-		path := paths[i]
 		if !withinBase(base, path) {
-			continue
+			return
 		}
-		file := files[path]
 		if provider != "" && normalizeProvider(file.Provider) != provider {
-			continue
+			return
 		}
 		semantics := normalizeSemantics(file.Semantics)
 		if relation != "" && !stringSliceContains(semantics.Relations, relation) {
-			continue
+			return
 		}
 		if permission != "" && !stringSliceContains(semantics.Permissions, permission) {
-			continue
+			return
 		}
 		if comment != "" && !stringSliceContains(semantics.Comments, comment) {
-			continue
+			return
 		}
 		if !propertiesMatch(semantics.Properties, properties) {
-			continue
+			return
 		}
-		if len(items) >= limit {
-			cursorValue := items[len(items)-1].Path
-			nextCursor = &cursorValue
-			break
-		}
-		items = append(items, FileQueryItem{
+		candidates[path] = FileQueryItem{
 			Path:             path,
 			Revision:         file.Revision,
 			ContentType:      file.ContentType,
@@ -5200,10 +5593,56 @@ func queryFilesFromMap(files map[string]File, req FileQueryRequest) (FileQueryRe
 			Relations:        append([]string(nil), semantics.Relations...),
 			Permissions:      append([]string(nil), semantics.Permissions...),
 			Comments:         append([]string(nil), semantics.Comments...),
-		})
+		}
+		if len(candidates) <= limit+1 {
+			return
+		}
+		var greatest string
+		for candidate := range candidates {
+			if greatest == "" || candidate > greatest {
+				greatest = candidate
+			}
+		}
+		delete(candidates, greatest)
+	})
+	if !cursorFound {
+		return FileQueryResponse{}, ErrInvalidInput
+	}
+
+	paths := make([]string, 0, len(candidates))
+	for path := range candidates {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	items := make([]FileQueryItem, 0, len(paths))
+	for _, path := range paths {
+		items = append(items, candidates[path])
+	}
+	var nextCursor *string
+	if len(items) > limit {
+		cursorValue := items[limit-1].Path
+		nextCursor = &cursorValue
+		items = items[:limit]
 	}
 
 	return FileQueryResponse{Items: items, NextCursor: nextCursor}, nil
+}
+
+// snapshotACLPermissions returns a defensive copy of permissions that is
+// NEVER nil, even when permissions is nil/empty. Event.ACLPermissions relies
+// on the nil/non-nil distinction to tell "no ACL snapshot was ever computed
+// for this event" (nil — legacy, pre-dates the snapshot mechanism, or a
+// producer bug) apart from "ACL was evaluated and no rules applied" (non-nil
+// empty slice). Every delete-event producer must route its computed
+// permissions through this helper before assigning Event.ACLPermissions;
+// skipping it silently reintroduces the nil ambiguity that lets a legacy or
+// unsnapshotted delete fail open instead of closed. See
+// httpapi.eventVisibleToClaims, which fails closed on Type=="file.deleted"
+// with ACLPermissions == nil.
+func snapshotACLPermissions(permissions []string) []string {
+	out := make([]string, len(permissions))
+	copy(out, permissions)
+	return out
 }
 
 func resolvePermissionsFromFiles(files map[string]File, path string, includeTarget bool) []string {
@@ -5222,6 +5661,48 @@ func resolvePermissionsFromFiles(files map[string]File, path string, includeTarg
 	}
 	if includeTarget {
 		if file, exists := files[target]; exists && len(file.Semantics.Permissions) > 0 {
+			permissions = append(permissions, file.Semantics.Permissions...)
+		}
+	}
+	if len(permissions) == 0 {
+		return nil
+	}
+	out := make([]string, len(permissions))
+	copy(out, permissions)
+	return out
+}
+
+func resolvePermissionsFromForkEntries(files map[string]File, overlay map[string]ForkOverlayEntry, path string, includeTarget bool) []string {
+	lookup := func(target string) (File, bool) {
+		target = normalizePath(target)
+		if entry, touched := overlay[target]; touched {
+			if entry.Type != "write" || entry.File == nil {
+				return File{}, false
+			}
+			file := *entry.File
+			file.Path = target
+			file.Revision = entry.Revision
+			return file, true
+		}
+		file, exists := files[target]
+		return file, exists
+	}
+
+	target := normalizePath(path)
+	permissions := make([]string, 0, 8)
+	for _, dir := range ancestorDirectories(target) {
+		markerPath := joinPath(dir, DirectoryPermissionMarkerFile)
+		if markerPath == target {
+			continue
+		}
+		marker, exists := lookup(markerPath)
+		if !exists || len(marker.Semantics.Permissions) == 0 {
+			continue
+		}
+		permissions = append(permissions, marker.Semantics.Permissions...)
+	}
+	if includeTarget {
+		if file, exists := lookup(target); exists && len(file.Semantics.Permissions) > 0 {
 			permissions = append(permissions, file.Semantics.Permissions...)
 		}
 	}
@@ -5848,6 +6329,12 @@ func (s *Store) appendWorkspaceEventLocked(workspaceID string, ws *workspaceStat
 		return
 	}
 	ws.Events = append(ws.Events, event)
+	if event.ACLPermissions != nil {
+		if ws.ACLPermissionsByEvent == nil {
+			ws.ACLPermissionsByEvent = map[string][]string{}
+		}
+		ws.ACLPermissionsByEvent[event.EventID] = snapshotACLPermissions(event.ACLPermissions)
+	}
 	s.publishEvent(workspaceID, event)
 }
 
@@ -5862,15 +6349,33 @@ func (s *Store) publishEvent(workspaceID string, event Event) {
 		s.subscriberMu.RUnlock()
 		return
 	}
-	targets := make([]chan<- Event, 0, len(subscribers))
-	for _, ch := range subscribers {
-		targets = append(targets, ch)
+	targets := make([]*eventSubscriber, 0, len(subscribers))
+	for _, subscriber := range subscribers {
+		targets = append(targets, subscriber)
 	}
 	s.subscriberMu.RUnlock()
-	for _, ch := range targets {
+	for _, subscriber := range targets {
+		if subscriber == nil {
+			continue
+		}
+		if subscriber.overflow == nil {
+			// Preserve Subscribe's historical best-effort behavior for
+			// in-process consumers that did not opt into recovery signaling.
+			select {
+			case subscriber.events <- event:
+			default:
+			}
+			continue
+		}
+		if subscriber.overflowed.Load() {
+			continue
+		}
 		select {
-		case ch <- event:
+		case subscriber.events <- event:
 		default:
+			if subscriber.overflowed.CompareAndSwap(false, true) && subscriber.overflow != nil {
+				subscriber.overflow <- struct{}{}
+			}
 		}
 	}
 }

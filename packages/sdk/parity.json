@@ -116,6 +116,8 @@
         "RelayFileClientOptions",
         "RelayFileJwtClaims",
         "RelayFileRetryOptions",
+        "RelayFileTokenPair",
+        "RelayFileTokenPersister",
         "ReplayOptions",
         "ResourceAtEventResult",
         "RevisionConflictError",
@@ -153,6 +155,28 @@
         "AsyncRelayFileClient",
         "RelayFileClient"
       ]
+    },
+    {
+      "id": "checkpoint-seals",
+      "status": "ts-only",
+      "summary": "Authoritative checkpoint ownership, one-use consume, destination handback, and source resume for live migration.",
+      "tsExports": [
+        "CheckpointSeal",
+        "CheckpointSealOwnershipStatus",
+        "CheckpointSealOwnership",
+        "CheckpointSealRetentionRecord",
+        "CheckpointSealRetentionSummary",
+        "ConsumedCheckpointSeal",
+        "ConsumeCheckpointSealInput",
+        "GetAdminCheckpointSealRetentionOptions",
+        "HandbackCheckpointSealInput",
+        "IssueCheckpointSealInput",
+        "RecoverConsumedCheckpointSealInput",
+        "ReconcileAdminCheckpointSealSourceInput",
+        "ResumeCheckpointSealInput",
+        "VerifyCheckpointSealInput"
+      ],
+      "pyExports": []
     },
     {
       "id": "on-write-subscriptions",
@@ -392,12 +416,14 @@
     },
     {
       "id": "client-read-cache",
-      "status": "planned",
+      "status": "both",
       "summary": "Client-side read cache with write-through invalidation.",
       "tsExports": [
         "RelayFileReadCacheOptions"
       ],
-      "pyExports": []
+      "pyExports": [
+        "RelayFileReadCacheOptions"
+      ]
     },
     {
       "id": "sync-socket-manager",
@@ -427,6 +453,18 @@
       "pyExports": []
     },
     {
+      "id": "relayauth-path-token-refresh",
+      "status": "ts-only",
+      "summary": "Access-token provider that refreshes relay_pa path tokens against RelayAuth.",
+      "tsExports": [
+        "RelayauthPathTokenSet",
+        "RelayauthPathTokenSetupOptions",
+        "createRelayauthPathTokenAccessTokenProvider",
+        "isRelayauthRefreshToken"
+      ],
+      "pyExports": []
+    },
+    {
       "id": "workspace-seeder",
       "status": "ts-only",
       "summary": "Node filesystem and tar-based workspace seeding helpers.",
@@ -442,6 +480,7 @@
       "status": "ts-only",
       "summary": "Node process launcher and optional native relayfile-mount binary resolution.",
       "tsExports": [
+        "CheckpointAndSealInput",
         "defaultMountLauncher",
         "ensureRelayfileMount",
         "getRelayfileMountBinaryPath"

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -364,6 +365,8 @@ func (m *productizedRelayfileMock) serveHTTP(w http.ResponseWriter, r *http.Requ
 		writeMockJSON(w, http.StatusOK, mountsync.EventFeed{Events: []mountsync.FilesystemEvent{}})
 	case strings.HasSuffix(r.URL.Path, "/fs/file") && r.Method == http.MethodGet:
 		m.serveReadFile(w, r)
+	case strings.HasSuffix(r.URL.Path, "/fs/bulk-read") && r.Method == http.MethodPost:
+		m.serveBulkRead(w, r)
 	case strings.HasSuffix(r.URL.Path, "/fs/bulk") && r.Method == http.MethodPost:
 		m.serveBulkWrite(w, r)
 	default:
@@ -372,6 +375,38 @@ func (m *productizedRelayfileMock) serveHTTP(w http.ResponseWriter, r *http.Requ
 			"message": fmt.Sprintf("unhandled route %s %s", r.Method, r.URL.Path),
 		})
 	}
+}
+
+func (m *productizedRelayfileMock) serveBulkRead(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		writeMockJSON(w, http.StatusBadRequest, map[string]any{"code": "bad_request", "message": "invalid bulk-read request"})
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	files := make([]mountsync.BulkReadFileResult, 0, len(request.Paths))
+	for _, requestedPath := range request.Paths {
+		path := normalizeMockRemotePath(requestedPath)
+		file, ok := m.files[path]
+		if !ok {
+			files = append(files, mountsync.BulkReadFileResult{
+				Path:  path,
+				Error: &mountsync.BulkReadFileError{Status: http.StatusNotFound, Code: "not_found", Message: "file not found"},
+			})
+			continue
+		}
+		files = append(files, mountsync.BulkReadFileResult{
+			Path:        file.Path,
+			Revision:    file.Revision,
+			ContentType: file.ContentType,
+			Content:     file.Content,
+			Encoding:    file.Encoding,
+		})
+	}
+	writeMockJSON(w, http.StatusOK, mountsync.BulkReadResponse{Files: files})
 }
 
 func (m *productizedRelayfileMock) authorized(token string) bool {
@@ -430,6 +465,10 @@ func (m *productizedRelayfileMock) serveExport(w http.ResponseWriter, r *http.Re
 
 func (m *productizedRelayfileMock) serveTree(w http.ResponseWriter, r *http.Request) {
 	root := normalizeMockRemotePath(r.URL.Query().Get("path"))
+	depth := 1
+	if requested, err := strconv.Atoi(r.URL.Query().Get("depth")); err == nil && requested > 0 {
+		depth = requested
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -446,16 +485,17 @@ func (m *productizedRelayfileMock) serveTree(w http.ResponseWriter, r *http.Requ
 			continue
 		}
 		parts := strings.Split(relative, "/")
-		if len(parts) == 1 {
+		if len(parts) <= depth {
 			entries = append(entries, treeEntry{Path: file.Path, Type: "file", Revision: file.Revision})
-			continue
 		}
-		dirPath := normalizeMockRemotePath(root + "/" + parts[0])
-		if _, seen := seenDirs[dirPath]; seen {
-			continue
+		for directoryDepth := 1; directoryDepth < len(parts) && directoryDepth <= depth; directoryDepth++ {
+			dirPath := normalizeMockRemotePath(root + "/" + strings.Join(parts[:directoryDepth], "/"))
+			if _, seen := seenDirs[dirPath]; seen {
+				continue
+			}
+			seenDirs[dirPath] = struct{}{}
+			entries = append(entries, treeEntry{Path: dirPath, Type: "dir", Revision: "dir_rev_1"})
 		}
-		seenDirs[dirPath] = struct{}{}
-		entries = append(entries, treeEntry{Path: dirPath, Type: "dir", Revision: "dir_rev_1"})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	writeMockJSON(w, http.StatusOK, treeResponse{Path: root, Entries: entries})
@@ -618,6 +658,12 @@ func (m *productizedCloudMock) serveHTTP(w http.ResponseWriter, r *http.Request)
 	switch {
 	case r.URL.Path == "/api/v1/workspaces" && r.Method == http.MethodPost:
 		m.serveCreateWorkspace(w, r)
+	case r.URL.Path == "/api/v1/workspaces/"+m.workspaceID+"/resolve" && r.Method == http.MethodGet:
+		writeMockJSON(w, http.StatusOK, cloudWorkspaceResolveResponse{
+			CloudWorkspaceID:     m.workspaceID,
+			RelayfileWorkspaceID: m.workspaceID,
+			Provisioned:          true,
+		})
 	case r.URL.Path == "/v1/tokens/refresh" && r.Method == http.MethodPost:
 		m.serveRefreshToken(w, r)
 	case strings.HasSuffix(r.URL.Path, "/relayfile/delegated-token") && r.Method == http.MethodPost:
@@ -736,7 +782,22 @@ func (m *productizedCloudMock) serveIntegrationStatus(w http.ResponseWriter, r *
 	if got := bearerToken(r); got != m.initialAccessToken && got != m.refreshedToken {
 		m.t.Fatalf("unexpected integration status auth token: %q", got)
 	}
-	writeMockJSON(w, http.StatusOK, cloudIntegrationReadyResponse{Ready: true})
+	// Mirror the Cloud status contract: before a connect session is minted
+	// for the provider nothing is connected; afterwards the row is bound to
+	// the minted connection id.
+	provider := ""
+	if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 2 {
+		provider = parts[len(parts)-2]
+	}
+	m.mu.Lock()
+	connectionID := m.providers[provider]
+	m.mu.Unlock()
+	if connectionID == "" {
+		writeMockJSON(w, http.StatusOK, cloudIntegrationReadyResponse{Ready: false, State: "not_connected"})
+		return
+	}
+	matched := true
+	writeMockJSON(w, http.StatusOK, cloudIntegrationReadyResponse{Ready: true, State: "ready", ConnectionMatched: &matched, CurrentConnectionID: connectionID})
 }
 
 func (m *productizedCloudMock) serveIntegrationList(w http.ResponseWriter, r *http.Request) {

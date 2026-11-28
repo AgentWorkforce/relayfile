@@ -6,6 +6,56 @@ All notable changes to this package will be documented in this file.
 
 _No unreleased changes._
 
+## [0.10.56] - 2026-09-08
+
+_No user-visible changes in this release._
+
+## [0.10.55] - 2026-09-07
+
+_No user-visible changes in this release._
+
+## [0.10.54] - 2026-09-06
+
+### Fixed
+
+- Stale-daemon replacement now tolerates loaded hosts during process discovery, reports typed timeout diagnostics, and verifies the old daemon PID and socket have exited before restart.
+
+## [0.10.52] - 2026-09-01
+
+_No user-visible changes in this release._
+
+## [0.10.50] - 2026-08-25
+
+_No user-visible changes in this release._
+
+## [0.10.49] - 2026-08-24
+
+_No user-visible changes in this release._
+
+## [0.10.48] - 2026-08-23
+
+_No user-visible changes in this release._
+
+## [0.10.47] - 2026-08-23
+
+_No user-visible changes in this release._
+
+## [0.10.46] - 2026-08-22
+
+_No user-visible changes in this release._
+
+## [0.10.45] - 2026-08-18
+
+_No user-visible changes in this release._
+
+## [0.10.44] - 2026-08-16
+
+_No user-visible changes in this release._
+
+## [0.10.43] - 2026-08-15
+
+_No user-visible changes in this release._
+
 ## [0.10.42] - 2026-08-14
 
 _No user-visible changes in this release._
@@ -102,7 +152,19 @@ _No user-visible changes in this release._
 
 - Added the initial typed relayfile control-plane client.
 
-[Unreleased]: https://github.com/AgentWorkforce/relayfile/compare/v0.10.42...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relayfile/compare/v0.10.56...HEAD
+[0.10.56]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.56
+[0.10.55]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.55
+[0.10.54]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.54
+[0.10.52]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.52
+[0.10.50]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.50
+[0.10.49]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.49
+[0.10.48]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.48
+[0.10.47]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.47
+[0.10.46]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.46
+[0.10.45]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.45
+[0.10.44]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.44
+[0.10.43]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.43
 [0.10.42]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.42
 [0.10.41]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.41
 [0.10.40]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.40

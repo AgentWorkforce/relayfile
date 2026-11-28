@@ -50,14 +50,18 @@ import type {
 // ---------------------------------------------------------------------------
 
 function mockFetch(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return vi.fn().mockResolvedValue(jsonResponse(body, status, headers));
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   const headersObj = new Headers({ "content-type": "application/json", ...headers });
-  return vi.fn().mockResolvedValue({
+  return {
     ok: status >= 200 && status < 300,
     status,
     headers: headersObj,
     json: () => Promise.resolve(body),
     text: () => Promise.resolve(JSON.stringify(body)),
-  } as unknown as Response);
+  } as unknown as Response;
 }
 
 function makeWorkspaceToken(workspaceId = "ws_acme", agentName = "agent-test"): string {
@@ -66,6 +70,18 @@ function makeWorkspaceToken(workspaceId = "ws_acme", agentName = "agent-test"): 
     workspace_id: workspaceId,
     agent_name: agentName,
     aud: ["relayfile"],
+  })}.sig`;
+}
+
+// Minted delegated tokens (relay_pa_*) carry the workspace under `wks` and the
+// agent under `sub` ("agent_<name>") — not `workspace_id` / `agent_name`.
+function makeMintedWorkspaceToken(workspaceId = "rw_7ccfea89", agentName = "gil-ramp-bookkeeper"): string {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `relay_pa_${encode({ alg: "HS256", typ: "JWT" })}.${encode({
+    sub: `agent_${agentName}`,
+    org: "org_agentworkforce",
+    wks: workspaceId,
+    scopes: ["relayfile:fs:read:/ramp", "relayfile:fs:read:/ramp/*"],
   })}.sig`;
 }
 
@@ -304,6 +320,178 @@ describe("RelayFileClient — existing methods", () => {
       await broadHandle.unsubscribe();
     });
 
+    it("subscribe expands a bare directory pathScope into the exact path plus its subtree filter and delivers child events", async () => {
+      // The server treats `path=/ramp/transactions` as an EXACT match (0 child
+      // events); only `path=/ramp/transactions/**` matches the subtree. A bare
+      // directory pathScope must therefore yield BOTH filters so children arrive.
+      const fetchImpl = vi.fn(async (url: string) => {
+        if (url.includes("/fs/file?path=%2Framp%2Ftransactions%2Ftxn_1.json")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              path: "/ramp/transactions/txn_1.json",
+              revision: "rev_2",
+              contentType: "application/json",
+              content: JSON.stringify({
+                id: "txn_1",
+                provider: "ramp",
+                kind: "ramp.transaction",
+                title: "txn_1",
+                status: "cleared",
+              }),
+            }),
+            text: async () => "",
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const client = makeClient(fetchImpl as unknown as typeof fetch, {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+      const handler = vi.fn();
+
+      const handle = client.subscribe(
+        ["/ramp/transactions/**"],
+        handler,
+        { coalesce: "none", pathScope: ["/ramp/transactions"] },
+      );
+
+      await waitForExpectation(() => {
+        const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1];
+        expect(socket).toBeDefined();
+        // Both the exact-path filter AND the subtree filter are sent.
+        expect(socket!.url).toContain("path=%2Framp%2Ftransactions&");
+        expect(socket!.url).toContain("path=%2Framp%2Ftransactions%2F**");
+      });
+
+      const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1]!;
+      socket.emit("open", {});
+      socket.emit("message", {
+        data: JSON.stringify({
+          eventId: "evt_ramp_1",
+          type: "file.updated",
+          path: "/ramp/transactions/txn_1.json",
+          revision: "rev_2",
+          timestamp: "2026-05-11T00:00:00.000Z",
+        } satisfies FilesystemEvent),
+      });
+
+      // The child event is delivered — the pre-fix bug silently dropped it both
+      // server-side (0-match filter) and client-side (exact-length pathScope).
+      await waitForExpectation(() => {
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      expect(handler.mock.calls[0]?.[0]).toMatchObject({
+        id: "evt_ramp_1",
+        resource: { path: "/ramp/transactions/txn_1.json", provider: "ramp" },
+      });
+
+      await handle.unsubscribe();
+    });
+
+    it("subscribe leaves a wildcarded pathScope untouched (no directory broadening)", async () => {
+      const client = makeClient(mockFetch({}) as unknown as typeof fetch, {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+      const handle = client.subscribe(
+        ["/ramp/transactions/**"],
+        vi.fn(),
+        { coalesce: "none", pathScope: ["/ramp/transactions/**"] },
+      );
+
+      await waitForExpectation(() => {
+        const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1];
+        expect(socket).toBeDefined();
+        expect(socket!.url).toContain("path=%2Framp%2Ftransactions%2F**");
+        // No bare exact-path filter is added for an already-wildcarded scope.
+        expect(socket!.url).not.toContain("path=%2Framp%2Ftransactions&");
+      });
+
+      await handle.unsubscribe();
+    });
+
+    it("subscribe treats a wildcard-free file-looking pathScope as a DIRECTORY scope (matches descendants)", async () => {
+      // Option A (deliberate API design): a wildcard-free pathScope entry is a
+      // directory subtree scope, even when it looks like a file. Relayfile
+      // creates descendants under file-looking paths (e.g.
+      // /linear/issues/ENG-1.json/replies/draft.json), so a bare path is never
+      // treated as exact-file — it matches the node AND its whole subtree.
+      const fetchImpl = vi.fn(async (url: string) => {
+        if (url.includes("/fs/file?path=%2Flinear%2Fissues%2FENG-1.json%2Freplies%2Fdraft.json")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              path: "/linear/issues/ENG-1.json/replies/draft.json",
+              revision: "rev_1",
+              contentType: "application/json",
+              content: JSON.stringify({ id: "draft", provider: "linear", kind: "linear.reply" }),
+            }),
+            text: async () => "",
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const client = makeClient(fetchImpl as unknown as typeof fetch, {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+      const handler = vi.fn();
+      const handle = client.subscribe(
+        ["/linear/issues/**"],
+        handler,
+        { coalesce: "none", pathScope: ["/linear/issues/ENG-1.json"] },
+      );
+
+      await waitForExpectation(() => {
+        const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1];
+        expect(socket).toBeDefined();
+        // The bare path is expanded to {exact, exact + "/**"} so its subtree is covered.
+        expect(socket!.url).toContain("path=%2Flinear%2Fissues%2FENG-1.json&");
+        expect(socket!.url).toContain("path=%2Flinear%2Fissues%2FENG-1.json%2F**");
+      });
+
+      const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1]!;
+      socket.emit("open", {});
+      socket.emit("message", {
+        data: JSON.stringify({
+          eventId: "evt_linear_reply_1",
+          type: "file.updated",
+          path: "/linear/issues/ENG-1.json/replies/draft.json",
+          revision: "rev_1",
+          timestamp: "2026-05-11T00:00:00.000Z",
+        } satisfies FilesystemEvent),
+      });
+
+      // A descendant under the file-looking scope IS delivered (directory semantics).
+      await waitForExpectation(() => {
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      expect(handler.mock.calls[0]?.[0]).toMatchObject({
+        id: "evt_linear_reply_1",
+        resource: { path: "/linear/issues/ENG-1.json/replies/draft.json" },
+      });
+
+      await handle.unsubscribe();
+    });
+
+    it("subscribe defaults from=now for a fresh subscription (matching connectWebSocket)", async () => {
+      const client = makeClient(mockFetch({}) as unknown as typeof fetch, {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+      const handle = client.subscribe(["/ramp/**"], vi.fn(), { coalesce: "none" });
+
+      await waitForExpectation(() => {
+        const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1];
+        expect(socket).toBeDefined();
+        expect(socket!.url).toContain("from=now");
+      });
+
+      await handle.unsubscribe();
+    });
+
     it("subscribe uses the acl token transport and coalesces rapid writes to one event", async () => {
       vi.useFakeTimers();
       try {
@@ -408,6 +596,59 @@ describe("RelayFileClient — existing methods", () => {
         "RelayFile proactive-runtime APIs require a workspace-scoped JWT",
       );
       expect(fetchImpl).not.toHaveBeenCalled();
+    });
+
+    it("resolves the workspace id from the wks claim on minted delegated tokens", async () => {
+      const fetchImpl = vi.fn(async (url: string) => {
+        if (url.includes("/fs/file?path=%2Framp%2Finvoices%2FINV-1.json")) {
+          return jsonResponse({
+            path: "/ramp/invoices/INV-1.json",
+            contentType: "application/json",
+            content: JSON.stringify({
+              id: "INV-1",
+              provider: "ramp",
+              kind: "ramp.invoice",
+              title: "INV-1",
+              status: "Cleared",
+            }),
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      // No `workspace_id`/`agent_name` claims — only `wks` and `sub` as the cloud mints them.
+      const client = makeClient(fetchImpl as unknown as typeof fetch, {
+        token: makeMintedWorkspaceToken("rw_7ccfea89", "gil-ramp-bookkeeper"),
+      });
+      const handler = vi.fn();
+
+      const handle = client.subscribe(["/ramp/**"], handler, { coalesce: "none" });
+
+      await waitForExpectation(() => {
+        const lastSocket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1];
+        expect(lastSocket?.url).toContain("/v1/workspaces/rw_7ccfea89/fs/ws?");
+      });
+      const socket = ProactiveMockWebSocket.instances[ProactiveMockWebSocket.instances.length - 1]!;
+      socket.emit("open", {});
+      socket.emit("message", {
+        data: JSON.stringify({
+          eventId: "evt_ramp_1",
+          type: "file.updated",
+          path: "/ramp/invoices/INV-1.json",
+          revision: "rev_2",
+          timestamp: "2026-05-11T00:00:00.000Z",
+        } satisfies FilesystemEvent),
+      });
+
+      await waitForExpectation(() => {
+        expect(handler).toHaveBeenCalledTimes(1);
+      });
+      expect(handler.mock.calls[0]?.[0]).toMatchObject({
+        id: "evt_ramp_1",
+        workspace: "rw_7ccfea89",
+        agentId: "gil-ramp-bookkeeper",
+      });
+
+      await handle.unsubscribe();
     });
 
     it("getResourceAtEvent reuses the retained cache before calling the API", async () => {
@@ -625,6 +866,38 @@ describe("RelayFileClient — existing methods", () => {
       expect(fetchImpl).toHaveBeenCalledTimes(2);
 
       await connection.unsubscribe();
+    });
+
+    it("delivers the WS error event to handlers without throwing when ErrorEvent is undefined (Node)", async () => {
+      // Regression: the browser-only `ErrorEvent` global is undefined under
+      // Node. If the WS "error" handler references it unguarded it throws
+      // `ReferenceError: ErrorEvent is not defined` — an uncaught exception that
+      // crashes the process and defeats the SDK's own auto-reconnect.
+      expect(typeof ErrorEvent).toBe("undefined");
+
+      const client = makeClient(mockFetch({}) as unknown as typeof fetch, {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+
+      const connection = client.connectWebSocket("ws_acme", {
+        token: makeWorkspaceToken("ws_acme", "support-agent"),
+      });
+
+      const socket = await waitForWebSocket();
+
+      const received: Array<Event | Error> = [];
+      connection.on("error", (event) => {
+        received.push(event);
+      });
+
+      const wsError = { type: "error", message: "socket hang up" } as unknown as Event;
+      expect(() => socket.emit("error", wsError)).not.toThrow();
+
+      expect(received).toHaveLength(1);
+      // When ErrorEvent is undefined, the raw event is forwarded unchanged.
+      expect(received[0]).toBe(wsError);
+
+      connection.close();
     });
 
     it("keeps acl token context for replayed change expansion", async () => {
@@ -1153,12 +1426,14 @@ describe("RelayFileClient — existing methods", () => {
           { path: "/readme.md", type: "file", revision: "rev_2" },
         ],
         nextCursor: null,
+        totalFiles: 2,
       };
       const f = mockFetch(payload);
       const client = makeClient(f);
       const res = await client.listTree("ws_acme");
       expect(res.entries).toHaveLength(2);
       expect(res.entries[0]!.path).toBe("/zendesk");
+      expect(res.totalFiles).toBe(2);
       const url = f.mock.calls[0]![0] as string;
       expect(url).toContain("/v1/workspaces/ws_acme/fs/tree");
     });
@@ -1190,6 +1465,105 @@ describe("RelayFileClient — existing methods", () => {
       const res = await client.readFile("ws_acme", "/zendesk/tickets/48291.json");
       expect(res.content).toBe('{"id":48291}');
       expect(res.revision).toBe("rev_3");
+    });
+
+    it("revalidates with the server's opaque ETag verbatim and serves a 304 from the byte cache", async () => {
+      const contentHash = "a".repeat(64);
+      const payload: FileReadResponse = {
+        path: "/cached.txt",
+        revision: "rev_1",
+        contentType: "text/plain",
+        content: "cached",
+        contentHash,
+      };
+      // The ETag is opaque: it is not the bare content hash, and the client
+      // must echo it exactly rather than derive one from `contentHash`.
+      const etag = `"${contentHash}:rev_1"`;
+      const f = vi.fn()
+        .mockResolvedValueOnce(jsonResponse(payload, 200, { ETag: etag }))
+        .mockResolvedValueOnce(jsonResponse(undefined, 304, { ETag: etag }))
+        .mockResolvedValueOnce(jsonResponse(undefined, 304, { ETag: etag }));
+      const client = makeClient(f);
+
+      await client.readFile("ws_acme", payload.path);
+      const cached = await client.readFile("ws_acme", payload.path);
+      await client.readFile("ws_acme", payload.path);
+
+      expect(cached).toEqual(payload);
+      for (const call of [1, 2]) {
+        expect((f.mock.calls[call]![1] as RequestInit).headers).toMatchObject({ "If-None-Match": etag });
+      }
+    });
+
+    it("sends no If-None-Match when the server returned no ETag", async () => {
+      const payload: FileReadResponse = {
+        path: "/no-etag.txt", revision: "rev_1", contentType: "text/plain", content: "x", contentHash: "d".repeat(64),
+      };
+      const f = vi.fn()
+        .mockResolvedValueOnce(jsonResponse(payload))
+        .mockResolvedValueOnce(jsonResponse(payload));
+      const client = makeClient(f);
+
+      await client.readFile("ws_acme", payload.path);
+      await client.readFile("ws_acme", payload.path);
+
+      expect((f.mock.calls[1]![1] as RequestInit).headers).not.toHaveProperty("If-None-Match");
+    });
+
+    it("keeps per-path metadata separate when two paths share identical bytes", async () => {
+      const contentHash = "b".repeat(64);
+      const a: FileReadResponse = { path: "/a.txt", revision: "rev_a", contentType: "text/plain", content: "hello", contentHash };
+      const b: FileReadResponse = { path: "/b.txt", revision: "rev_b", contentType: "text/markdown", content: "hello", contentHash };
+      const f = vi.fn()
+        .mockResolvedValueOnce(jsonResponse(a, 200, { ETag: '"etag-a"' }))
+        .mockResolvedValueOnce(jsonResponse(b, 200, { ETag: '"etag-b"' }))
+        .mockResolvedValueOnce(jsonResponse(undefined, 304))
+        .mockResolvedValueOnce(jsonResponse(undefined, 304));
+      const client = makeClient(f);
+
+      await client.readFile("ws_acme", "/a.txt");
+      await client.readFile("ws_acme", "/b.txt");
+      const againA = await client.readFile("ws_acme", "/a.txt");
+      const againB = await client.readFile("ws_acme", "/b.txt");
+
+      expect(againA).toEqual(a);
+      expect(againB).toEqual(b);
+      expect((f.mock.calls[2]![1] as RequestInit).headers).toMatchObject({ "If-None-Match": '"etag-a"' });
+      expect((f.mock.calls[3]![1] as RequestInit).headers).toMatchObject({ "If-None-Match": '"etag-b"' });
+    });
+
+    it("never serves hashless responses from the cache", async () => {
+      const first: FileReadResponse = { path: "/legacy.txt", revision: "rev_1", contentType: "text/plain", content: "old" };
+      const second: FileReadResponse = { path: "/legacy.txt", revision: "rev_2", contentType: "text/plain", content: "new" };
+      const f = vi.fn()
+        .mockResolvedValueOnce(jsonResponse(first, 200, { ETag: '"rev_1"' }))
+        .mockResolvedValueOnce(jsonResponse(second, 200, { ETag: '"rev_2"' }));
+      const client = makeClient(f);
+
+      await client.readFile("ws_acme", "/legacy.txt");
+      const again = await client.readFile("ws_acme", "/legacy.txt");
+
+      expect(f).toHaveBeenCalledTimes(2);
+      expect((f.mock.calls[1]![1] as RequestInit).headers).not.toHaveProperty("If-None-Match");
+      expect(again).toEqual(second);
+    });
+
+    it("evicts least-recently-used content when the decoded byte cap is exceeded", async () => {
+      const files = ["a", "b", "a"].map((name) => ({
+        path: `/${name}.txt`, revision: "rev_1", contentType: "text/plain",
+        content: name.repeat(4), contentHash: name.repeat(64),
+      } satisfies FileReadResponse));
+      const f = vi.fn().mockImplementation(() => {
+        const file = files.shift()!;
+        return Promise.resolve(jsonResponse(file, 200, { ETag: `"${file.contentHash}:${file.revision}"` }));
+      });
+      const client = new RelayFileClient({ baseUrl: "https://relay.test", token: "tok", fetchImpl: f, readCache: { maxBytes: 4 } });
+
+      await client.readFile("ws", "/a.txt");
+      await client.readFile("ws", "/b.txt");
+      await client.readFile("ws", "/a.txt");
+
+      expect((f.mock.calls[2]![1] as RequestInit).headers).not.toHaveProperty("If-None-Match");
     });
   });
 
@@ -1259,6 +1633,151 @@ describe("RelayFileClient — existing methods", () => {
       });
       const body = JSON.parse((f.mock.calls[0]![1] as RequestInit).body as string);
       expect(body.contentIdentity).toBeUndefined();
+    });
+  });
+
+  describe("file read cache invalidation after failed writes", () => {
+    const workspaceId = "ws_cache";
+    const path = "/indexes/pulls.json";
+    const staleFile: FileReadResponse = {
+      path,
+      revision: "rev_loser",
+      contentType: "application/json",
+      content: '{"pulls":["loser"]}',
+      contentHash: "c".repeat(64),
+    };
+    // Cached reads are revalidated with If-None-Match; an unconditional GET
+    // after a failed write proves the cache entry was invalidated.
+    const isConditional = (init: RequestInit) =>
+      Boolean((init.headers as Record<string, string> | undefined)?.["If-None-Match"]);
+    const conflict = {
+      code: "revision_conflict",
+      message: "Conflict",
+      expectedRevision: "rev_loser",
+      currentRevision: "rev_winner",
+    };
+
+    it("makes a real read request after a conflicting write instead of serving the populated cache", async () => {
+      const unconditionalReads: boolean[] = [];
+      const f = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+        if (init.method === "GET") {
+          unconditionalReads.push(!isConditional(init));
+          return Promise.resolve(isConditional(init) ? jsonResponse(undefined, 304) : jsonResponse(staleFile, 200, { ETag: '"stale-etag"' }));
+        }
+        return Promise.resolve(jsonResponse(conflict, 409));
+      });
+      const client = makeClient(f);
+
+      await client.readFile(workspaceId, path);
+      await client.readFile(workspaceId, path);
+      expect(unconditionalReads).toEqual([true, false]);
+
+      await expect(client.writeFile({
+        workspaceId,
+        path,
+        baseRevision: "rev_loser",
+        content: '{"pulls":["mine"]}',
+        contentType: "application/json",
+      })).rejects.toThrow(RevisionConflictError);
+
+      await client.readFile(workspaceId, path);
+      expect(unconditionalReads).toEqual([true, false, true]);
+    });
+
+    it("observes the winning revision on an immediate read after a conflicting write", async () => {
+      let readRequests = 0;
+      const winningFile: FileReadResponse = {
+        ...staleFile,
+        revision: "rev_winner",
+        content: '{"pulls":["winner"]}',
+      };
+      const f = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+        if (init.method === "GET") {
+          readRequests += 1;
+          return Promise.resolve(jsonResponse(readRequests === 1 ? staleFile : winningFile));
+        }
+        return Promise.resolve(jsonResponse(conflict, 409));
+      });
+      const client = makeClient(f);
+
+      const losingRead = await client.readFile(workspaceId, path);
+      expect(losingRead.revision).toBe("rev_loser");
+
+      await expect(client.writeFile({
+        workspaceId,
+        path,
+        baseRevision: losingRead.revision,
+        content: '{"pulls":["mine"]}',
+        contentType: "application/json",
+      })).rejects.toThrow(RevisionConflictError);
+
+      const retryRead = await client.readFile(workspaceId, path);
+      expect(retryRead).toMatchObject({
+        revision: "rev_winner",
+        content: '{"pulls":["winner"]}',
+      });
+      expect(f.mock.calls.map(([, init]) => (init as RequestInit).method)).toEqual([
+        "GET",
+        "PUT",
+        "GET",
+      ]);
+    });
+
+    it.each<{
+      name: string;
+      attempt: (client: RelayFileClient) => Promise<unknown>;
+    }>([
+      {
+        name: "mergeFile",
+        attempt: (client) => client.mergeFile({
+          workspaceId,
+          path,
+          strategy: "three-way-lines-v1",
+          content: '{"pulls":["mine"]}',
+          baseRevision: "rev_loser",
+          baseContent: staleFile.content,
+          contentType: "application/json",
+        }),
+      },
+      {
+        name: "bulkWrite",
+        attempt: (client) => client.bulkWrite({
+          workspaceId,
+          files: [{
+            path,
+            content: '{"pulls":["mine"]}',
+            contentType: "application/json",
+            ifMatch: "rev_loser",
+          }],
+        }),
+      },
+      {
+        name: "deleteFile",
+        attempt: (client) => client.deleteFile({
+          workspaceId,
+          path,
+          baseRevision: "rev_loser",
+        }),
+      },
+    ])("$name invalidates a populated cache when the request fails", async ({ attempt }) => {
+      const unconditionalReads: boolean[] = [];
+      const f = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+        if (init.method === "GET") {
+          unconditionalReads.push(!isConditional(init));
+          return Promise.resolve(isConditional(init) ? jsonResponse(undefined, 304) : jsonResponse(staleFile, 200, { ETag: '"stale-etag"' }));
+        }
+        return Promise.resolve(jsonResponse(conflict, 409));
+      });
+      const client = makeClient(f);
+
+      await client.readFile(workspaceId, path);
+      await client.readFile(workspaceId, path);
+      expect(unconditionalReads).toEqual([true, false]);
+
+      await expect(attempt(client)).rejects.toThrow();
+      await client.readFile(workspaceId, path);
+
+      expect(unconditionalReads).toEqual([true, false, true]);
     });
   });
 
@@ -1410,6 +1929,227 @@ describe("RelayFileClient — existing methods", () => {
           },
           { path: "/b.md", content: "b", encoding: "utf-8" },
         ],
+      });
+    });
+  });
+
+  describe("checkpoint seals", () => {
+    const seal = {
+      sealId: "cps_123",
+      sealToken: "opaque-token",
+      workspaceId: "ws_acme",
+      root: "/sessions",
+      sessionId: "thread-1",
+      generation: 4,
+      digest: `sha256:${"a".repeat(64)}`,
+      workspaceRevision: "rev_9",
+      eventCursor: "evt_9",
+      issuedAt: "2026-08-23T12:00:00Z",
+      expiresAt: "2026-08-23T12:01:00Z",
+    };
+
+    it("issues using a convergence assertion while preserving the server response", async () => {
+      const f = mockFetch(seal, 201);
+      const client = makeClient(f);
+      await expect(client.issueCheckpointSeal({
+        workspaceId: "ws_acme",
+        root: "/sessions",
+        sessionId: "thread-1",
+        generation: 4,
+        expectedDigest: seal.digest,
+        issuanceIdempotencyKey: "source-issue-attempt-1",
+        ttlSeconds: 60,
+      })).resolves.toEqual(seal);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        root: "/sessions",
+        sessionId: "thread-1",
+        generation: 4,
+        expectedDigest: seal.digest,
+        issuanceIdempotencyKey: "source-issue-attempt-1",
+        ttlSeconds: 60,
+      });
+    });
+
+    it("reuses the persisted issuance key on a response-loss retry", async () => {
+      const fetchImpl = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          code: "internal_error",
+          message: "response lost"
+        }), {
+          status: 500,
+          headers: { "content-type": "application/json" }
+        }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(seal), {
+          status: 201,
+          headers: { "content-type": "application/json" }
+        })) as unknown as typeof fetch;
+      const client = new RelayFileClient({
+        baseUrl: "https://relay.test",
+        token: "tok_test",
+        fetchImpl,
+        retry: { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 }
+      });
+
+      await expect(client.issueCheckpointSeal({
+        workspaceId: "ws_acme",
+        root: "/sessions",
+        sessionId: "thread-1",
+        generation: 4,
+        expectedDigest: seal.digest,
+        issuanceIdempotencyKey: "source-issue-attempt-1",
+        ttlSeconds: 60
+      })).resolves.toEqual(seal);
+
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      const first = JSON.parse((fetchImpl.mock.calls[0]![1] as RequestInit).body as string);
+      const second = JSON.parse((fetchImpl.mock.calls[1]![1] as RequestInit).body as string);
+      expect(second).toEqual(first);
+      expect(second.issuanceIdempotencyKey).toBe("source-issue-attempt-1");
+    });
+
+    it("consumes by opaque token and bound identity without a caller digest", async () => {
+      const consumed = { ...seal, sealToken: undefined, consumedAt: "2026-08-23T12:00:05Z" };
+      const f = mockFetch(consumed);
+      const client = makeClient(f);
+      await expect(client.consumeCheckpointSeal({
+        workspaceId: "ws_acme",
+        sealToken: "opaque-token",
+        root: "/sessions",
+        sessionId: "thread-1",
+        generation: 4,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+      })).resolves.toEqual(consumed);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals/consume");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        sealToken: "opaque-token",
+        root: "/sessions",
+        sessionId: "thread-1",
+        generation: 4,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+      });
+    });
+
+    it("recovers a committed consume by stable identity without the seal token", async () => {
+      const consumed = { ...seal, sealToken: undefined, consumedAt: "2026-08-23T12:00:05Z" };
+      const f = mockFetch(consumed);
+      const client = makeClient(f);
+      await expect(client.recoverConsumedCheckpointSeal({
+        workspaceId: "ws_acme",
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+      })).resolves.toEqual(consumed);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals/recover-consume");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+      });
+    });
+
+    it("re-attests only the safe consumed receipt and never sends sealToken", async () => {
+      const consumed = { ...seal, sealToken: undefined, consumedAt: "2026-08-23T12:00:05Z" };
+      const f = mockFetch(consumed);
+      const client = makeClient(f);
+      await expect(client.verifyCheckpointSeal({
+        workspaceId: "ws_acme",
+        receipt: consumed,
+      })).resolves.toEqual(consumed);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals/verify");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        sealId: seal.sealId,
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        digest: seal.digest,
+        workspaceRevision: seal.workspaceRevision,
+        eventCursor: seal.eventCursor,
+        issuedAt: seal.issuedAt,
+        expiresAt: seal.expiresAt,
+        consumedAt: consumed.consumedAt,
+      });
+    });
+
+    it("hands back with the original consumer identity and final convergence assertion", async () => {
+      const consumed = { ...seal, sealToken: undefined, consumedAt: "2026-08-23T12:00:05Z" };
+      const proof = {
+        sealId: seal.sealId,
+        workspaceId: seal.workspaceId,
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        status: "released" as const,
+        digest: `sha256:${"b".repeat(64)}`,
+        workspaceRevision: "rev_10",
+        eventCursor: "evt_10",
+        consumedAt: consumed.consumedAt,
+        releasedAt: "2026-08-23T13:00:00Z",
+      };
+      const f = mockFetch(proof);
+      const client = makeClient(f);
+      await expect(client.handbackCheckpointSeal({
+        workspaceId: "ws_acme",
+        phase: "commit",
+        receipt: consumed,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+        handbackIdempotencyKey: "cloud-handback-attempt-1",
+        expectedDigest: proof.digest,
+      })).resolves.toEqual(proof);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals/handback");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        phase: "commit",
+        sealId: seal.sealId,
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        consumedAt: consumed.consumedAt,
+        consumerIdempotencyKey: "cloud-acquire-attempt-1",
+        handbackIdempotencyKey: "cloud-handback-attempt-1",
+        expectedDigest: proof.digest,
+      });
+    });
+
+    it("resumes source ownership with the original token without echoing it", async () => {
+      const proof = {
+        sealId: seal.sealId,
+        workspaceId: seal.workspaceId,
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        status: "source-resumed" as const,
+        digest: seal.digest,
+        workspaceRevision: seal.workspaceRevision,
+        eventCursor: seal.eventCursor,
+        consumedAt: "2026-08-23T12:00:05Z",
+        releasedAt: "2026-08-23T13:00:00Z",
+        sourceResumedAt: "2026-08-23T13:00:05Z",
+      };
+      const f = mockFetch(proof);
+      const client = makeClient(f);
+      await expect(client.resumeCheckpointSeal({
+        workspaceId: "ws_acme",
+        sealToken: "opaque-token",
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        resumeIdempotencyKey: "source-resume-attempt-1",
+      })).resolves.toEqual(proof);
+      expect(f.mock.calls[0]![0]).toContain("/v1/workspaces/ws_acme/sync/checkpoint-seals/resume");
+      const init = f.mock.calls[0]![1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({
+        sealToken: "opaque-token",
+        root: seal.root,
+        sessionId: seal.sessionId,
+        generation: seal.generation,
+        resumeIdempotencyKey: "source-resume-attempt-1",
       });
     });
   });
@@ -1732,6 +2472,75 @@ describe("RelayFileClient — existing methods", () => {
       expect(res.status).toBe("queued");
       const url = f.mock.calls[0]![0] as string;
       expect(url).toContain("/v1/admin/replay/envelope/env_1");
+    });
+
+    it("gets bearer-free checkpoint retention metrics by workspace", async () => {
+      const payload = {
+        generatedAt: "2026-08-23T12:00:00Z",
+        unresumedTotal: 1,
+        unresumedByWorkspace: { ws_acme: 1 },
+        records: [{
+          sealId: "cps_1",
+          workspaceId: "ws_acme",
+          root: "/",
+          sessionId: "thread-1",
+          generation: 1,
+          ownershipStatus: "unconsumed",
+          issuedAt: "2026-08-23T11:59:00Z",
+          expiresAt: "2026-08-23T12:00:00Z"
+        }]
+      } as const;
+      const f = mockFetch(payload);
+      const client = makeClient(f);
+
+      await expect(client.getAdminCheckpointSealRetention({
+        workspaceId: "ws_acme",
+        correlationId: "corr-retention"
+      })).resolves.toEqual(payload);
+      expect(f.mock.calls[0]![0]).toBe(
+        "https://relay.test/v1/admin/checkpoint-seals?workspaceId=ws_acme"
+      );
+    });
+
+    it("posts an explicitly fenced checkpoint source reconciliation", async () => {
+      const payload = {
+        sealId: "cps_1",
+        workspaceId: "ws_acme",
+        root: "/",
+        sessionId: "thread-1",
+        generation: 1,
+        ownershipStatus: "source-resumed",
+        issuedAt: "2026-08-23T11:59:00Z",
+        expiresAt: "2026-08-23T12:00:00Z",
+        sourceResumedAt: "2026-08-23T12:05:00Z",
+        adminReconciledAt: "2026-08-23T12:05:00Z"
+      } as const;
+      const f = mockFetch(payload);
+      const client = makeClient(f);
+
+      await expect(client.reconcileAdminCheckpointSealSource({
+        sealId: "cps_1",
+        workspaceId: "ws_acme",
+        root: "/",
+        sessionId: "thread-1",
+        generation: 1,
+        expectedOwnershipStatus: "unconsumed",
+        reconciliationIdempotencyKey: "admin-reconcile-1",
+        confirmSourceReady: true
+      })).resolves.toEqual(payload);
+      expect(f.mock.calls[0]![0]).toBe(
+        "https://relay.test/v1/admin/checkpoint-seals/cps_1/reconcile-source"
+      );
+      expect(JSON.parse((f.mock.calls[0]![1] as RequestInit).body as string))
+        .toEqual({
+          workspaceId: "ws_acme",
+          root: "/",
+          sessionId: "thread-1",
+          generation: 1,
+          expectedOwnershipStatus: "unconsumed",
+          reconciliationIdempotencyKey: "admin-reconcile-1",
+          confirmSourceReady: true
+        });
     });
   });
 
@@ -2301,6 +3110,169 @@ describe("RelayFileClient — retry", () => {
     const res = await client.listTree("ws_1");
     expect(res.entries).toEqual([]);
     expect(calls).toBe(2);
+  });
+
+  it("retries a 429 workspace_busy and waits the server-advertised retryAfterSeconds", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const f = vi.fn().mockImplementation(() => {
+        calls++;
+        if (calls < 2) {
+          return Promise.resolve({
+            ok: false,
+            status: 429,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: () =>
+              Promise.resolve({
+                code: "workspace_busy",
+                message: "workspace durable object is busy; retry after the advertised delay",
+                correlationId: "c_busy",
+                details: { retryAfterSeconds: 5, reason: "durable_object_overloaded" },
+              }),
+            text: () => Promise.resolve(""),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: () => Promise.resolve({ path: "/", entries: [], nextCursor: null }),
+          text: () => Promise.resolve("{}"),
+        });
+      }) as unknown as typeof fetch;
+
+      const client = new RelayFileClient({
+        baseUrl: "https://relay.test",
+        token: "tok",
+        fetchImpl: f,
+        // maxDelayMs is deliberately far below the advertised 5s. The old code
+        // truncated the delay to maxDelayMs and retried into the still-busy DO;
+        // the fix honors the advertised delay instead.
+        retry: { maxRetries: 3, baseDelayMs: 1, maxDelayMs: 5, jitterRatio: 0 },
+      });
+
+      const promise = client.listTree("ws_1");
+
+      // Advancing less than the advertised 5s must NOT trigger the retry.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f).toHaveBeenCalledTimes(1);
+
+      // Crossing 5s fires the retry, which succeeds.
+      await vi.advanceTimersByTimeAsync(3000);
+      const res = await promise;
+      expect(res.entries).toEqual([]);
+      expect(f).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prefers the Retry-After header over a body retryAfterSeconds when both are present", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const f = vi.fn().mockImplementation(() => {
+        calls++;
+        if (calls < 2) {
+          return Promise.resolve({
+            ok: false,
+            status: 429,
+            headers: new Headers({
+              "content-type": "application/json",
+              // Explicit header says 1s; body says 5s. The header must win.
+              "retry-after": "1",
+            }),
+            json: () =>
+              Promise.resolve({
+                code: "workspace_busy",
+                message: "busy",
+                correlationId: "c_both",
+                details: { retryAfterSeconds: 5, reason: "durable_object_overloaded" },
+              }),
+            text: () => Promise.resolve(""),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: () => Promise.resolve({ path: "/", entries: [], nextCursor: null }),
+          text: () => Promise.resolve("{}"),
+        });
+      }) as unknown as typeof fetch;
+
+      const client = new RelayFileClient({
+        baseUrl: "https://relay.test",
+        token: "tok",
+        fetchImpl: f,
+        // maxDelayMs is high enough not to clamp the 1s header value.
+        retry: { maxRetries: 3, baseDelayMs: 1, maxDelayMs: 10_000, jitterRatio: 0 },
+      });
+
+      const promise = client.listTree("ws_1");
+
+      // The 1s header fires the retry; the 5s body value must NOT be honored.
+      await vi.advanceTimersByTimeAsync(1000);
+      const res = await promise;
+      expect(res.entries).toEqual([]);
+      expect(f).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores a body retryAfterSeconds on a 5xx and uses normal backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const f = vi.fn().mockImplementation(() => {
+        calls++;
+        if (calls < 2) {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: () =>
+              Promise.resolve({
+                code: "internal_error",
+                message: "unavailable",
+                correlationId: "c_5xx",
+                // A 5xx body must NOT be treated as an advertised backpressure
+                // delay; retryAfterSeconds is a 429-only signal.
+                details: { retryAfterSeconds: 5 },
+              }),
+            text: () => Promise.resolve(""),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: () => Promise.resolve({ path: "/", entries: [], nextCursor: null }),
+          text: () => Promise.resolve("{}"),
+        });
+      }) as unknown as typeof fetch;
+
+      const client = new RelayFileClient({
+        baseUrl: "https://relay.test",
+        token: "tok",
+        fetchImpl: f,
+        // maxDelayMs caps the backoff well below the 5s body value. If the body
+        // were (wrongly) honored, the retry would wait 5s instead of <=5ms.
+        retry: { maxRetries: 3, baseDelayMs: 1, maxDelayMs: 5, jitterRatio: 0 },
+      });
+
+      const promise = client.listTree("ws_1");
+
+      // Backoff is capped at maxDelayMs (5ms), so a tiny advance fires the retry.
+      await vi.advanceTimersByTimeAsync(5);
+      const res = await promise;
+      expect(res.entries).toEqual([]);
+      expect(f).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not retry on abort", async () => {

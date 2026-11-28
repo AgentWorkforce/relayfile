@@ -37,6 +37,9 @@ type outboxRecord struct {
 	ContentType       string       `json:"contentType"`
 	Content           string       `json:"content"`
 	Encoding          string       `json:"encoding,omitempty"`
+	Type              string       `json:"type,omitempty"`
+	Target            string       `json:"target,omitempty"`
+	Mode              uint32       `json:"mode,omitempty"`
 	Hash              string       `json:"hash"`
 	Exists            bool         `json:"exists"`
 	Status            outboxStatus `json:"status"`
@@ -149,7 +152,11 @@ func (s *Syncer) saveOutboxRecord(record outboxRecord) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(s.pendingOutboxPath(record.CommandID), data, 0o644)
+	if err := writeFileAtomic(s.pendingOutboxPath(record.CommandID), data, 0o644); err != nil {
+		return err
+	}
+	s.cachePendingOutboxRecord(record)
+	return nil
 }
 
 func (s *Syncer) readOutboxRecord(path string) (outboxRecord, error) {
@@ -166,6 +173,7 @@ func (s *Syncer) readOutboxRecord(path string) (outboxRecord, error) {
 	record.WorkspaceID = strings.TrimSpace(record.WorkspaceID)
 	record.ContentType = strings.TrimSpace(record.ContentType)
 	record.Encoding = normalizeEncoding(record.Encoding)
+	record.Type = normalizeRemoteType(record.Type)
 	record.Hash = strings.TrimSpace(record.Hash)
 	record.OpID = strings.TrimSpace(record.OpID)
 	record.DispatchStatus = strings.TrimSpace(record.DispatchStatus)
@@ -213,18 +221,82 @@ func (s *Syncer) listPendingOutboxRecords() ([]outboxRecord, error) {
 }
 
 func (s *Syncer) findPendingOutboxByPath(remotePath string) ([]outboxRecord, error) {
-	records, err := s.listPendingOutboxRecords()
-	if err != nil {
+	remotePath = normalizeRemotePath(remotePath)
+	if err := s.ensurePendingOutboxIndex(); err != nil {
 		return nil, err
 	}
-	remotePath = normalizeRemotePath(remotePath)
-	matched := make([]outboxRecord, 0, 1)
-	for _, record := range records {
-		if record.RemotePath == remotePath {
-			matched = append(matched, record)
-		}
+	s.outboxIndexMu.Lock()
+	byCommand := s.outboxByPath[remotePath]
+	matched := make([]outboxRecord, 0, len(byCommand))
+	for _, record := range byCommand {
+		matched = append(matched, record)
 	}
+	s.outboxIndexMu.Unlock()
+	sortOutboxRecords(matched)
 	return matched, nil
+}
+
+func (s *Syncer) ensurePendingOutboxIndex() error {
+	s.outboxIndexMu.Lock()
+	defer s.outboxIndexMu.Unlock()
+	if s.outboxIndexLoaded {
+		return nil
+	}
+	records, err := s.listPendingOutboxRecords()
+	if err != nil {
+		return err
+	}
+	if s.outboxByPath == nil {
+		s.outboxByPath = make(map[string]map[string]outboxRecord)
+	}
+	for _, record := range records {
+		s.cachePendingOutboxRecordLocked(record)
+	}
+	s.outboxIndexLoaded = true
+	return nil
+}
+
+func (s *Syncer) cachePendingOutboxRecord(record outboxRecord) {
+	s.outboxIndexMu.Lock()
+	defer s.outboxIndexMu.Unlock()
+	s.cachePendingOutboxRecordLocked(record)
+}
+
+func (s *Syncer) cachePendingOutboxRecordLocked(record outboxRecord) {
+	remotePath := normalizeRemotePath(record.RemotePath)
+	commandID := strings.TrimSpace(record.CommandID)
+	if remotePath == "/" || commandID == "" {
+		return
+	}
+	if s.outboxByPath == nil {
+		s.outboxByPath = make(map[string]map[string]outboxRecord)
+	}
+	if s.outboxByPath[remotePath] == nil {
+		s.outboxByPath[remotePath] = make(map[string]outboxRecord)
+	}
+	record.RemotePath = remotePath
+	record.CommandID = commandID
+	s.outboxByPath[remotePath][commandID] = record
+}
+
+func (s *Syncer) removePendingOutboxRecordFromCache(record outboxRecord) {
+	s.outboxIndexMu.Lock()
+	defer s.outboxIndexMu.Unlock()
+	remotePath := normalizeRemotePath(record.RemotePath)
+	byCommand := s.outboxByPath[remotePath]
+	delete(byCommand, strings.TrimSpace(record.CommandID))
+	if len(byCommand) == 0 {
+		delete(s.outboxByPath, remotePath)
+	}
+}
+
+func sortOutboxRecords(records []outboxRecord) {
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].FirstSeenAt == records[j].FirstSeenAt {
+			return records[i].CommandID < records[j].CommandID
+		}
+		return records[i].FirstSeenAt < records[j].FirstSeenAt
+	})
 }
 
 func (s *Syncer) ensureOutboxRecord(pending pendingBulkWrite) (outboxRecord, error) {
@@ -233,7 +305,10 @@ func (s *Syncer) ensureOutboxRecord(pending pendingBulkWrite) (outboxRecord, err
 		return outboxRecord{}, err
 	}
 	for _, record := range matches {
-		if record.Hash == pending.snapshot.Hash {
+		if record.Hash == pending.snapshot.Hash &&
+			record.Type == normalizeRemoteType(pending.snapshot.Type) &&
+			record.Target == pending.snapshot.Target &&
+			record.Mode == pending.snapshot.Mode {
 			// Stability rule: once a command exists, the persisted record is
 			// the sole source of truth for commandId across reconnect/restart.
 			return record, nil
@@ -263,6 +338,9 @@ func (s *Syncer) ensureOutboxRecord(pending pendingBulkWrite) (outboxRecord, err
 		ContentType:       pending.snapshot.ContentType,
 		Content:           pending.snapshot.WireContent,
 		Encoding:          normalizeEncoding(pending.snapshot.Encoding),
+		Type:              normalizeRemoteType(pending.snapshot.Type),
+		Target:            pending.snapshot.Target,
+		Mode:              pending.snapshot.Mode,
 		Hash:              pending.snapshot.Hash,
 		Exists:            pending.exists,
 		Status:            outboxStatusPending,
@@ -389,6 +467,7 @@ func (s *Syncer) ackOutboxRecord(record outboxRecord, revision, correlationID st
 	if err := os.Remove(s.pendingOutboxPath(record.CommandID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	s.removePendingOutboxRecordFromCache(record)
 	if err := os.Remove(s.outboxAttentionPath(record.CommandID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -418,6 +497,7 @@ func (s *Syncer) skipOutboxRecord(record outboxRecord, reason string) error {
 	if err := os.Remove(s.pendingOutboxPath(record.CommandID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	s.removePendingOutboxRecordFromCache(record)
 	if err := os.Remove(s.outboxAttentionPath(record.CommandID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -461,6 +541,7 @@ func (s *Syncer) saveFailedOutboxRecord(record outboxRecord, reason string) erro
 	if err := os.Remove(s.pendingOutboxPath(record.CommandID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	s.removePendingOutboxRecordFromCache(record)
 	return nil
 }
 
@@ -553,6 +634,9 @@ func (s *Syncer) outboxRecordAsPending(record outboxRecord, tracked trackedFile,
 			WireContent: record.Content,
 			ContentType: contentType,
 			Encoding:    normalizeEncoding(record.Encoding),
+			Type:        normalizeRemoteType(record.Type),
+			Target:      record.Target,
+			Mode:        record.Mode,
 			Hash:        strings.TrimSpace(record.Hash),
 		},
 		tracked: tracked,

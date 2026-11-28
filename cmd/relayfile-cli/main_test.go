@@ -9,11 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -65,6 +66,38 @@ func TestWorkspaceCreateStoresCatalogEntry(t *testing.T) {
 	}
 	if catalog.Workspaces[0].ID != "demo" {
 		t.Fatalf("expected workspace id demo, got %q", catalog.Workspaces[0].ID)
+	}
+}
+
+func TestWorkspaceCreateKeepsSelfHostedCredentialsStoreWorking(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveCredentials(credentials{
+		Server: "https://self-hosted.relayfile.test",
+		Token:  "self_hosted_token",
+	}); err != nil {
+		t.Fatalf("saveCredentials failed: %v", err)
+	}
+	before, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("read credentials before workspace create: %v", err)
+	}
+
+	var stdout bytes.Buffer
+	if err := run([]string{"workspace", "create", "self-hosted"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("run workspace create failed: %v", err)
+	}
+
+	after, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("read credentials after workspace create: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("self-hosted credentials were rewritten:\nbefore=%s\nafter=%s", before, after)
+	}
+	record, ok := workspaceRecordByName("self-hosted")
+	if !ok || record.ID != "self-hosted" {
+		t.Fatalf("self-hosted workspace was not preserved in the catalog: %#v, ok=%v", record, ok)
 	}
 }
 
@@ -128,89 +161,144 @@ func TestEnforcePollIntervalFloor(t *testing.T) {
 	}
 }
 
-func TestWebSocketMaintenanceDoesNotLowerReconcileCadence(t *testing.T) {
-	for cycle := 1; cycle < websocketReconcileEvery; cycle++ {
+func TestHealthyWebSocketAvoidsStopTheWorldReconcile(t *testing.T) {
+	for cycle := 1; cycle <= 100; cycle++ {
 		if shouldReconcileMountCycle(true, cycle) {
-			t.Fatalf("websocket-enabled cycle %d reconciled before cadence floor", cycle)
+			t.Fatalf("healthy real-time cycle %d unexpectedly reconciled", cycle)
 		}
 	}
-	if !shouldReconcileMountCycle(true, websocketReconcileEvery) {
-		t.Fatalf("expected websocket-enabled cycle %d to reconcile", websocketReconcileEvery)
-	}
-	for cycle := 1; cycle <= websocketReconcileEvery; cycle++ {
+	for cycle := 1; cycle <= 100; cycle++ {
 		if !shouldReconcileMountCycle(false, cycle) {
-			t.Fatalf("expected websocket-disabled cycle %d to reconcile", cycle)
+			t.Fatalf("unhealthy real-time cycle %d did not fall back to reconcile", cycle)
 		}
 	}
 }
 
-func TestObserverPrintsFragmentLaunchURL(t *testing.T) {
+func TestQuickStartUsesProjectNameGitHubAndLocalMountDefaults(t *testing.T) {
+	args := quickStartSetupArgsForDir(
+		filepath.Join(string(filepath.Separator), "workspaces", "acme-api"),
+		time.Date(2026, time.August, 23, 12, 0, 0, 0, time.UTC),
+	)
+	want := []string{
+		"--provider", "github",
+		"--workspace", "acme-api",
+		"--local-dir", "./relayfile-mount",
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("quick-start args = %#v, want %#v", args, want)
+	}
+}
+
+func TestSetupIntentPrintsOnceAcrossNPMAndNativeSetup(t *testing.T) {
+	var stdout bytes.Buffer
+	t.Setenv(setupIntentPrintedEnv, "")
+	printSetupIntent(&stdout)
+	if got := strings.TrimSpace(stdout.String()); got != setupIntent {
+		t.Fatalf("setup intent = %q, want %q", got, setupIntent)
+	}
+
+	stdout.Reset()
+	t.Setenv(setupIntentPrintedEnv, "1")
+	printSetupIntent(&stdout)
+	if stdout.Len() != 0 {
+		t.Fatalf("native setup duplicated npm intent: %q", stdout.String())
+	}
+}
+
+func TestQuickStartFallsBackToTimestampedWorkspaceOutsideAProject(t *testing.T) {
+	args := quickStartSetupArgsForDir(
+		string(filepath.Separator),
+		time.Date(2026, time.August, 23, 12, 34, 56, 0, time.UTC),
+	)
+	if got, want := args[3], "relayfile-20260823-123456"; got != want {
+		t.Fatalf("fallback workspace = %q, want %q", got, want)
+	}
+}
+
+func TestSetupAgentPromptUsesProviderMountRoot(t *testing.T) {
+	got := setupAgentPromptPath(
+		filepath.Join(string(filepath.Separator), "workspace", "relayfile-mount"),
+		"slack-my-senior-dev",
+	)
+	want := filepath.Join(string(filepath.Separator), "workspace", "relayfile-mount", "slack-msd")
+	if got != want {
+		t.Fatalf("setup agent prompt path = %q, want %q", got, want)
+	}
+}
+
+func TestQuickStartPreservesExistingWorkspaceMirror(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
-	token := testJWTWithWorkspace("ws_observer")
-	t.Setenv("RELAYFILE_TOKEN", token)
-	t.Setenv("RELAYFILE_SERVER", "https://api.example.test")
-
-	var stdout bytes.Buffer
-	if err := run([]string{"observer", "--no-open", "--url", "https://files.example.test/app"}, strings.NewReader(""), &stdout, &stdout); err != nil {
-		t.Fatalf("run observer failed: %v", err)
+	projectDir := t.TempDir()
+	existingDir := filepath.Join(projectDir, "relayfile-mount")
+	if _, err := upsertWorkspaceDetails(workspaceRecord{
+		Name:     "acme-api",
+		ID:       "ws_acme",
+		LocalDir: existingDir,
+	}); err != nil {
+		t.Fatalf("store existing workspace: %v", err)
 	}
 
-	launchURL := strings.TrimSpace(stdout.String())
-	parsed, err := url.Parse(launchURL)
-	if err != nil {
-		t.Fatalf("parse observer url failed: %v", err)
+	gotName, gotDir := resolveSetupTarget("acme-api", existingDir, true)
+	if gotName != "acme-api" || gotDir != existingDir {
+		t.Fatalf("quickstart target = (%q, %q), want (%q, %q)", gotName, gotDir, "acme-api", existingDir)
 	}
-	if parsed.Scheme != "https" || parsed.Host != "files.example.test" || parsed.Path != "/app" {
-		t.Fatalf("unexpected observer url: %s", parsed.String())
-	}
-	fragment := parseBrowserFragment(t, launchURL)
-	if fragment.Get("baseUrl") != "https://api.example.test" {
-		t.Fatalf("expected baseUrl fragment, got %q", fragment.Get("baseUrl"))
-	}
-	if fragment.Get("workspaceId") != "ws_observer" {
-		t.Fatalf("expected workspaceId fragment, got %q", fragment.Get("workspaceId"))
-	}
-	if fragment.Get("token") != token {
-		t.Fatalf("expected token fragment to match")
+	gotName, gotDir = resolveSetupTarget("acme-api", "./explicit-mount", false)
+	if gotName != "acme-api" || gotDir != "./explicit-mount" {
+		t.Fatalf("explicit setup target = (%q, %q), want caller values", gotName, gotDir)
 	}
 }
 
-func TestBuildObserverURLDefaultsToHostedRouterPath(t *testing.T) {
-	got, err := buildObserverURL("", "https://api.example.test", "test-token", "ws_observer")
-	if err != nil {
-		t.Fatalf("build observer url failed: %v", err)
+func TestQuickStartDisambiguatesSameNamedProjectDirectories(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	existingDir := filepath.Join(t.TempDir(), "frontend", "relayfile-mount")
+	requestedDir := filepath.Join(t.TempDir(), "frontend", "relayfile-mount")
+	if _, err := upsertWorkspaceDetails(workspaceRecord{
+		Name:     "frontend",
+		ID:       "ws_existing_frontend",
+		LocalDir: existingDir,
+	}); err != nil {
+		t.Fatalf("store existing workspace: %v", err)
 	}
 
-	parsed, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("parse observer url failed: %v", err)
+	firstName, firstDir := resolveSetupTarget("frontend", requestedDir, true)
+	secondName, secondDir := resolveSetupTarget("frontend", requestedDir, true)
+	if firstName == "frontend" || !strings.HasPrefix(firstName, "frontend-") {
+		t.Fatalf("disambiguated workspace name = %q, want stable frontend suffix", firstName)
 	}
-	if parsed.Scheme != "https" || parsed.Host != "agentrelay.com" || parsed.Path != "/observer/file" {
-		t.Fatalf("unexpected default observer url: %s", parsed.String())
+	if firstName != secondName {
+		t.Fatalf("disambiguated workspace changed from %q to %q", firstName, secondName)
 	}
-
-	fragment := parseBrowserFragment(t, got)
-	if fragment.Get("baseUrl") != "https://api.example.test" {
-		t.Fatalf("expected browser-decoded baseUrl fragment, got %q", fragment.Get("baseUrl"))
+	if firstDir != requestedDir || secondDir != requestedDir {
+		t.Fatalf("quickstart reused wrong mirror: first=%q second=%q want=%q", firstDir, secondDir, requestedDir)
 	}
 }
 
-func parseBrowserFragment(t *testing.T, rawURL string) url.Values {
-	t.Helper()
+func TestQuickStartReusesWorkspaceThroughSymlinkAlias(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	projectDir := t.TempDir()
+	existingDir := filepath.Join(projectDir, "relayfile-mount")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatalf("create existing mirror: %v", err)
+	}
+	aliasDir := filepath.Join(t.TempDir(), "mirror-alias")
+	if err := os.Symlink(existingDir, aliasDir); err != nil {
+		t.Skipf("create symlink alias: %v", err)
+	}
+	if _, err := upsertWorkspaceDetails(workspaceRecord{
+		Name:     "frontend",
+		ID:       "ws_frontend",
+		LocalDir: existingDir,
+	}); err != nil {
+		t.Fatalf("store existing workspace: %v", err)
+	}
 
-	_, rawFragment, ok := strings.Cut(rawURL, "#")
-	if !ok {
-		t.Fatalf("expected observer url to include a fragment: %s", rawURL)
+	gotName, gotDir := resolveSetupTarget("frontend", aliasDir, true)
+	if gotName != "frontend" || gotDir != existingDir {
+		t.Fatalf("quickstart target = (%q, %q), want existing workspace (%q, %q)", gotName, gotDir, "frontend", existingDir)
 	}
-	if strings.Contains(rawFragment, "%25") {
-		t.Fatalf("observer fragment appears double-encoded: %s", rawFragment)
-	}
-	fragment, err := url.ParseQuery(rawFragment)
-	if err != nil {
-		t.Fatalf("parse observer fragment failed: %v", err)
-	}
-	return fragment
 }
 
 func TestHelpFlagPrintsUsageForCommandsAndSubcommands(t *testing.T) {
@@ -247,12 +335,12 @@ func TestHelpFlagPrintsUsageForCommandsAndSubcommands(t *testing.T) {
 		{name: "ops group", args: []string{"ops", "-h"}, want: "relayfile ops replay OPID"},
 		{name: "ops list", args: []string{"ops", "list", "-h"}, want: "Usage: relayfile ops list"},
 		{name: "ops replay", args: []string{"ops", "replay", "-h"}, want: "Usage: relayfile ops replay OPID"},
-		{name: "writeback group", args: []string{"writeback", "-h"}, want: "relayfile writeback retry --opId OP"},
+		{name: "writeback group", args: []string{"writeback", "-h"}, want: "relayfile writeback retry --op-id OP"},
 		{name: "writeback list", args: []string{"writeback", "list", "-h"}, want: writebackListUsage},
 		{name: "writeback status", args: []string{"writeback", "status", "-h"}, want: "Usage: relayfile writeback status"},
 		{name: "writeback update", args: []string{"writeback", "update", "-h"}, want: "Usage: relayfile writeback update"},
 		{name: "writeback delete", args: []string{"writeback", "delete", "-h"}, want: "Usage: relayfile writeback delete"},
-		{name: "writeback retry", args: []string{"writeback", "retry", "-h"}, want: "Usage: relayfile writeback retry --opId OP"},
+		{name: "writeback retry", args: []string{"writeback", "retry", "-h"}, want: "Usage: relayfile writeback retry --op-id OP"},
 		{name: "digest group", args: []string{"digest", "-h"}, want: "today|yesterday|YYYY-MM-DD|this-week|last-week"},
 		{name: "digest rebuild", args: []string{"digest", "rebuild", "-h"}, want: digestRebuildUsage},
 		{name: "pull", args: []string{"pull", "-h"}, want: "Usage: relayfile pull"},
@@ -270,7 +358,6 @@ func TestHelpFlagPrintsUsageForCommandsAndSubcommands(t *testing.T) {
 		{name: "stop", args: []string{"stop", "-h"}, want: "Usage: relayfile stop"},
 		{name: "off alias", args: []string{"off", "-h"}, want: "Usage: relayfile stop"},
 		{name: "logs", args: []string{"logs", "-h"}, want: "Usage: relayfile logs"},
-		{name: "observer", args: []string{"observer", "-h"}, want: "Usage: relayfile observer"},
 	}
 
 	for _, tc := range cases {
@@ -1076,6 +1163,77 @@ func TestWorkspaceListFallsBackToAdminSync(t *testing.T) {
 	}
 }
 
+func TestWorkspaceListUsesCanonicalCloudSessionForFreshUser(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/workspaces" {
+			t.Fatalf("unexpected cloud workspace list request: %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer cld_fresh" {
+			t.Fatalf("cloud workspace list Authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"workspaces":[{"id":"cloud-b","slug":"bravo","name":"Bravo"},{"id":"cloud-a","slug":"alpha","name":"Alpha"}]}`))
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	if err := run([]string{"workspace", "list", "--names-only"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("run cloud workspace list failed: %v", err)
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "Alpha\nBravo" {
+		t.Fatalf("cloud workspace list output = %q", got)
+	}
+}
+
+func TestWorkspaceCreatePrefersCanonicalCloudSessionWithoutRewritingSelfHostedCredentials(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveCredentials(credentials{Server: "https://self-hosted.relayfile.test", Token: "self_hosted"}); err != nil {
+		t.Fatalf("save self-hosted credentials: %v", err)
+	}
+	before, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("read self-hosted credentials: %v", err)
+	}
+
+	cloudCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudCalls++
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/workspaces":
+			_, _ = w.Write([]byte(`{"workspaceId":"cloud-440","relayfileUrl":"https://relayfile.test","createdAt":"2026-08-23T00:00:00Z","name":"cloud-wins"}`))
+		case "GET /api/v1/workspaces/cloud-440/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"cloud-440","relayfileWorkspaceId":"rw_cloud440","provisioned":true}`))
+		case "POST /api/v1/workspaces/rw_cloud440/relayfile/delegated-token":
+			writeDelegatedBundleResponse(t, w, "https://relayfile.test", "rw_cloud440", "rf_cloud", "refresh_cloud")
+		default:
+			t.Fatalf("unexpected cloud workspace create request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	if err := run([]string{"workspace", "create", "cloud-wins"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("cloud workspace create failed: %v", err)
+	}
+	after, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("self-hosted credentials disappeared: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("self-hosted credentials changed:\nbefore=%s\nafter=%s", before, after)
+	}
+	if cloudCalls != 3 {
+		t.Fatalf("canonical cloud session was not preferred: got %d Cloud requests, want create, resolve, and mint", cloudCalls)
+	}
+}
+
 func TestTreeUsesEnvWorkspaceWhenWorkspaceArgOmitted(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
@@ -1393,6 +1551,9 @@ func TestSetupCreatesWorkspaceConnectsIntegrationAndSkipsMount(t *testing.T) {
 				t.Fatalf("expected workspace name demo, got %q", body.Name)
 			}
 			_, _ = w.Write([]byte(`{"workspaceId":"ws_123","relayfileUrl":"https://relayfile.test","createdAt":"2026-05-01T00:00:00Z","name":"demo"}`))
+		case "/api/v1/workspaces/ws_123/resolve":
+			seen["resolve"] = true
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"ws_123","relayfileWorkspaceId":"ws_123","provisioned":true}`))
 		case "/api/v1/workspaces/ws_123/relayfile/delegated-token":
 			seen["delegated"] = true
 			if r.Method != http.MethodPost {
@@ -1423,10 +1584,15 @@ func TestSetupCreatesWorkspaceConnectsIntegrationAndSkipsMount(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_test" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			if got := r.URL.Query().Get("connectionId"); got != "conn_123" {
+			switch got := r.URL.Query().Get("connectionId"); got {
+			case "":
+				// Pre-mint baseline poll: nothing is connected yet.
+				_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","connectionMatched":false}`))
+			case "conn_123":
+				_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_123"}`))
+			default:
 				t.Fatalf("unexpected connectionId: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -1447,7 +1613,7 @@ func TestSetupCreatesWorkspaceConnectsIntegrationAndSkipsMount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run setup failed: %v\noutput:\n%s", err, stdout.String())
 	}
-	for _, key := range []string{"create", "delegated", "connect", "status"} {
+	for _, key := range []string{"create", "resolve", "delegated", "connect", "status"} {
 		if !seen[key] {
 			t.Fatalf("expected %s request", key)
 		}
@@ -1472,6 +1638,305 @@ func TestSetupCreatesWorkspaceConnectsIntegrationAndSkipsMount(t *testing.T) {
 	}
 }
 
+func TestFreshUserSetupCreatesAndResolvesWorkspaceBeforeMinting(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	localDir := t.TempDir()
+
+	const (
+		cloudWorkspaceID = "50587328-441d-4acb-b8f3-dbe1b3c5de99"
+		relayWorkspaceID = "rw_fresh440"
+	)
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/workspaces":
+			var body cloudWorkspaceCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode create request: %v", err)
+			}
+			if body.Name != "fresh-user" {
+				t.Fatalf("workspace create name = %q, want fresh-user", body.Name)
+			}
+			_, _ = w.Write([]byte(`{"workspaceId":"` + cloudWorkspaceID + `","relayfileUrl":"https://relayfile.test","createdAt":"2026-08-23T00:00:00Z","name":"fresh-user"}`))
+		case "GET /api/v1/workspaces/" + cloudWorkspaceID + "/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"` + cloudWorkspaceID + `","relayfileWorkspaceId":"` + relayWorkspaceID + `","provisioned":true}`))
+		case "POST /api/v1/workspaces/" + relayWorkspaceID + "/relayfile/delegated-token":
+			writeDelegatedBundleResponse(t, w, "https://relayfile.test", relayWorkspaceID, "rf_fresh", "refresh_fresh")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"workspace_not_found","message":"Workspace not found"}`))
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	err := run([]string{
+		"setup",
+		"--workspace", "fresh-user",
+		"--provider", "none",
+		"--local-dir", localDir,
+		"--no-open",
+		"--skip-mount",
+	}, strings.NewReader(""), &stdout, &stdout)
+	if err != nil {
+		t.Fatalf("fresh-user setup failed: %v\nrequests: %v\noutput:\n%s", err, requests, stdout.String())
+	}
+	wantRequests := []string{
+		"POST /api/v1/workspaces",
+		"GET /api/v1/workspaces/" + cloudWorkspaceID + "/resolve",
+		"POST /api/v1/workspaces/" + relayWorkspaceID + "/relayfile/delegated-token",
+	}
+	if !slices.Equal(requests, wantRequests) {
+		t.Fatalf("fresh setup request order = %v, want %v", requests, wantRequests)
+	}
+	record, ok := workspaceRecordByName("fresh-user")
+	if !ok || record.ID != cloudWorkspaceID || record.RelayWorkspaceID != relayWorkspaceID {
+		t.Fatalf("fresh setup workspace record = %#v, ok=%v", record, ok)
+	}
+}
+
+func TestHostedSetupIgnoresCollidingSelfHostedCatalogRow(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	localDir := t.TempDir()
+	if err := saveCredentials(credentials{
+		Server: "https://self-hosted.relayfile.test",
+		Token:  "self_hosted_token",
+	}); err != nil {
+		t.Fatalf("save self-hosted credentials: %v", err)
+	}
+	credentialsBefore, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("read self-hosted credentials: %v", err)
+	}
+	selfHosted := workspaceRecord{
+		Name:       "demo",
+		ID:         "self-hosted-demo",
+		CreatedAt:  "2025-01-02T03:04:05Z",
+		LastUsedAt: "2025-01-02T03:04:05Z",
+		LocalDir:   "/legacy/self-hosted/demo",
+		Server:     "https://self-hosted.relayfile.test",
+	}
+	if err := saveWorkspaceCatalog(workspaceCatalog{
+		Default:    "demo",
+		Workspaces: []workspaceRecord{selfHosted},
+	}); err != nil {
+		t.Fatalf("save colliding self-hosted catalog: %v", err)
+	}
+
+	const (
+		cloudWorkspaceID = "cloud-demo-440"
+		relayWorkspaceID = "rw_cloud_demo_440"
+	)
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/workspaces":
+			var body cloudWorkspaceCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode create request: %v", err)
+			}
+			if body.Name != "demo" {
+				t.Fatalf("workspace create name = %q, want demo", body.Name)
+			}
+			_, _ = w.Write([]byte(`{"workspaceId":"` + cloudWorkspaceID + `","relayfileUrl":"https://relayfile.test","createdAt":"2026-08-23T00:00:00Z","name":"demo"}`))
+		case "GET /api/v1/workspaces/" + cloudWorkspaceID + "/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"` + cloudWorkspaceID + `","relayfileWorkspaceId":"` + relayWorkspaceID + `","provisioned":true}`))
+		case "POST /api/v1/workspaces/" + relayWorkspaceID + "/relayfile/delegated-token":
+			writeDelegatedBundleResponse(t, w, "https://relayfile.test", relayWorkspaceID, "rf_cloud_demo", "refresh_cloud_demo")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"workspace_not_found","message":"Workspace not found"}`))
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	runErr := run([]string{
+		"setup",
+		"--workspace", "demo",
+		"--provider", "none",
+		"--local-dir", localDir,
+		"--no-open",
+		"--skip-mount",
+	}, strings.NewReader(""), &stdout, &stdout)
+
+	credentialsAfter, err := os.ReadFile(credentialsPath())
+	if err != nil {
+		t.Fatalf("self-hosted credentials disappeared: %v", err)
+	}
+	if !bytes.Equal(credentialsAfter, credentialsBefore) {
+		t.Fatalf("self-hosted credentials changed:\nbefore=%s\nafter=%s", credentialsBefore, credentialsAfter)
+	}
+	if runErr != nil {
+		t.Fatalf("hosted setup with a colliding self-hosted row failed: %v\nrequests: %v\noutput:\n%s", runErr, requests, stdout.String())
+	}
+	wantRequests := []string{
+		"POST /api/v1/workspaces",
+		"GET /api/v1/workspaces/" + cloudWorkspaceID + "/resolve",
+		"POST /api/v1/workspaces/" + relayWorkspaceID + "/relayfile/delegated-token",
+	}
+	if !slices.Equal(requests, wantRequests) {
+		t.Fatalf("hosted setup request order = %v, want %v", requests, wantRequests)
+	}
+	catalog, err := loadWorkspaceCatalog()
+	if err != nil {
+		t.Fatalf("load workspace catalog: %v", err)
+	}
+	if len(catalog.Workspaces) != 2 {
+		t.Fatalf("catalog workspace count = %d, want preserved self-hosted row plus hosted row: %#v", len(catalog.Workspaces), catalog)
+	}
+	foundSelfHosted := false
+	foundCloud := false
+	for _, record := range catalog.Workspaces {
+		if record.ID == selfHosted.ID {
+			foundSelfHosted = true
+			if !reflect.DeepEqual(record, selfHosted) {
+				t.Fatalf("self-hosted catalog row changed:\nbefore=%#v\nafter=%#v", selfHosted, record)
+			}
+		}
+		if record.ID == cloudWorkspaceID && record.RelayWorkspaceID == relayWorkspaceID {
+			foundCloud = true
+		}
+	}
+	if !foundSelfHosted {
+		t.Fatalf("self-hosted workspace missing from catalog: %#v", catalog)
+	}
+	if !foundCloud {
+		t.Fatalf("hosted workspace missing from catalog: %#v", catalog)
+	}
+}
+
+func TestEnsureWorkspaceForSetupReusesOnlyCurrentCloudBinding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveWorkspaceCatalog(workspaceCatalog{Workspaces: []workspaceRecord{{
+		Name:             "demo",
+		ID:               "cloud-current",
+		RelayWorkspaceID: "rw_current",
+		CreatedAt:        "2026-08-23T00:00:00Z",
+	}}}); err != nil {
+		t.Fatalf("save hosted catalog: %v", err)
+	}
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/workspaces":
+			_, _ = w.Write([]byte(`{"workspaces":[{"id":"cloud-current","name":"demo"}]}`))
+		case "GET /api/v1/workspaces/cloud-current/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"cloud-current","relayfileWorkspaceId":"rw_current","provisioned":true}`))
+		default:
+			t.Fatalf("unexpected current-Cloud binding request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	record, created, err := ensureWorkspaceForSetup(cloudCredentials{APIURL: server.URL, AccessToken: "cld_current"}, "demo", "")
+	if err != nil {
+		t.Fatalf("ensure current Cloud workspace: %v", err)
+	}
+	if created {
+		t.Fatal("current Cloud workspace was created instead of reused")
+	}
+	if record.ID != "cloud-current" || record.RelayWorkspaceID != "rw_current" {
+		t.Fatalf("reused workspace = %#v", record)
+	}
+	want := []string{"GET /api/v1/workspaces", "GET /api/v1/workspaces/cloud-current/resolve"}
+	if !slices.Equal(requests, want) {
+		t.Fatalf("current binding request order = %v, want %v", requests, want)
+	}
+}
+
+func TestEnsureWorkspaceForSetupCreatesWhenHostedBindingIsStale(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	stale := workspaceRecord{
+		Name:             "demo",
+		ID:               "cloud-stale",
+		RelayWorkspaceID: "rw_stale",
+		CreatedAt:        "2025-01-02T03:04:05Z",
+		CloudAPIURL:      "https://previous-session.test",
+	}
+	if err := saveWorkspaceCatalog(workspaceCatalog{Workspaces: []workspaceRecord{stale}}); err != nil {
+		t.Fatalf("save stale hosted catalog: %v", err)
+	}
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/workspaces":
+			_, _ = w.Write([]byte(`{"workspaces":[{"id":"cloud-other","name":"other"}]}`))
+		case "POST /api/v1/workspaces":
+			_, _ = w.Write([]byte(`{"workspaceId":"cloud-new","relayfileUrl":"https://relayfile.test","createdAt":"2026-08-23T00:00:00Z","name":"demo"}`))
+		case "GET /api/v1/workspaces/cloud-new/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"cloud-new","relayfileWorkspaceId":"rw_new","provisioned":true}`))
+		default:
+			t.Fatalf("unexpected stale-binding request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	record, created, err := ensureWorkspaceForSetup(cloudCredentials{APIURL: server.URL, AccessToken: "cld_current"}, "demo", "")
+	if err != nil {
+		t.Fatalf("replace stale Cloud binding: %v", err)
+	}
+	if !created {
+		t.Fatal("stale Cloud binding was reused")
+	}
+	if record.ID != "cloud-new" || record.RelayWorkspaceID != "rw_new" {
+		t.Fatalf("created workspace = %#v", record)
+	}
+	want := []string{
+		"GET /api/v1/workspaces",
+		"POST /api/v1/workspaces",
+		"GET /api/v1/workspaces/cloud-new/resolve",
+	}
+	if !slices.Equal(requests, want) {
+		t.Fatalf("stale binding request order = %v, want %v", requests, want)
+	}
+}
+
+func TestSetupNamesMissingWorkspaceProvisioningStep(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/workspaces":
+			_, _ = w.Write([]byte(`{"workspaceId":"cloud-missing","relayfileUrl":"https://relayfile.test","createdAt":"2026-08-23T00:00:00Z","name":"missing"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"workspace_not_found","message":"Workspace not found"}`))
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	err := run([]string{
+		"setup", "--workspace", "missing", "--provider", "none",
+		"--local-dir", t.TempDir(), "--no-open", "--skip-mount",
+	}, strings.NewReader(""), &stdout, &stdout)
+	if err == nil {
+		t.Fatal("expected setup to fail when Cloud did not provision the Relayfile workspace")
+	}
+	for _, want := range []string{"workspace", "create", "provision"} {
+		if !strings.Contains(strings.ToLower(err.Error()), want) {
+			t.Fatalf("setup error %q does not name missing %q step", err, want)
+		}
+	}
+}
+
 func TestSetupJiraRunsSitePickerAfterFreshConnect(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
@@ -1486,6 +1951,9 @@ func TestSetupJiraRunsSitePickerAfterFreshConnect(t *testing.T) {
 		case "/api/v1/workspaces":
 			seen["create"] = true
 			_, _ = w.Write([]byte(`{"workspaceId":"ws_123","relayfileUrl":"https://relayfile.test","createdAt":"2026-05-01T00:00:00Z","name":"demo"}`))
+		case "/api/v1/workspaces/ws_123/resolve":
+			seen["resolve"] = true
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"ws_123","relayfileWorkspaceId":"ws_123","provisioned":true}`))
 		case "/api/v1/workspaces/ws_123/relayfile/delegated-token":
 			seen["delegated"] = true
 			writeDelegatedBundleResponse(t, w, "https://relayfile.test", "ws_123", "rf_join", "refresh_join")
@@ -1494,7 +1962,7 @@ func TestSetupJiraRunsSitePickerAfterFreshConnect(t *testing.T) {
 			_, _ = w.Write([]byte(`{"connectionId":"conn_jira","connectLink":"","backend":"nango"}`))
 		case "/api/v1/workspaces/ws_123/integrations/jira/status":
 			seen["status"] = true
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_jira"}`))
 		case "/api/v1/workspaces/ws_123/integrations/jira/accessible-resources":
 			seen["accessible-resources"] = true
 			_, _ = w.Write([]byte(`{"ok":true,"resources":[{"id":"cloud-1","url":"https://foo.atlassian.net","name":"Foo"}]}`))
@@ -1587,10 +2055,15 @@ func TestIntegrationConnectRefreshesCloudAccessTokenAndReusesWorkspace(t *testin
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			if got := r.URL.Query().Get("connectionId"); got != "conn_789" {
+			switch got := r.URL.Query().Get("connectionId"); got {
+			case "":
+				// Pre-mint baseline poll: nothing is connected yet.
+				_, _ = w.Write([]byte(`{"ready":false,"state":"pending","connectionMatched":false}`))
+			case "conn_789":
+				_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_789"}`))
+			default:
 				t.Fatalf("unexpected connectionId: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true}`))
 		case "/v1/workspaces/ws_123/sync/status":
 			seen["sync"] = true
 			t.Fatalf("integration connect should not poll sync status unless --wait-sync is set")
@@ -1669,7 +2142,7 @@ func TestIntegrationConnectWaitSyncPreservesInitialSyncGate(t *testing.T) {
 			_, _ = w.Write([]byte(`{"connectLink":"https://connect.test/notion","connectionId":"conn_789","backend":"composio"}`))
 		case "/api/v1/workspaces/ws_123/integrations/notion/status":
 			seen["status"] = true
-			_, _ = w.Write([]byte(`{"ready":true}`))
+			_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_789"}`))
 		case "/v1/workspaces/ws_123/sync/status":
 			seen["sync"] = true
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
@@ -1713,6 +2186,7 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 	localDir := t.TempDir()
 	var seenConnectionScopedStatus atomic.Bool
 	var seenWorkspaceStatus atomic.Bool
+	var minted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -1720,6 +2194,7 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 			if r.Method != http.MethodPost {
 				t.Fatalf("expected connect POST, got %s", r.Method)
 			}
+			minted.Store(true)
 			_, _ = w.Write([]byte(`{"connectLink":"https://connect.test/github","connectionId":"conn_session","backend":"nango"}`))
 		case "/api/v1/workspaces/ws_123/integrations/github/status":
 			switch r.URL.Query().Get("connectionId") {
@@ -1727,6 +2202,11 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 				seenConnectionScopedStatus.Store(true)
 				_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","connectionId":"conn_session"}`))
 			case "":
+				if !minted.Load() {
+					// Pre-mint baseline: the workspace-scoped row does not exist yet.
+					_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","provider":"github"}`))
+					return
+				}
 				seenWorkspaceStatus.Store(true)
 				_, _ = w.Write([]byte(`{"ready":false,"state":"oauth_connected","provider":"github","connectionId":"conn_actual"}`))
 			default:
@@ -2149,8 +2629,8 @@ func TestStatusIncludesLocalMirrorAndDaemonCounts(t *testing.T) {
 	if err := run([]string{"status", "demo"}, strings.NewReader(""), &stdout, &stdout); err != nil {
 		t.Fatalf("run status failed: %v", err)
 	}
-	if _, err := os.Stat(credentialsPath()); !os.IsNotExist(err) {
-		t.Fatalf("expected stale relayfile credentials removed, got err=%v", err)
+	if _, err := os.Stat(credentialsPath()); err != nil {
+		t.Fatalf("expected self-hosted relayfile credentials preserved, got err=%v", err)
 	}
 	got := stdout.String()
 	for _, fragment := range []string{
@@ -2466,6 +2946,7 @@ func TestMountRequiresLocalDirWhenWorkspaceHasNoRecordedMirror(t *testing.T) {
 func TestMountUsesRecordedLocalDirWhenOmitted(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
+	var websocketRequests atomic.Int32
 
 	localDir := t.TempDir()
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -2485,8 +2966,25 @@ func TestMountUsesRecordedLocalDirWhenOmitted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/workspaces/ws_demo/fs/export":
-			_, _ = w.Write([]byte(`[{"path":"/notion/Docs/A.md","revision":"rev_1","contentType":"text/markdown","content":"# A"}]`))
+		case "/v1/workspaces/ws_demo/fs/ws":
+			websocketRequests.Add(1)
+			// The real #490 failure is a slow or 429 websocket handshake. The
+			// one-shot CLI must use its budget for polling and never reach it.
+			w.Header().Set("Retry-After", "1")
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Second):
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+			}
+		case "/v1/workspaces/ws_demo/fs/tree":
+			_, _ = w.Write([]byte(`{"path":"/","entries":[{"path":"/notion/Docs/A.md","type":"file","revision":"rev_1","size":3}],"nextCursor":null}`))
+		case "/v1/workspaces/ws_demo/fs/file":
+			_, _ = w.Write([]byte(`{"path":"/notion/Docs/A.md","revision":"rev_1","contentType":"text/markdown","content":"# A"}`))
+		case "/v1/workspaces/ws_demo/fs/bulk-read":
+			// Model a version-skewed server: the optional bulk endpoint is unavailable.
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"code":"bulk_read_unsupported","message":"upgrade server"}`))
 		case "/v1/workspaces/ws_demo/fs/events":
 			_, _ = w.Write([]byte(`{"events":[{"eventId":"evt_1","type":"file.created","path":"/notion/Docs/A.md","revision":"rev_1"}]}`))
 		case "/v1/workspaces/ws_demo/sync/status":
@@ -2503,8 +3001,11 @@ func TestMountUsesRecordedLocalDirWhenOmitted(t *testing.T) {
 		t.Fatalf("saveCredentials failed: %v", err)
 	}
 
-	if err := run([]string{"mount", "demo", "--server", server.URL, "--token", testJWTWithWorkspace("ws_demo"), "--once", "--websocket=false"}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+	if err := run([]string{"mount", "demo", "--server", server.URL, "--token", testJWTWithWorkspace("ws_demo"), "--once", "--timeout=250ms"}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("run mount failed: %v", err)
+	}
+	if got := websocketRequests.Load(); got != 0 {
+		t.Fatalf("one-shot CLI made %d realtime dial(s), want 0", got)
 	}
 	data, err := os.ReadFile(filepath.Join(localDir, "notion", "Docs", "A.md"))
 	if err != nil {
@@ -2619,19 +3120,61 @@ func TestMountMirrorsRepeatedRemotePathsUnderScopedLayout(t *testing.T) {
 	}
 }
 
-func TestMountRejectsRepeatedRemotePathsWithoutScopedLayout(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	clearRelayfileEnv(t)
+func TestMountRejectsRepeatedRemotePathsWithOneMessageForEveryLayout(t *testing.T) {
+	var messages []string
+	for _, layoutArgs := range [][]string{
+		nil,
+		{"--local-layout", mountscope.LayoutExact},
+		{"--local-layout", mountscope.LayoutScoped},
+	} {
+		t.Setenv("HOME", t.TempDir())
+		clearRelayfileEnv(t)
+		t.Setenv("RELAYFILE_REMOTE_PATH", "")
+		t.Setenv("RELAYFILE_MOUNT_PATHS_FILE", "")
+		localRoot := filepath.Join(t.TempDir(), "mirror")
+		// An active mount holds the start lock for its lifetime; the
+		// multi-path refusal must not be masked by the lock error.
+		releaseLock, lockErr := acquireMountStartLock(localRoot)
+		if lockErr != nil {
+			t.Fatalf("hold mount-start lock: %v", lockErr)
+		}
 
-	err := run([]string{
-		"mount", "ws_demo", t.TempDir(),
-		"--token", testJWTWithWorkspace("ws_demo"),
-		"--remote-path", "/github",
-		"--remote-path", "/slack",
-		"--once",
-	}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "--local-layout=scoped") {
-		t.Fatalf("expected scoped-layout guidance, got %v", err)
+		args := append([]string{
+			"mount", "ws_demo", localRoot,
+			"--token", testJWTWithWorkspace("ws_demo"),
+			"--remote-path", "/github",
+			"--remote-path", "/slack",
+			"--once",
+		}, layoutArgs...)
+		err := run(args, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+		releaseLock()
+		if err == nil ||
+			!strings.Contains(err.Error(), "multiple remote paths (/github, /slack) are temporarily unavailable") ||
+			!strings.Contains(err.Error(), "pass one --remote-path (or a --paths-file with one root)") ||
+			strings.Contains(err.Error(), "require --local-layout") {
+			t.Fatalf("%v: expected one multi-path refusal with a single-path remedy, got %v", layoutArgs, err)
+		}
+		if _, statErr := os.Stat(localRoot); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%v: multi-path refusal initialized mirror: %v", layoutArgs, statErr)
+		}
+		messages = append(messages, err.Error())
+	}
+	for _, message := range messages[1:] {
+		if message != messages[0] {
+			t.Fatalf("multi-path refusal differs by layout:\n%s\n%s", messages[0], message)
+		}
+	}
+}
+
+func TestMountHelpDoesNotOfferExactLayoutForMultiplePaths(t *testing.T) {
+	var buf bytes.Buffer
+	printMountHelp(&buf)
+	got := buf.String()
+	if strings.Contains(got, "required with multiple remote paths") {
+		t.Fatalf("mount --help still claims exact layout supports multiple remote paths:\n%s", got)
+	}
+	if !strings.Contains(got, "one path; multiple paths need") {
+		t.Fatalf("mount --help does not explain the single-path limit:\n%s", got)
 	}
 }
 
@@ -2795,8 +3338,8 @@ func TestSpawnBackgroundMountProcessRegistersRealChild(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/workspaces/ws_background/fs/export":
-			_, _ = w.Write([]byte(`[]`))
+		case "/v1/workspaces/ws_background/fs/tree":
+			_, _ = w.Write([]byte(`{"path":"/","entries":[],"nextCursor":null}`))
 		case "/v1/workspaces/ws_background/fs/events":
 			_, _ = w.Write([]byte(`{"events":[]}`))
 		case "/v1/workspaces/ws_background/sync/status":
@@ -3524,8 +4067,14 @@ func TestMountUsesLegacyRecordedLocalDirWhenOmitted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/workspaces/demo/fs/export":
-			_, _ = w.Write([]byte(`[{"path":"/notion/Docs/Legacy.md","revision":"rev_1","contentType":"text/markdown","content":"# Legacy"}]`))
+		case "/v1/workspaces/demo/fs/tree":
+			_, _ = w.Write([]byte(`{"path":"/","entries":[{"path":"/notion/Docs/Legacy.md","type":"file","revision":"rev_1","size":8}],"nextCursor":null}`))
+		case "/v1/workspaces/demo/fs/file":
+			_, _ = w.Write([]byte(`{"path":"/notion/Docs/Legacy.md","revision":"rev_1","contentType":"text/markdown","content":"# Legacy"}`))
+		case "/v1/workspaces/demo/fs/bulk-read":
+			// Model a version-skewed server: the optional bulk endpoint is unavailable.
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"code":"bulk_read_unsupported","message":"upgrade server"}`))
 		case "/v1/workspaces/demo/fs/events":
 			_, _ = w.Write([]byte(`{"events":[{"eventId":"evt_1","type":"file.created","path":"/notion/Docs/Legacy.md","revision":"rev_1"}]}`))
 		case "/v1/workspaces/demo/sync/status":
@@ -3887,8 +4436,14 @@ func TestMountRehomeAllowsExplicitMoveAndPersistsLocalDir(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/workspaces/ws_demo/fs/export":
-			_, _ = w.Write([]byte(`[{"path":"/notion/Docs/Rehomed.md","revision":"rev_1","contentType":"text/markdown","content":"# Rehomed"}]`))
+		case "/v1/workspaces/ws_demo/fs/tree":
+			_, _ = w.Write([]byte(`{"path":"/","entries":[{"path":"/notion/Docs/Rehomed.md","type":"file","revision":"rev_1","size":9}],"nextCursor":null}`))
+		case "/v1/workspaces/ws_demo/fs/file":
+			_, _ = w.Write([]byte(`{"path":"/notion/Docs/Rehomed.md","revision":"rev_1","contentType":"text/markdown","content":"# Rehomed"}`))
+		case "/v1/workspaces/ws_demo/fs/bulk-read":
+			// Model a version-skewed server: the optional bulk endpoint is unavailable.
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"code":"bulk_read_unsupported","message":"upgrade server"}`))
 		case "/v1/workspaces/ws_demo/fs/events":
 			_, _ = w.Write([]byte(`{"events":[{"eventId":"evt_1","type":"file.created","path":"/notion/Docs/Rehomed.md","revision":"rev_1"}]}`))
 		case "/v1/workspaces/ws_demo/sync/status":
@@ -3978,7 +4533,7 @@ func TestMountOnceRefreshesDelegatedWorkspaceTokenBeforeSync(t *testing.T) {
 	}
 
 	eventCalls := 0
-	exportCalls := 0
+	treeCalls := 0
 	refreshCalls := 0
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4008,13 +4563,13 @@ func TestMountOnceRefreshesDelegatedWorkspaceTokenBeforeSync(t *testing.T) {
 				t.Fatalf("unexpected events Authorization: %q", gotAuth)
 			}
 			_, _ = w.Write([]byte(`{"events":[]}`))
-		case "/v1/workspaces/ws_refresh/fs/export":
-			exportCalls++
+		case "/v1/workspaces/ws_refresh/fs/tree":
+			treeCalls++
 			gotAuth := r.Header.Get("Authorization")
 			if gotAuth != "Bearer "+newToken {
-				t.Fatalf("unexpected refreshed export Authorization: %q", gotAuth)
+				t.Fatalf("unexpected refreshed tree Authorization: %q", gotAuth)
 			}
-			_, _ = w.Write([]byte(`[]`))
+			_, _ = w.Write([]byte(`{"path":"/","entries":[],"nextCursor":null}`))
 		case "/v1/workspaces/ws_refresh/sync/status":
 			_, _ = w.Write([]byte(`{"workspaceId":"ws_refresh","providers":[]}`))
 		default:
@@ -4040,8 +4595,8 @@ func TestMountOnceRefreshesDelegatedWorkspaceTokenBeforeSync(t *testing.T) {
 	}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("run mount failed: %v", err)
 	}
-	if refreshCalls != 1 || exportCalls != 1 {
-		t.Fatalf("expected 1 refresh and 1 export call, got refresh=%d events=%d export=%d", refreshCalls, eventCalls, exportCalls)
+	if refreshCalls != 1 || treeCalls != 1 {
+		t.Fatalf("expected 1 refresh and 1 tree call, got refresh=%d events=%d tree=%d", refreshCalls, eventCalls, treeCalls)
 	}
 	if _, err := os.Stat(credentialsPath()); !os.IsNotExist(err) {
 		t.Fatalf("expected refreshed relayfile token not to be persisted, got err=%v", err)
@@ -4155,6 +4710,7 @@ func clearRelayfileEnv(t *testing.T) {
 	t.Setenv("RELAY_BASE_URL", "")
 	t.Setenv("AGENT_RELAY_BIN", "")
 	t.Setenv("RELAYFILE_AGENT_RELAY_BIN", "")
+	t.Setenv(setupIntentPrintedEnv, "")
 	t.Setenv("CLOUD_API_URL", "")
 	t.Setenv("CLOUD_API_ACCESS_TOKEN", "")
 	t.Setenv("CLOUD_API_REFRESH_TOKEN", "")
@@ -4209,7 +4765,7 @@ func agentRelayCloudLoginStub(t *testing.T, apiURL, accessToken string) string {
 		t.Fatalf("stage login stub payload: %v", err)
 	}
 	return fmt.Sprintf(`
-if [ "$*" = "cloud login --no-open" ] || [ "$*" = "cloud login" ]; then
+if [ "$*" = "cloud login --device" ] || [ "$*" = "cloud login" ]; then
   mkdir -p '%s'
   cp '%s' '%s'
   chmod 600 '%s'
@@ -4611,11 +5167,14 @@ func TestLoginCanProvisionSeparateWorkspaceForMessagingOnlyRelaycastWorkspace(t 
 	defer relaycast.Close()
 	t.Setenv("RELAYCAST_BASE_URL", relaycast.URL)
 
-	var createCalls, mintCalls int
+	var createCalls, listCalls, mintCalls int
 	var cloud *httptest.Server
 	cloud = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/workspaces":
+			listCalls++
+			_, _ = w.Write([]byte(`{"workspaces":[{"id":"rw_relayfile","name":"chat-only (Relayfile)"}]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workspaces":
 			createCalls++
 			var body map[string]any
@@ -4626,6 +5185,8 @@ func TestLoginCanProvisionSeparateWorkspaceForMessagingOnlyRelaycastWorkspace(t 
 				t.Fatalf("Cloud create must contain only the messaging workspace name, got %#v", body)
 			}
 			_, _ = w.Write([]byte(`{"workspaceId":"rw_relayfile","relayfileUrl":"` + cloud.URL + `","createdAt":"2026-07-13T00:00:00Z"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/workspaces/rw_relayfile/resolve":
+			_, _ = w.Write([]byte(`{"cloudWorkspaceId":"rw_relayfile","relayfileWorkspaceId":"rw_relayfile","provisioned":true}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workspaces/rw_relayfile/relayfile/delegated-token":
 			mintCalls++
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_access" {
@@ -4641,7 +5202,7 @@ func TestLoginCanProvisionSeparateWorkspaceForMessagingOnlyRelaycastWorkspace(t 
 	resolverFailure := agentRelayResolver404Error(workspaceKey, relayfileCLITestFixture(t, "cloud-workspace-not-found.json"))
 	writeAgentRelayCloudAuthForTest(t, cloud.URL, "cld_access")
 	installFakeAgentRelay(t, fmt.Sprintf(`
-if [ "$*" = "cloud login --no-open" ]; then
+if [ "$*" = "cloud login --device" ]; then
   echo "agent-relay login ok"
   exit 0
 fi
@@ -4682,8 +5243,8 @@ exit 2
 	if err := run([]string{"login", "--no-open", "--provision-messaging-only"}, strings.NewReader(""), &stdout, &stdout); err != nil {
 		t.Fatalf("repeat local provisioning failed: %v\noutput:\n%s", err, stdout.String())
 	}
-	if createCalls != 1 || mintCalls != 2 {
-		t.Fatalf("repeat local provisioning calls create=%d mint=%d, want create=1 mint=2", createCalls, mintCalls)
+	if createCalls != 1 || listCalls != 1 || mintCalls != 2 {
+		t.Fatalf("repeat local provisioning calls create=%d list=%d mint=%d, want create=1 list=1 mint=2", createCalls, listCalls, mintCalls)
 	}
 }
 
@@ -5048,8 +5609,8 @@ func TestWritebackSkipStuckUsesDelegatedCredentialsWithoutLegacyCredentials(t *t
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/workspaces/ws_demo/fs/export":
-			_, _ = w.Write([]byte(`[]`))
+		case "/v1/workspaces/ws_demo/fs/tree":
+			_, _ = w.Write([]byte(`{"path":"/","entries":[],"nextCursor":null}`))
 		case "/v1/workspaces/ws_demo/fs/events":
 			_, _ = w.Write([]byte(`{"events":[]}`))
 		default:
@@ -5801,6 +6362,101 @@ func TestStatusSurfacesDegradedStallReason(t *testing.T) {
 	}
 	if !strings.Contains(got, "agent-relay login") {
 		t.Fatalf("expected recovery hint in status output, got: %q", got)
+	}
+}
+
+func TestStatusDistinguishesStalledBootstrapFromHealthyProvider(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+
+	localDir := t.TempDir()
+	if err := ensureMirrorLayout(localDir); err != nil {
+		t.Fatalf("ensureMirrorLayout failed: %v", err)
+	}
+	stallReason := `bootstrap stalled for 20 consecutive checkpoint-stable cycles (limit 20, path "/neon/advisors/by-project", page cursor "", page offset 0, 14822 directories pending)`
+	if err := writeMirrorStateFile(localDir, syncStateFile{
+		WorkspaceID: "rw_7ccfea89",
+		Mode:        defaultMountMode,
+		Status:      "stalled",
+		StallReason: stallReason,
+		LastError: &statusError{
+			Kind:    "bootstrap_stalled",
+			Code:    "bootstrap_stall_cycle_limit",
+			Message: stallReason,
+		},
+		Bootstrap: &syncStateBootstrap{
+			Phase:              "stalled",
+			FilesSynced:        27392,
+			FilesTotal:         40000,
+			StartedAt:          time.Now().UTC().Add(-164 * time.Hour).Format(time.RFC3339Nano),
+			CurrentPath:        "/neon/advisors/by-project",
+			DirectoriesPending: 14822,
+			StallCycles:        20,
+			StallLimit:         20,
+			Reason:             stallReason,
+		},
+	}); err != nil {
+		t.Fatalf("writeMirrorStateFile failed: %v", err)
+	}
+	if _, err := upsertWorkspaceDetails(workspaceRecord{
+		Name:       "default",
+		ID:         "rw_7ccfea89",
+		LocalDir:   localDir,
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		LastUsedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("upsertWorkspaceDetails failed: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"workspaceId":"rw_7ccfea89","providers":[{"provider":"github","status":"healthy","lagSeconds":0}]}`)
+	}))
+	defer server.Close()
+	writeDelegatedCredentialsForTest(t, delegatedauth.Bundle{
+		RelayfileURL:         server.URL,
+		RelayfileWorkspaceID: "rw_7ccfea89",
+		AccessToken:          "delegated_token",
+	})
+
+	var stdout bytes.Buffer
+	if err := run([]string{"status", "default"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("run status failed: %v", err)
+	}
+	got := stdout.String()
+	for _, want := range []string{
+		"mount: stalled",
+		"github       healthy",
+		"bootstrap stalled: 27392/40000 files",
+		"directories pending: 14822",
+		"current path: /neon/advisors/by-project",
+		"reason: bootstrap stalled",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("status output missing %q: %q", want, got)
+		}
+	}
+	if strings.Contains(got, "\nbootstrapping:") {
+		t.Fatalf("stalled bootstrap was rendered as in-progress: %q", got)
+	}
+
+	var jsonOutput bytes.Buffer
+	if err := run([]string{"status", "default", "--json"}, strings.NewReader(""), &jsonOutput, &jsonOutput); err != nil {
+		t.Fatalf("run status --json failed: %v", err)
+	}
+	var snapshot syncStateFile
+	if err := json.Unmarshal(jsonOutput.Bytes(), &snapshot); err != nil {
+		t.Fatalf("decode status JSON: %v\n%s", err, jsonOutput.String())
+	}
+	if snapshot.Status != "stalled" || snapshot.Bootstrap == nil || snapshot.Bootstrap.Phase != "stalled" {
+		t.Fatalf("status JSON hid stalled bootstrap: status=%q bootstrap=%+v", snapshot.Status, snapshot.Bootstrap)
+	}
+}
+
+func TestBootstrapProgressNeverRendersZeroDenominator(t *testing.T) {
+	got := formatBootstrapFileProgress(&syncStateBootstrap{FilesSynced: 27392})
+	if strings.Contains(got, "/0") || !strings.Contains(got, "total unavailable") {
+		t.Fatalf("unknown denominator rendered as fake completion ratio: %q", got)
 	}
 }
 
@@ -6768,7 +7424,7 @@ func TestLoginCredentialsAuthorizeMountAndStatusWithoutAgentRelay(t *testing.T) 
 
 	localDir := t.TempDir()
 	token := testJWTWithWorkspace("ws_saved")
-	var healthCalls, exportCalls, eventsCalls, statusCalls int
+	var healthCalls, treeCalls, eventsCalls, statusCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got, want := r.Header.Get("Authorization"), "Bearer "+token; got != want {
 			t.Fatalf("Authorization = %q, want %q", got, want)
@@ -6778,9 +7434,9 @@ func TestLoginCredentialsAuthorizeMountAndStatusWithoutAgentRelay(t *testing.T) 
 		case "/health":
 			healthCalls++
 			w.WriteHeader(http.StatusOK)
-		case "/v1/workspaces/ws_saved/fs/export":
-			exportCalls++
-			_, _ = w.Write([]byte(`[]`))
+		case "/v1/workspaces/ws_saved/fs/tree":
+			treeCalls++
+			_, _ = w.Write([]byte(`{"path":"/","entries":[],"nextCursor":null}`))
 		case "/v1/workspaces/ws_saved/fs/events":
 			eventsCalls++
 			_, _ = w.Write([]byte(`{"events":[]}`))
@@ -6817,8 +7473,8 @@ func TestLoginCredentialsAuthorizeMountAndStatusWithoutAgentRelay(t *testing.T) 
 	if err := run([]string{"status", "demo"}, strings.NewReader(""), &stdout, &stdout); err != nil {
 		t.Fatalf("run status with saved login failed: %v\noutput:\n%s", err, stdout.String())
 	}
-	if healthCalls != 1 || exportCalls == 0 || eventsCalls == 0 || statusCalls == 0 {
-		t.Fatalf("unexpected request counts: health=%d export=%d events=%d status=%d", healthCalls, exportCalls, eventsCalls, statusCalls)
+	if healthCalls != 1 || treeCalls == 0 || eventsCalls == 0 || statusCalls == 0 {
+		t.Fatalf("unexpected request counts: health=%d tree=%d events=%d status=%d", healthCalls, treeCalls, eventsCalls, statusCalls)
 	}
 	creds, err := loadCredentials()
 	if err != nil {
@@ -7027,10 +7683,14 @@ exit 2
 		t.Fatalf("read fake agent-relay log failed: %v", err)
 	}
 	gotLog := strings.TrimSpace(string(logBytes))
-	for _, want := range []string{"cloud login --no-open", "workspace active --json"} {
+	for _, want := range []string{"cloud login --device", "workspace active --json"} {
 		if !strings.Contains(gotLog, want) {
 			t.Fatalf("expected agent-relay %s call, got %q", want, string(logBytes))
 		}
+	}
+	// `agent-relay cloud login` rejects --no-open; it must be mapped to --device.
+	if strings.Contains(gotLog, "--no-open") {
+		t.Fatalf("relayfile must not forward --no-open to agent-relay, got %q", string(logBytes))
 	}
 	// The cloud session is read from the canonical credential file, so the CLI
 	// must never be asked for it.
@@ -7055,6 +7715,13 @@ exit 2
 func TestLogoutClearsAuthCredentialsOnly(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
+	cloudServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/auth/token/revoke" {
+			t.Fatalf("unexpected cloud logout request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer cloudServer.Close()
 
 	if err := saveCredentials(credentials{Server: "https://relayfile.test", Token: "rf_legacy"}); err != nil {
 		t.Fatalf("saveCredentials failed: %v", err)
@@ -7085,13 +7752,7 @@ func TestLogoutClearsAuthCredentialsOnly(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save cached delegated credentials failed: %v", err)
 	}
-	agentRelayAuth := mustAgentRelayCloudAuthPath(t)
-	if err := os.MkdirAll(filepath.Dir(agentRelayAuth), 0o700); err != nil {
-		t.Fatalf("mkdir agent-relay auth dir failed: %v", err)
-	}
-	if err := os.WriteFile(agentRelayAuth, []byte(`{"accessToken":"cld_agent"}`), 0o600); err != nil {
-		t.Fatalf("write agent-relay cloud auth failed: %v", err)
-	}
+	agentRelayAuth := writeAgentRelayCloudAuthForTest(t, cloudServer.URL, "cld_agent")
 	catalog := workspaceCatalog{
 		Default: "demo",
 		Workspaces: []workspaceRecord{{
@@ -7111,21 +7772,16 @@ func TestLogoutClearsAuthCredentialsOnly(t *testing.T) {
 	if got := stdout.String(); !strings.Contains(got, "Logged out of Relayfile on this machine.") {
 		t.Fatalf("expected logout success message, got %q", got)
 	}
-	if got := stdout.String(); !strings.Contains(got, "Agent Relay cloud session left intact") {
-		t.Fatalf("expected shared-session note, got %q", got)
-	}
 	for _, path := range []string{
 		credentialsPath(),
 		cloudCredentialsPath(),
 		defaultDelegated,
 		filepath.Join(configDir(), "delegated"),
+		agentRelayAuth,
 	} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("expected %s removed, got err=%v", path, err)
 		}
-	}
-	if _, err := os.Stat(agentRelayAuth); err != nil {
-		t.Fatalf("expected shared agent-relay cloud auth preserved, got err=%v", err)
 	}
 	loadedCatalog, err := loadWorkspaceCatalog()
 	if err != nil {
@@ -7133,6 +7789,105 @@ func TestLogoutClearsAuthCredentialsOnly(t *testing.T) {
 	}
 	if loadedCatalog.Default != "demo" || len(loadedCatalog.Workspaces) != 1 {
 		t.Fatalf("expected workspace catalog preserved, got %+v", loadedCatalog)
+	}
+}
+
+func TestLogoutAfterCloudLoginRevokesAndClearsCanonicalSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+
+	var revoked string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/auth/token/revoke" {
+			t.Fatalf("unexpected logout request: %s %s", r.Method, r.URL.Path)
+		}
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode revoke body: %v", err)
+		}
+		revoked = body.Token
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_logged_in")
+	identityPath, err := agentRelayCloudIdentityPath()
+	if err != nil {
+		t.Fatalf("resolve cloud identity path: %v", err)
+	}
+	if err := os.WriteFile(identityPath, []byte(`{"userId":"user-440"}`), 0o600); err != nil {
+		t.Fatalf("write cloud identity before logout: %v", err)
+	}
+	authBefore, err := readAgentRelayStoredAuthFile()
+	if err != nil {
+		t.Fatalf("read cloud session before logout: %v", err)
+	}
+
+	var stdout bytes.Buffer
+	if err := run([]string{"logout"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("run logout failed: %v\noutput:\n%s", err, stdout.String())
+	}
+	if revoked != authBefore.RefreshToken {
+		t.Fatalf("revoked refresh token = %q, want stored session token", revoked)
+	}
+	if _, err := readAgentRelayStoredAuthFile(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cloud session still readable after logout: %v", err)
+	}
+	if _, err := os.Stat(identityPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cloud identity still exists after logout: %v", err)
+	}
+	if got := stdout.String(); !strings.Contains(got, "Logged out") || strings.Contains(got, "already logged out") {
+		t.Fatalf("logout result was not affirmative and accurate: %q", got)
+	}
+}
+
+func TestLogoutDoesNotClaimSuccessWhenCloudRevocationCannotBeVerified(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_logged_in")
+
+	var stdout bytes.Buffer
+	err := run([]string{"logout"}, strings.NewReader(""), &stdout, &stdout)
+	if err == nil {
+		t.Fatal("expected logout to fail when Cloud revocation cannot be verified")
+	}
+	if !strings.Contains(err.Error(), "local session was kept") {
+		t.Fatalf("logout error does not describe retryable retained state: %v", err)
+	}
+	if strings.Contains(strings.ToLower(stdout.String()), "logged out") {
+		t.Fatalf("logout printed a false success result: %q", stdout.String())
+	}
+	if _, err := readAgentRelayStoredAuthFile(); err != nil {
+		t.Fatalf("cloud session was not retained for retry: %v", err)
+	}
+}
+
+func TestLogoutSelfHostedOnlyDoesNotClaimCloudRevocation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveCredentials(credentials{Server: "https://self-hosted.test", Token: "self-hosted"}); err != nil {
+		t.Fatalf("save self-hosted credentials: %v", err)
+	}
+
+	var stdout bytes.Buffer
+	if err := run([]string{"logout"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("self-hosted logout failed: %v", err)
+	}
+	got := stdout.String()
+	if !strings.Contains(got, "Logged out of Relayfile on this machine.") {
+		t.Fatalf("self-hosted logout result = %q", got)
+	}
+	if strings.Contains(got, "Cloud session revoked") {
+		t.Fatalf("self-hosted logout claimed a Cloud revoke that did not happen: %q", got)
+	}
+	if _, err := os.Stat(credentialsPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("self-hosted credentials still exist after logout: %v", err)
 	}
 }
 
@@ -7146,9 +7901,6 @@ func TestLogoutIsIdempotentWhenNoCredentialsExist(t *testing.T) {
 	}
 	if got := stdout.String(); !strings.Contains(got, "Relayfile is already logged out.") {
 		t.Fatalf("expected already-logged-out message, got %q", got)
-	}
-	if got := stdout.String(); !strings.Contains(got, "Agent Relay cloud session left intact") {
-		t.Fatalf("expected shared-session note, got %q", got)
 	}
 }
 
@@ -7219,8 +7971,8 @@ func TestPrepareWorkspaceCommandClientBootstrapsDelegatedCredentialsDespiteStale
 	if !seenTree {
 		t.Fatalf("expected tree data-plane call")
 	}
-	if _, err := os.Stat(credentialsPath()); !os.IsNotExist(err) {
-		t.Fatalf("expected legacy relayfile credentials removed, got err=%v", err)
+	if _, err := os.Stat(credentialsPath()); err != nil {
+		t.Fatalf("expected self-hosted relayfile credentials preserved, got err=%v", err)
 	}
 	delegated, err := delegatedauth.Load(delegatedCredentialsPathForRequest("cloud-prod", defaultInspectScopes))
 	if err != nil {
@@ -7355,9 +8107,15 @@ func TestLoadDelegatedCredentialsForRequestIgnoresInsufficientLegacyBundle(t *te
 	}
 }
 
-func TestRefreshDelegatedCredentialsFallsBackToCloudRemint(t *testing.T) {
+// MUST FIRE: a rejected delegated refresh must re-mint through Cloud even when
+// AGENT_RELAY_BIN points at relay's Rust broker and PATH contains no Node CLI.
+// Before the direct cloud-session path this exact environment made relayfile
+// exec the broker's nonexistent `cloud` subcommand instead of reaching the
+// delegated-token endpoint.
+func TestRefreshDelegatedCredentialsCloudRemintIgnoresBrokerShapedAgentRelayBin(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	clearRelayfileEnv(t)
+	installBrokerShapedAgentRelayBin(t)
 
 	expired := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(-time.Minute))
 	reminted := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(time.Hour))
@@ -7384,7 +8142,7 @@ func TestRefreshDelegatedCredentialsFallsBackToCloudRemint(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	installFakeAgentRelaySession(t, server.URL, "cld_access", "demo", "ws_cloud", "ws_relay")
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_access")
 
 	path := delegatedCredentialsPathForRequest("ws_cloud", defaultInspectScopes)
 	if err := delegatedauth.SaveAtomic(path, delegatedauth.Bundle{
@@ -7423,6 +8181,149 @@ func TestRefreshDelegatedCredentialsFallsBackToCloudRemint(t *testing.T) {
 	}
 	if persisted.BearerToken() != reminted {
 		t.Fatalf("expected reminted token persisted, got %#v", persisted)
+	}
+}
+
+// Manual acceptance arm for a relay-spawned process. Unlike the hermetic
+// regression above, this test must inherit the real AGENT_RELAY_BIN unchanged.
+// Run with RELAYFILE_LIVE_BROKER_COLLISION=1; the test first proves that the
+// inherited binary rejects `cloud`, then proves delegated re-mint still reaches
+// Cloud and succeeds.
+func TestLiveInheritedBrokerDelegatedRemint(t *testing.T) {
+	if os.Getenv("RELAYFILE_LIVE_BROKER_COLLISION") != "1" {
+		t.Skip("set RELAYFILE_LIVE_BROKER_COLLISION=1 inside a relay-spawned process")
+	}
+	broker := strings.TrimSpace(os.Getenv("AGENT_RELAY_BIN"))
+	if broker == "" {
+		t.Fatal("AGENT_RELAY_BIN must be inherited from the relay broker")
+	}
+	output, probeErr := exec.Command(broker, "cloud").CombinedOutput()
+	if probeErr == nil || !strings.Contains(strings.ToLower(string(output)), "unrecognized subcommand") {
+		t.Fatalf("AGENT_RELAY_BIN treatment was not administered: %q cloud returned err=%v output=%q", broker, probeErr, output)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	for _, name := range []string{
+		"RELAYFILE_AGENT_RELAY_BIN",
+		"RELAYFILE_SERVER",
+		"RELAYFILE_BASE_URL",
+		"RELAYFILE_TOKEN",
+		"RELAYFILE_WORKSPACE",
+		"RELAYFILE_CLOUD_API_URL",
+		"RELAYFILE_CLOUD_TOKEN",
+		"RELAYFILE_MOUNT_CREDS_FILE",
+		"RELAYFILE_DELEGATED_CREDENTIALS_FILE",
+		"CLOUD_API_URL",
+		"CLOUD_API_ACCESS_TOKEN",
+		"CLOUD_API_REFRESH_TOKEN",
+		"CLOUD_API_ACCESS_TOKEN_EXPIRES_AT",
+		"CLOUD_API_REFRESH_TOKEN_EXPIRES_AT",
+	} {
+		t.Setenv(name, "")
+	}
+
+	expired := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(-time.Minute))
+	reminted := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(time.Hour))
+	var sawRemint bool
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v1/workspaces/ws_cloud/relayfile/delegated-token" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		sawRemint = true
+		writeDelegatedBundleResponse(t, w, server.URL, "ws_relay", reminted, "refresh_new")
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_access")
+
+	path := delegatedCredentialsPathForRequest("ws_cloud", defaultInspectScopes)
+	bundle := delegatedauth.Bundle{
+		RelayfileURL:         server.URL,
+		RelayfileWorkspaceID: "ws_relay",
+		WorkspaceID:          "ws_cloud",
+		AccessToken:          expired,
+		RefreshToken:         "refresh_old",
+		AgentName:            "relayfile-cli",
+		Scopes:               append([]string(nil), defaultInspectScopes...),
+	}
+	if err := delegatedauth.SaveAtomic(path, bundle); err != nil {
+		t.Fatalf("save delegated credentials failed: %v", err)
+	}
+	renewed, err := refreshDelegatedCredentials(path, bundle, false)
+	if err != nil {
+		t.Fatalf("delegated credential re-mint failed with inherited AGENT_RELAY_BIN=%q: %v", broker, err)
+	}
+	if !sawRemint || renewed.BearerToken() != reminted {
+		t.Fatalf("delegated credential re-mint did not return the minted token: sawRemint=%v bundle=%#v", sawRemint, renewed)
+	}
+	if got := os.Getenv("AGENT_RELAY_BIN"); got != broker {
+		t.Fatalf("test changed AGENT_RELAY_BIN: got %q want inherited %q", got, broker)
+	}
+	t.Logf("delegated credential re-mint succeeded with inherited AGENT_RELAY_BIN=%s", broker)
+}
+
+// MUST NOT FIRE: the normal delegated-token refresh remains the preferred
+// happy path. A usable Cloud session is present so a regression that
+// needlessly falls back to re-mint would be observable at the endpoint.
+func TestRefreshDelegatedCredentialsDoesNotRemintWhenRefreshSucceeds(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	installBrokerShapedAgentRelayBin(t)
+
+	expired := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(-time.Minute))
+	refreshed := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(time.Hour))
+	var refreshCalls int
+	var remintCalls int
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/tokens/refresh":
+			refreshCalls++
+			_ = json.NewEncoder(w).Encode(delegatedauth.TokenPair{
+				AccessToken:           refreshed,
+				RefreshToken:          "refresh_new",
+				AccessTokenExpiresAt:  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				RefreshTokenExpiresAt: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+			})
+		case "/api/v1/workspaces/ws_cloud/relayfile/delegated-token":
+			remintCalls++
+			writeDelegatedBundleResponse(t, w, server.URL, "ws_relay", "unexpected_remint", "unexpected_refresh")
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_access")
+
+	path := delegatedCredentialsPathForRequest("ws_cloud", defaultInspectScopes)
+	bundle := delegatedauth.Bundle{
+		RelayfileURL:         server.URL,
+		RelayauthURL:         server.URL,
+		RelayfileWorkspaceID: "ws_relay",
+		WorkspaceID:          "ws_cloud",
+		AccessToken:          expired,
+		RefreshToken:         "refresh_old",
+		AgentName:            "relayfile-cli",
+		Scopes:               append([]string(nil), defaultInspectScopes...),
+	}
+	if err := delegatedauth.SaveAtomic(path, bundle); err != nil {
+		t.Fatalf("save delegated credentials failed: %v", err)
+	}
+
+	renewed, err := refreshDelegatedCredentials(path, bundle, false)
+	if err != nil {
+		t.Fatalf("refreshDelegatedCredentials failed: %v", err)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("delegated refresh calls = %d, want 1", refreshCalls)
+	}
+	if remintCalls != 0 {
+		t.Fatalf("cloud re-mint calls = %d, want 0", remintCalls)
+	}
+	if renewed.BearerToken() != refreshed || renewed.RotationToken() != "refresh_new" {
+		t.Fatalf("unexpected renewed bundle: %#v", renewed)
 	}
 }
 
@@ -7465,9 +8366,235 @@ func TestRefreshDelegatedCredentialsSurfacesRemintFailure(t *testing.T) {
 	if !errors.Is(err, ErrDelegatedRelayfileCredentialsExpired) {
 		t.Fatalf("expected delegated expiry sentinel, got %v", err)
 	}
+	if !errors.Is(err, ErrCloudRefreshExpired) {
+		t.Fatalf("missing Cloud session must preserve the needs-human sentinel, got %v", err)
+	}
 	if !strings.Contains(err.Error(), "no Agent Relay cloud session") || !strings.Contains(err.Error(), "cloud-auth.json") {
 		t.Fatalf("expected remint failure detail naming the missing cloud session, got %v", err)
 	}
+	reason := degradedStallReasonFor(err)
+	for _, want := range []string{"requires human action", "agent-relay cloud login"} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("missing-session stall reason %q does not contain %q", reason, want)
+		}
+	}
+	if strings.Contains(reason, "relayfile will retry") {
+		t.Fatalf("missing-session stall reason must not claim automatic recovery: %q", reason)
+	}
+}
+
+// The degraded mount's stall reason has to track the actual cause. Two blanket
+// messages are each wrong in one direction: "re-authenticate" blames a healthy
+// Cloud session for a transient re-mint failure, and "relayfile will retry"
+// promises self-healing for a fully expired session or refused scopes, where
+// retrying can never succeed and the mount would sit read-only indefinitely.
+func TestDegradedStallReasonNamesCauseAndActionability(t *testing.T) {
+	transient := fmt.Errorf("%w; cloud re-mint fallback failed: %v",
+		ErrDelegatedRelayfileCredentialsExpired,
+		errors.New("mint delegated relayfile credentials: relayauth_unavailable"))
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		// want appears in the reason; notWant must not.
+		want    []string
+		notWant []string
+	}{
+		{
+			name:    "transient remint failure promises a retry",
+			err:     transient,
+			want:    []string{"is retryable", "relayauth_unavailable", "relayfile will retry"},
+			notWant: []string{"requires human action", "cannot recover"},
+		},
+		{
+			name:    "expired cloud session needs a human, not a retry",
+			err:     fmt.Errorf("refresh delegated credentials: %w", ErrCloudRefreshExpired),
+			want:    []string{"requires human action", "cannot recover", "sign-in"},
+			notWant: []string{"relayfile will retry"},
+		},
+		{
+			name:    "insufficient scope needs a human, not a retry",
+			err:     fmt.Errorf("%w: workspace denies fs:write", ErrDelegatedScopeInsufficient),
+			want:    []string{"requires human action", "cannot recover", "scopes must be corrected"},
+			notWant: []string{"relayfile will retry"},
+		},
+		{
+			name:    "invalid scope needs a human, not a retry",
+			err:     fmt.Errorf("%w: malformed", ErrDelegatedScopeInvalid),
+			want:    []string{"requires human action", "cannot recover", "scopes must be corrected"},
+			notWant: []string{"relayfile will retry"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason := degradedStallReasonFor(tc.err)
+			for _, want := range tc.want {
+				if !strings.Contains(reason, want) {
+					t.Fatalf("stall reason %q does not contain %q", reason, want)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(reason, notWant) {
+					t.Fatalf("stall reason %q must not contain %q", reason, notWant)
+				}
+			}
+			// Whatever the class, the reason must never send an operator to
+			// re-authenticate a session that is not the failure.
+			if strings.Contains(reason, "Re-bootstrap relayfile credentials") {
+				t.Fatalf("stall reason %q reinstates blanket re-bootstrap advice", reason)
+			}
+		})
+	}
+}
+
+func TestDegradedStallClassIgnoresVolatileErrorDetail(t *testing.T) {
+	firstErr := fmt.Errorf("%w; cloud re-mint fallback failed: request_id=req-1 retry=1",
+		ErrDelegatedRelayfileCredentialsExpired)
+	secondErr := fmt.Errorf("%w; cloud re-mint fallback failed: request_id=req-2 retry=2",
+		ErrDelegatedRelayfileCredentialsExpired)
+
+	firstReason, firstClass, _ := degradedStallUpdateFor(degradedStallUnknown, firstErr)
+	secondReason, secondClass, resetNotice := degradedStallUpdateFor(firstClass, secondErr)
+	if firstReason == secondReason {
+		t.Fatal("volatile-detail treatment was not administered: rendered reasons must differ")
+	}
+	if firstClass != degradedStallRetryable || secondClass != degradedStallRetryable {
+		t.Fatalf("transient failures classified as %v and %v, want retryable", firstClass, secondClass)
+	}
+	if firstClass != secondClass {
+		t.Fatalf("volatile details changed recovery class from %v to %v", firstClass, secondClass)
+	}
+	if resetNotice {
+		t.Fatal("volatile detail within the retryable class reset the degraded-notice throttle")
+	}
+	_, humanClass, resetNotice := degradedStallUpdateFor(secondClass, fmt.Errorf("%w: denied", ErrDelegatedScopeInsufficient))
+	if humanClass == firstClass {
+		t.Fatalf("scope refusal class %v must differ from retryable class %v", humanClass, firstClass)
+	}
+	if !resetNotice {
+		t.Fatal("retryable-to-needs-human class transition did not reset the degraded-notice throttle")
+	}
+}
+
+func TestRefreshDelegatedCredentialsReportsActualCloudRemintFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	installBrokerShapedAgentRelayBin(t)
+
+	expired := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(-time.Minute))
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/tokens/refresh":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":"delegation_expired"}`))
+		case "/api/v1/workspaces/ws_cloud/relayfile/delegated-token":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"relayauth_unavailable","message":"delegated credential service unavailable"}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_access")
+
+	path := delegatedCredentialsPathForRequest("ws_cloud", defaultInspectScopes)
+	bundle := delegatedauth.Bundle{
+		RelayfileURL:         server.URL,
+		RelayauthURL:         server.URL,
+		RelayfileWorkspaceID: "ws_relay",
+		WorkspaceID:          "ws_cloud",
+		AccessToken:          expired,
+		RefreshToken:         "refresh_old",
+		AgentName:            "relayfile-cli",
+		Scopes:               append([]string(nil), defaultInspectScopes...),
+	}
+	if err := delegatedauth.SaveAtomic(path, bundle); err != nil {
+		t.Fatalf("save delegated credentials failed: %v", err)
+	}
+
+	_, err := refreshDelegatedCredentials(path, bundle, false)
+	if err == nil {
+		t.Fatal("expected refresh failure")
+	}
+	for _, want := range []string{"cloud re-mint fallback failed", "http 503", "relayauth_unavailable"} {
+		if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(want)) {
+			t.Fatalf("error must name actual re-mint failure %q, got: %v", want, err)
+		}
+	}
+	for _, harmful := range []string{"missing fs:write", "re-authenticate", "agent-relay cloud login"} {
+		if strings.Contains(strings.ToLower(err.Error()), strings.ToLower(harmful)) {
+			t.Fatalf("healthy cloud session failure must not recommend %q, got: %v", harmful, err)
+		}
+	}
+	reason := degradedStallReasonFor(err)
+	if !strings.Contains(reason, "is retryable") || !strings.Contains(reason, "relayfile will retry") {
+		t.Fatalf("transient re-mint failure must be reported as retryable, got: %s", reason)
+	}
+	if strings.Contains(reason, "requires human action") {
+		t.Fatalf("transient re-mint failure must not require human action, got: %s", reason)
+	}
+	t.Logf("RETRYABLE: %s", reason)
+}
+
+func TestRefreshDelegatedCredentialsPreservesScopeRefusalForClassification(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	installBrokerShapedAgentRelayBin(t)
+
+	expired := testJWTWithWorkspaceAgentAndExpiry("ws_relay", "relayfile-cli", time.Now().Add(-time.Minute))
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/tokens/refresh":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":"delegation_expired"}`))
+		case "/api/v1/workspaces/ws_cloud/relayfile/delegated-token":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"scope_insufficient","message":"workspace denies fs:write"}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_access")
+
+	path := delegatedCredentialsPathForRequest("ws_cloud", defaultInspectScopes)
+	bundle := delegatedauth.Bundle{
+		RelayfileURL:         server.URL,
+		RelayauthURL:         server.URL,
+		RelayfileWorkspaceID: "ws_relay",
+		WorkspaceID:          "ws_cloud",
+		AccessToken:          expired,
+		RefreshToken:         "refresh_old",
+		AgentName:            "relayfile-cli",
+		Scopes:               append([]string(nil), defaultInspectScopes...),
+	}
+	if err := delegatedauth.SaveAtomic(path, bundle); err != nil {
+		t.Fatalf("save delegated credentials failed: %v", err)
+	}
+
+	_, err := refreshDelegatedCredentials(path, bundle, false)
+	if err == nil {
+		t.Fatal("expected scope refusal")
+	}
+	if !errors.Is(err, ErrDelegatedRelayfileCredentialsExpired) {
+		t.Fatalf("expected rejected-refresh sentinel, got: %v", err)
+	}
+	if !errors.Is(err, ErrDelegatedScopeInsufficient) {
+		t.Fatalf("scope sentinel was lost during rejected-refresh wrapping: %v", err)
+	}
+	reason := degradedStallReasonFor(err)
+	for _, want := range []string{"requires human action", "workspace denies fs:write", "scopes must be corrected"} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("scope-refusal stall reason %q does not contain %q", reason, want)
+		}
+	}
+	if strings.Contains(reason, "relayfile will retry") {
+		t.Fatalf("scope-refusal stall reason must not claim automatic recovery: %q", reason)
+	}
+	t.Logf("REQUIRES-HUMAN-ACTION: %s", reason)
 }
 
 func TestWorkspaceCommandRefreshPreservesCatalogDefaultScopes(t *testing.T) {
@@ -7726,6 +8853,73 @@ func TestWorkspaceCurrentPrintsActiveWorkspace(t *testing.T) {
 	}
 	if got := strings.TrimSpace(stdout.String()); !strings.Contains(got, "source: default") {
 		t.Fatalf("expected verbose output to include source, got %q", got)
+	}
+}
+
+func TestWorkspaceCurrentUsesCanonicalCloudSessionForFreshUser(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/workspaces" {
+			t.Fatalf("unexpected cloud current request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"workspaces":[{"id":"cloud-only","slug":"only","name":"Only Workspace"}]}`))
+	}))
+	defer server.Close()
+	writeAgentRelayCloudAuthForTest(t, server.URL, "cld_fresh")
+
+	var stdout bytes.Buffer
+	if err := run([]string{"workspace", "current", "--verbose"}, strings.NewReader(""), &stdout, &stdout); err != nil {
+		t.Fatalf("run cloud workspace current failed: %v", err)
+	}
+	got := strings.TrimSpace(stdout.String())
+	if !strings.HasPrefix(got, "Only Workspace") || !strings.Contains(got, "Agent Relay Cloud session") {
+		t.Fatalf("cloud workspace current output = %q", got)
+	}
+}
+
+func TestActiveCloudWorkspaceNameIgnoresSelfHostedNameCollision(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveWorkspaceCatalog(workspaceCatalog{
+		Default: "demo",
+		Workspaces: []workspaceRecord{{
+			Name:      "demo",
+			ID:        "self-hosted-demo",
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		}},
+	}); err != nil {
+		t.Fatalf("save self-hosted catalog: %v", err)
+	}
+	got := activeCloudWorkspaceName([]cloudWorkspaceSummary{
+		{ID: "cloud-demo", Name: "demo"},
+		{ID: "cloud-other", Name: "other"},
+	})
+	if got != "" {
+		t.Fatalf("self-hosted display-name collision selected Cloud workspace %q", got)
+	}
+}
+
+func TestActiveCloudWorkspaceNameUsesExactHostedRowAcrossNameCollision(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveWorkspaceCatalog(workspaceCatalog{
+		Default: "demo",
+		Workspaces: []workspaceRecord{
+			{Name: "demo", ID: "self-hosted-demo", CreatedAt: time.Now().UTC().Format(time.RFC3339)},
+			{Name: "demo", ID: "cloud-demo", RelayWorkspaceID: "rw_cloud_demo", CreatedAt: time.Now().UTC().Format(time.RFC3339)},
+		},
+	}); err != nil {
+		t.Fatalf("save colliding catalog: %v", err)
+	}
+	got := activeCloudWorkspaceName([]cloudWorkspaceSummary{
+		{ID: "cloud-demo", Name: "demo"},
+		{ID: "cloud-other", Name: "other"},
+	})
+	if got != "demo" {
+		t.Fatalf("exact hosted catalog row selected Cloud workspace %q, want demo", got)
 	}
 }
 
@@ -8336,7 +9530,7 @@ func newConnectJiraTestServer(t *testing.T, sites []accessibleResourceEntry, cho
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_jira"}`))
 		case r.URL.Path == "/api/v1/workspaces/ws_123/integrations/jira/accessible-resources":
 			seen["accessible-resources"]++
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
@@ -8602,7 +9796,7 @@ func TestIntegrationConnectNonAtlassianSkipsPicker(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"github","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"github","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_github"}`))
 		case r.URL.Path == "/v1/workspaces/ws_123/sync/status":
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
 				t.Fatalf("unexpected sync Authorization: %q", got)
@@ -8658,7 +9852,7 @@ func TestIntegrationConnectKeepsSelectedWorkspaceAndUsesJoinedRelayWorkspaceForS
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"slack","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"slack","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_slack"}`))
 		case "/v1/workspaces/rw_7ccfea89/sync/status":
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
 				t.Fatalf("unexpected sync Authorization: %q", got)
