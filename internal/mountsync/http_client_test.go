@@ -3,6 +3,7 @@ package mountsync
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -638,7 +639,7 @@ func TestHTTPClientExportFilesUsesPathFilter(t *testing.T) {
 			t.Fatalf("expected path filter /github, got %q", r.URL.Query().Get("path"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"path":"/github/repos/demo/README.md","revision":"rev_1","contentType":"text/markdown","content":"# Demo"}]`))
+		_, _ = w.Write([]byte(`[{"path":"/github/repos/demo/run","type":"symlink","target":"bin/run","mode":511,"revision":"rev_1","contentType":"text/plain","content":"bin/run"}]`))
 	}))
 	defer server.Close()
 
@@ -650,7 +651,7 @@ func TestHTTPClientExportFilesUsesPathFilter(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatalf("expected one exported file, got %d", len(files))
 	}
-	if files[0].Path != "/github/repos/demo/README.md" || files[0].Revision != "rev_1" || files[0].Content != "# Demo" {
+	if files[0].Path != "/github/repos/demo/run" || files[0].Type != "symlink" || files[0].Target != "bin/run" || files[0].Mode != 0o777 || files[0].Revision != "rev_1" || files[0].Content != "bin/run" {
 		t.Fatalf("unexpected exported file: %+v", files[0])
 	}
 }
@@ -673,6 +674,9 @@ func TestHTTPClientExportGithubWorkingTreeTarUsesRawTarContract(t *testing.T) {
 		if r.URL.Query().Get("headSha") != "head123" {
 			t.Fatalf("unexpected headSha %q", r.URL.Query().Get("headSha"))
 		}
+		if r.URL.Query().Get("sourceProfile") != "complete-v1" {
+			t.Fatalf("unexpected sourceProfile %q", r.URL.Query().Get("sourceProfile"))
+		}
 		if r.URL.Query().Get("gzip") != "0" {
 			t.Fatalf("expected gzip=0 raw tar request, got %q", r.URL.Query().Get("gzip"))
 		}
@@ -694,11 +698,12 @@ func TestHTTPClientExportGithubWorkingTreeTarUsesRawTarContract(t *testing.T) {
 
 	client := NewHTTPClient(server.URL, "token", server.Client())
 	out, err := client.ExportGithubWorkingTreeTar(context.Background(), "ws_tar", GithubWorkingTreeSeedRequest{
-		Owner:      "AgentWorkforce",
-		Repo:       "cloud",
-		PathPrefix: "/github/repos/AgentWorkforce/cloud/contents",
-		HeadSHA:    "head123",
-		Gzip:       false,
+		Owner:         "AgentWorkforce",
+		Repo:          "cloud",
+		PathPrefix:    "/github/repos/AgentWorkforce/cloud/contents",
+		HeadSHA:       "head123",
+		SourceProfile: "complete-v1",
+		Gzip:          false,
 	})
 	if err != nil {
 		t.Fatalf("export github working-tree tar failed: %v", err)
@@ -721,6 +726,58 @@ func TestHTTPClientExportGithubWorkingTreeTarUsesRawTarContract(t *testing.T) {
 	}
 	if string(data) != "# Cloud\n" {
 		t.Fatalf("unexpected tar content %q", string(data))
+	}
+}
+
+func TestHTTPClientExportGithubWorkingTreeTarRequestsSourceArchive(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("sourceArchive"); got != "1" {
+			t.Fatalf("expected sourceArchive=1, got %q", got)
+		}
+		if _, present := r.URL.Query()["gzip"]; present {
+			t.Fatalf("source archive should retain its native gzip encoding, query=%q", r.URL.RawQuery)
+		}
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		body := []byte("# Cloud\n")
+		if err := tw.WriteHeader(&tar.Header{Name: "cloud-head123/README.md", Mode: 0o644, Size: int64(len(body))}); err != nil {
+			t.Fatalf("write tar header: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write tar body: %v", err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatalf("close tar: %v", err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatalf("close gzip: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("X-Relayfile-Tar-Strip-Components", "1")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer server.Close()
+
+	client := NewHTTPClient(server.URL, "token", server.Client())
+	out, err := client.ExportGithubWorkingTreeTar(context.Background(), "ws_tar", GithubWorkingTreeSeedRequest{
+		Owner:         "AgentWorkforce",
+		Repo:          "cloud",
+		PathPrefix:    "/github/repos/AgentWorkforce/cloud/contents",
+		HeadSHA:       "head123",
+		SourceProfile: "complete-v1",
+		Gzip:          true,
+		SourceArchive: true,
+	})
+	if err != nil {
+		t.Fatalf("export source archive: %v", err)
+	}
+	defer out.Body.Close()
+	if out.StripComponents != 1 {
+		t.Fatalf("strip components = %d, want 1", out.StripComponents)
+	}
+	if out.ContentType != "application/gzip" {
+		t.Fatalf("content type = %q, want application/gzip", out.ContentType)
 	}
 }
 

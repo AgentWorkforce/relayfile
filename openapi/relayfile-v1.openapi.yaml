@@ -8,11 +8,12 @@ info:
     concurrency, async write-back operations, and event feeds.
 
     Security model:
-    - Agent and service access uses Bearer JWT with workspace and scope claims.
-    - Internal relay-cloud -> relayfile ingress signs `timestamp + "\n" + body`
-      with `INTERNAL_HMAC_SECRET`. This is distinct from outbound subscription
-      delivery, which signs `timestamp + "." + rawBody` with a per-subscription
-      secret even though both protocols use `X-Relay-Signature`.
+    - Agent and service access uses a Bearer credential bound to a workspace
+      and scopes. In `jwks` mode (default) it is a relayauth-issued JWT; in
+      `introspection` and `dual` modes it is an opaque relaycontrol token
+      (`sh_at_` user access or `sh_wk_` workspace API token) verified by
+      relaycontrol's introspection endpoint. See `BearerAuth`.
+    - Internal relay-cloud -> relayfile ingress uses HMAC-signed requests.
     - Correlation IDs are required for traceability and audit.
 servers:
   - url: https://relayfile.agent-relay.com
@@ -36,7 +37,12 @@ paths:
       tags: [Admin]
       operationId: healthCheck
       summary: Health check endpoint
-      description: Returns a simple status indicator for load balancers and monitoring.
+      description: >-
+        Returns a simple status indicator for load balancers and monitoring.
+        Returns 503 when the configured state backend failed to load at
+        startup (the server is running on empty in-memory state, which only
+        happens with RELAYFILE_DEV_MODE enabled). The 503 body never includes
+        the underlying backend error.
       security: []
       responses:
         '200':
@@ -51,6 +57,25 @@ paths:
                   status:
                     type: string
                     enum: [ok]
+                  features:
+                    type: array
+                    items:
+                      type: string
+        '503':
+          description: State backend failed to load; the service is not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, error]
+                properties:
+                  status:
+                    type: string
+                    enum: [degraded]
+                  error:
+                    type: string
+                    enum: ['state backend failed to load']
 
   /v1/workspaces/{workspaceId}/fs/tree:
     get:
@@ -120,7 +145,8 @@ paths:
       description: |
         Opens a WebSocket connection that streams filesystem events for the
         workspace in real time. Authentication is via a `token` query parameter
-        containing a valid JWT (same format as the Bearer token).
+        containing the same credential accepted as the Bearer token (a JWT in
+        `jwks` mode, an opaque relaycontrol token in `introspection`/`dual`).
 
         The server sends JSON messages with `eventId`, `type`, `path`,
         `revision`, `contentHash`, and `timestamp` fields. Current create/update
@@ -146,7 +172,7 @@ paths:
         - name: token
           in: query
           required: true
-          description: JWT token for authentication (same as Bearer token value)
+          description: Bearer credential for authentication (same value as the Authorization bearer; JWT or opaque relaycontrol token depending on the server auth mode)
           schema:
             type: string
         - name: from
@@ -355,8 +381,14 @@ paths:
       summary: Export all visible files in a workspace
       description: |
         Exports all files visible to the caller under effective permission rules.
-        Supports multiple output formats: JSON (default), tar (gzipped tarball),
-        or patch (unified diff format).
+        Supports multiple output formats: JSON (default), tar (gzipped tarball by default),
+        or raw tar when `format=tar&gzip=0`,
+        or patch (unified diff format). With `decode=github-working-tree`,
+        `pathPrefix` and `headSha` select a complete-v1 GitHub snapshot; the tar
+        entry names are repository-relative and preserve symlink and mode metadata.
+        `sourceArchive=1` requests the retained immutable GitHub archive when
+        available; responses set `X-Relayfile-Tar-Strip-Components: 1` because
+        GitHub archives wrap the repository in one top-level directory.
       security:
         - BearerAuth: [fs:read]
       parameters:
@@ -378,9 +410,53 @@ paths:
             type: string
             default: /
             pattern: '^/.*'
+        - name: decode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [github-working-tree]
+        - name: pathPrefix
+          in: query
+          required: false
+          description: Required with decode=github-working-tree.
+          schema:
+            type: string
+            pattern: '^/.*'
+        - name: headSha
+          in: query
+          required: false
+          description: Required with decode=github-working-tree.
+          schema:
+            type: string
+        - name: sourceProfile
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: gzip
+          in: query
+          required: false
+          description: Set to 0, false, no, or off to return an uncompressed raw tar stream with content type application/x-tar. Omit or set to 1 for gzip-compressed tar.
+          schema:
+            type: string
+            enum: ["0", "1", "false", "no", "off"]
+        - name: sourceArchive
+          in: query
+          required: false
+          description: Set to 1 with decode=github-working-tree to prefer the retained headSha-bound GitHub source archive. The server falls back to a generated verified tar when unavailable.
+          schema:
+            type: string
+            enum: ["1"]
       responses:
         '200':
           description: Export data in requested format
+          headers:
+            X-Relayfile-Tar-Strip-Components:
+              description: Number of leading tar path components the client must remove. Present only for retained GitHub source archives.
+              schema:
+                type: integer
+                enum: [1]
           content:
             application/json:
               schema:
@@ -388,6 +464,10 @@ paths:
                 items:
                   $ref: '#/components/schemas/FileReadResponse'
             application/gzip:
+              schema:
+                type: string
+                format: binary
+            application/x-tar:
               schema:
                 type: string
                 format: binary
@@ -402,6 +482,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1909,10 +1991,7 @@ paths:
       summary: Internal relay-cloud ingestion endpoint for normalized envelopes
       description: |
         Internal endpoint intended for relay-cloud only.
-        Request must be HMAC-SHA256 signed over
-        `timestamp + "\n" + body` using `INTERNAL_HMAC_SECRET`, and timestamp
-        bounded to prevent replay. This is not the outbound partner webhook
-        scheme, which uses a per-subscription secret and a period separator.
+        Request must be HMAC signed and timestamp bounded to prevent replay.
       security:
         - InternalHmacAuth: []
       parameters:
@@ -2429,81 +2508,6 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
-  /v1/workspaces/{workspaceId}/webhooks/dlq:
-    get:
-      tags: [Subscriptions]
-      operationId: listWebhookDeliveryDeadLetters
-      summary: List dead-lettered outbound webhook deliveries
-      description: |
-        Lists outbound subscription deliveries that failed all 3 attempts.
-        Each delivery attempt has a 5-second timeout. Retries use exponential
-        backoff of 10 seconds and then 20 seconds, capped at 600 seconds, with
-        plus or minus 20% jitter. Redirects and all other HTTP statuses of 300
-        or greater count as failures.
-
-        Retry intervals are computed when retries are scheduled and are not
-        persisted. Dead-letter records retain the final `failedAt` timestamp.
-        This queue is separate from `/sync/dead-letter`, which contains inbound
-        webhook envelopes rather than outbound subscription deliveries.
-      security:
-        - BearerAuth: [sync:read]
-      parameters:
-        - $ref: '#/components/parameters/WorkspaceId'
-        - $ref: '#/components/parameters/CorrelationId'
-      responses:
-        '200':
-          description: Outbound webhook delivery dead-letter list
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-                description: >-
-                  Deployed DLQ response. Each entry identifies a delivery and
-                  includes its final failedAt timestamp.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '429':
-          $ref: '#/components/responses/RateLimited'
-        '500':
-          $ref: '#/components/responses/InternalError'
-
-  /v1/workspaces/{workspaceId}/webhooks/dlq/{deliveryId}/replay:
-    post:
-      tags: [Subscriptions]
-      operationId: replayWebhookDeliveryDeadLetter
-      summary: Replay a dead-lettered outbound webhook delivery
-      description: |
-        Requeues an outbound subscription delivery from the webhook delivery
-        DLQ. Delivery is at-least-once, including manual replay, so receivers
-        must deduplicate using `X-Relay-Event-Id`.
-      security:
-        - BearerAuth: [sync:trigger]
-      parameters:
-        - $ref: '#/components/parameters/WorkspaceId'
-        - $ref: '#/components/parameters/CorrelationId'
-        - name: deliveryId
-          in: path
-          required: true
-          schema:
-            type: string
-            minLength: 1
-      responses:
-        '202':
-          description: Delivery accepted for replay
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '429':
-          $ref: '#/components/responses/RateLimited'
-        '500':
-          $ref: '#/components/responses/InternalError'
-
   /v1/workspaces/{workspaceId}/writeback/pending:
     get:
       tags: [Sync]
@@ -2728,25 +2732,30 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: JWT or opaque relaycontrol token (mode-dependent)
       description: |
-        JWT must include workspace and agent claims.
-        Required claims:
-        - workspace_id
-        - agent_name
-        - scopes
-        - exp
-        - aud=relayfile
+        The accepted credential depends on the server's `RELAYFILE_AUTH_MODE`:
+
+        - `jwks` (default): an RS256 JWT verified against `RELAYAUTH_JWKS_URL`.
+          Required claims: workspace_id, agent_name, scopes, exp, aud=relayfile.
+        - `introspection`: an opaque relaycontrol token (`sh_at_` user access
+          token or `sh_wk_` workspace API token). relayfile verifies it with
+          `POST /internal/v1/auth/introspect` on relaycontrol and takes
+          workspace, principal and scopes from the introspection response.
+          JWTs are not accepted in this mode.
+        - `dual`: `sh_at_`/`sh_wk_` tokens go to introspection, JWT-shaped
+          tokens to JWKS; there is no cross-fallback.
+
+        In every mode the credential must be bound to the requested workspace
+        and carry the scope the endpoint requires. An unreachable introspection
+        endpoint answers 503 with error code `unavailable`.
     InternalHmacAuth:
       type: apiKey
       in: header
       name: X-Relay-Signature
       description: |
-        Internal ingress only: HMAC-SHA256 over
-        `timestamp + "\n" + body` using `INTERNAL_HMAC_SECRET`. Must be
-        accompanied by X-Relay-Timestamp and replay-window checks. Do not use
-        this scheme to verify outbound partner deliveries; those use a
-        per-subscription secret and sign `timestamp + "." + rawBody`.
+        HMAC SHA-256 signature of canonical request body using shared internal secret.
+        Must be accompanied by X-Relay-Timestamp and replay window checks.
 
   parameters:
     WorkspaceId:
@@ -2797,9 +2806,7 @@ components:
       schema:
         type: string
         minLength: 16
-      description: >-
-        Internal ingress HMAC-SHA256 over timestamp + newline + body, keyed by
-        INTERNAL_HMAC_SECRET. This is not the outbound subscription signature.
+      description: HMAC signature of request payload.
 
   responses:
     BadRequest:
@@ -2877,7 +2884,14 @@ components:
           type: string
         type:
           type: string
-          enum: [file, dir]
+          enum: [file, dir, symlink]
+        target:
+          type: string
+          description: Relative symlink target when type is symlink.
+        mode:
+          type: integer
+          minimum: 0
+          description: POSIX permission bits when present.
         revision:
           type: string
         contentHash:
@@ -2969,6 +2983,14 @@ components:
           type: string
         content:
           type: string
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
@@ -3050,6 +3072,14 @@ components:
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         semantics:
           $ref: '#/components/schemas/FileSemantics'
 
@@ -3273,6 +3303,21 @@ components:
         timestamp:
           type: string
           format: date-time
+        typeMetadata:
+          $ref: '#/components/schemas/FileTypeMetadata'
+
+    FileTypeMetadata:
+      type: object
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
 
     EventFeedResponse:
       type: object
@@ -4109,7 +4154,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         issuedAt:
           type: string
           format: date-time
@@ -4207,7 +4252,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         consumedAt:
           type: string
           format: date-time
@@ -4250,7 +4295,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         issuedAt:
           type: string
           format: date-time
@@ -4726,6 +4771,14 @@ components:
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         contentIdentity:
           $ref: '#/components/schemas/ContentIdentity'
         writebackIntent:
@@ -5013,27 +5066,41 @@ components:
           maxLength: 4000
 
     ForkCommitConflictResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [currentRevision]
-          properties:
-            currentRevision:
-              type: string
-              description: Current revision of the moved parent directory.
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        currentRevision:
+          type: string
+          description: Current revision of the moved parent directory.
 
     ConflictErrorResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [expectedRevision, currentRevision]
-          properties:
-            expectedRevision:
-              type: string
-            currentRevision:
-              type: string
-            currentContentPreview:
-              type: string
-              maxLength: 4000
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, expectedRevision, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        expectedRevision:
+          type: string
+        currentRevision:
+          type: string
+        currentContentPreview:
+          type: string
+          maxLength: 4000

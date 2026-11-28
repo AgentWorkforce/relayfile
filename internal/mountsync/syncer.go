@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand"
 	"mime"
 	"net"
 	"net/http"
@@ -49,7 +51,7 @@ var (
 	ErrCheckpointNonConverged       = errors.New("local and durable Relayfile state did not converge")
 	checkpointSessionPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
 	checkpointRevisionPattern       = regexp.MustCompile(`^(?:0|rev_[0-9]+)$`)
-	checkpointEventCursorPattern    = regexp.MustCompile(`^(?:0|evt_[0-9]+)$`)
+	checkpointEventCursorPattern    = regexp.MustCompile(`^(?:0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$`)
 	mountCorrelationIDPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`)
 )
 
@@ -61,10 +63,21 @@ var sensitiveLogQueryValue = regexp.MustCompile(`(?i)([?&](?:token|access_token|
 // version instead of treating the failure as a fatal sync error.
 var ErrSchemaValidation = errors.New("schema validation failed")
 
-// ErrMalformedPagination is returned when an events feed reports a non-empty
+// ErrMalformedPagination is returned when a paginated feed reports a non-empty
 // cursor that does not advance pagination. The mount fails closed instead of
 // retrying the same page until its reconcile context expires.
 var ErrMalformedPagination = errors.New("malformed pagination")
+
+// ErrSymlinkUnsupported is returned before a local symlink is uploaded when
+// the remote endpoint has not explicitly advertised the symlink-v1 contract.
+// This prevents older servers from silently treating the link as an empty
+// regular file after ignoring the additive type/target fields.
+var ErrSymlinkUnsupported = errors.New("relayfile server does not support symlink-v1")
+
+const (
+	remoteTypeFile    = "file"
+	remoteTypeSymlink = "symlink"
+)
 
 // SchemaValidationError carries the per-file schema-violation message the
 // cloud emits alongside `400 schema_validation_failed`.
@@ -179,19 +192,21 @@ const (
 	defaultIncrementalReadNotReadyTTL = 5 * time.Minute
 	defaultCursorResolutionAttempts   = 3
 	defaultCursorRetryBaseDelay       = 250 * time.Millisecond
-	defaultBootstrapReadWorkers       = 16
+	defaultBootstrapReadWorkers       = 4
 	// Bulk bootstrap reads deliberately match the tree checkpoint size. One
 	// request therefore replaces at most 32 point reads without creating a new
 	// unbounded response surface. The decoded aggregate stays below 32 MiB and
 	// the JSON envelope is capped separately because base64 and JSON escaping
 	// can make the wire body larger than the decoded files.
-	defaultBulkReadMaxFiles               = 32
-	defaultBulkReadMaxBytes         int64 = 32 << 20
-	defaultBulkReadMaxWireBytes     int64 = 64 << 20
+	defaultBulkReadMaxFiles       = 32
+	defaultBulkReadMaxBytes int64 = 32 << 20
+	// Base64 expands binary content by 4/3. Keep enough wire headroom for an
+	// exact 64 MiB decoded file plus JSON framing.
+	defaultBulkReadMaxWireBytes     int64 = 96 << 20
 	defaultBulkReadMaxPathBytes           = 4096
 	defaultBulkReadMaxPathsBytes          = 32 << 10
 	defaultBulkReadMaxRequestBytes  int64 = 64 << 10
-	defaultIncrementalReadWorkers         = 16
+	defaultIncrementalReadWorkers         = 4
 	defaultReceiptSettlementWorkers       = 16
 	// fullTreeTraversalDepth bounds each tree request so the client can see and
 	// prune a reserved .relay directory before the server reaches deep
@@ -312,17 +327,22 @@ type HTTPError struct {
 	Code       string
 	Message    string
 	Action     string
+	Reason     string
 }
 
 func (e *HTTPError) Error() string {
-	if e.Code != "" {
-		return fmt.Sprintf("http %d %s: %s", e.StatusCode, e.Code, e.Message)
+	reason := ""
+	if e.Reason != "" {
+		reason = " (reason: " + e.Reason + ")"
 	}
-	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
+	if e.Code != "" {
+		return fmt.Sprintf("http %d %s: %s%s", e.StatusCode, e.Code, e.Message, reason)
+	}
+	return fmt.Sprintf("http %d: %s%s", e.StatusCode, e.Message, reason)
 }
 
-// MalformedPaginationError reports a server response that cannot make an
-// events pagination walk advance. Cursor values are included so operators can
+// MalformedPaginationError reports a server response that cannot make a
+// pagination walk advance. Cursor values are included so operators can
 // identify the broken response and repair the server or upgrade the backend.
 type MalformedPaginationError struct {
 	Feed       string
@@ -464,6 +484,8 @@ func IsBootstrapTerminalError(err error) bool {
 type TreeEntry struct {
 	Path        string `json:"path"`
 	Type        string `json:"type"`
+	Target      string `json:"target,omitempty"`
+	Mode        uint32 `json:"mode,omitempty"`
 	Revision    string `json:"revision"`
 	ContentHash string `json:"contentHash,omitempty"`
 	Size        int64  `json:"size,omitempty"`
@@ -478,13 +500,20 @@ type TreeResponse struct {
 }
 
 type FilesystemEvent struct {
-	EventID     string `json:"eventId"`
-	Type        string `json:"type"`
-	Path        string `json:"path"`
-	Revision    string `json:"revision"`
-	ContentHash string `json:"contentHash,omitempty"`
-	Provider    string `json:"provider,omitempty"`
-	Timestamp   string `json:"timestamp,omitempty"`
+	EventID      string             `json:"eventId"`
+	Type         string             `json:"type"`
+	Path         string             `json:"path"`
+	Revision     string             `json:"revision"`
+	ContentHash  string             `json:"contentHash,omitempty"`
+	Provider     string             `json:"provider,omitempty"`
+	Timestamp    string             `json:"timestamp,omitempty"`
+	TypeMetadata *entryTypeMetadata `json:"typeMetadata,omitempty"`
+}
+
+type entryTypeMetadata struct {
+	Type   string `json:"type,omitempty"`
+	Target string `json:"target,omitempty"`
+	Mode   uint32 `json:"mode,omitempty"`
 }
 
 type EventFeed struct {
@@ -494,11 +523,22 @@ type EventFeed struct {
 
 type RemoteFile struct {
 	Path        string `json:"path"`
+	Type        string `json:"type,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Mode        uint32 `json:"mode,omitempty"`
 	Revision    string `json:"revision"`
 	ContentType string `json:"contentType"`
 	Content     string `json:"content"`
 	Encoding    string `json:"encoding,omitempty"`
 	ContentHash string `json:"contentHash,omitempty"`
+	// Semantics carries structured file semantics — for `.relayfile.acl`
+	// markers this is the authoritative permissions list, which the Content
+	// field may not contain.
+	Semantics *RemoteFileSemantics `json:"semantics,omitempty"`
+}
+
+type RemoteFileSemantics struct {
+	Permissions []string `json:"permissions,omitempty"`
 }
 
 type BulkReadFileError struct {
@@ -509,6 +549,9 @@ type BulkReadFileError struct {
 
 type BulkReadFileResult struct {
 	Path        string             `json:"path"`
+	Type        string             `json:"type,omitempty"`
+	Target      string             `json:"target,omitempty"`
+	Mode        uint32             `json:"mode,omitempty"`
 	Revision    string             `json:"revision,omitempty"`
 	ContentType string             `json:"contentType,omitempty"`
 	Content     string             `json:"content,omitempty"`
@@ -594,6 +637,17 @@ type RemoteClient interface {
 	MergeFile(ctx context.Context, workspaceID, path, strategy, baseRevision, baseContent, content, contentType string) (MergeResult, error)
 }
 
+// descendingEventClient is an optional extension used when a bootstrap needs
+// the event cursor for one specific file. Implementations must honor
+// newest-first pagination. Newer Relayfile servers support this directly,
+// which lets the mount find a recently-written clone sentinel from the tip
+// instead of walking the retained feed from its oldest page. Keep this
+// optional so older/custom RemoteClient implementations remain
+// source-compatible.
+type descendingEventClient interface {
+	ListEventsDescending(ctx context.Context, workspaceID, provider, cursor string, limit int) (EventFeed, error)
+}
+
 // bulkReadClient is optional so custom RemoteClient implementations and old
 // servers remain source-compatible. The mount only falls back to ReadFile when
 // the server explicitly answers 501 bulk_read_unsupported; ordinary 404s,
@@ -601,6 +655,13 @@ type RemoteClient interface {
 // the existing resumable bootstrap machinery.
 type bulkReadClient interface {
 	ReadFilesBulk(ctx context.Context, workspaceID string, paths []string) (BulkReadResponse, error)
+}
+
+// symlinkCapabilityClient is optional for legacy in-process clients. The HTTP
+// client implements it by checking the server feature advertisement. A client
+// that cannot prove support is rejected before a local symlink is dispatched.
+type symlinkCapabilityClient interface {
+	EnsureSymlinkSupport(ctx context.Context) error
 }
 
 type checkpointSealClient interface {
@@ -664,16 +725,19 @@ type githubWorkingTreeTarClient interface {
 }
 
 type GithubWorkingTreeSeedRequest struct {
-	Owner      string
-	Repo       string
-	PathPrefix string
-	HeadSHA    string
-	Gzip       bool
+	Owner         string
+	Repo          string
+	PathPrefix    string
+	HeadSHA       string
+	SourceProfile string
+	Gzip          bool
+	SourceArchive bool
 }
 
 type GithubWorkingTreeTar struct {
-	Body        io.ReadCloser
-	ContentType string
+	Body            io.ReadCloser
+	ContentType     string
+	StripComponents int
 }
 
 type LazyMaterializeClient interface {
@@ -806,6 +870,25 @@ func (c *HTTPClient) correlationIDForRequest() string {
 	return correlationID()
 }
 
+// EnsureSymlinkSupport is an explicit compatibility gate. The health response
+// must advertise "symlink-v1" before the mount sends a local link. Older
+// servers return only {"status":"ok"}; treating that as unsupported avoids
+// silently flattening the link into a regular file.
+func (c *HTTPClient) EnsureSymlinkSupport(ctx context.Context) error {
+	var health struct {
+		Features []string `json:"features"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/health", nil, nil, &health); err != nil {
+		return err
+	}
+	for _, feature := range health.Features {
+		if strings.EqualFold(strings.TrimSpace(feature), "symlink-v1") {
+			return nil
+		}
+	}
+	return ErrSymlinkUnsupported
+}
+
 func (c *HTTPClient) SetHTTPStatusLogger(logger Logger) {
 	c.httpStatusLogMu.Lock()
 	defer c.httpStatusLogMu.Unlock()
@@ -880,6 +963,23 @@ func (c *HTTPClient) ListEvents(ctx context.Context, workspaceID, provider, curs
 	return out, err
 }
 
+func (c *HTTPClient) ListEventsDescending(ctx context.Context, workspaceID, provider, cursor string, limit int) (EventFeed, error) {
+	q := url.Values{}
+	if strings.TrimSpace(provider) != "" {
+		q.Set("provider", strings.TrimSpace(provider))
+	}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	q.Set("direction", "desc")
+	var out EventFeed
+	err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/workspaces/%s/fs/events?%s", url.PathEscape(workspaceID), q.Encode()), nil, nil, &out)
+	return out, err
+}
+
 func (c *HTTPClient) LatestEventID(ctx context.Context, workspaceID, provider string) (string, error) {
 	q := url.Values{}
 	if strings.TrimSpace(provider) != "" {
@@ -903,7 +1003,9 @@ func (c *HTTPClient) ReadFile(ctx context.Context, workspaceID, path string) (Re
 	q := url.Values{}
 	q.Set("path", normalizeRemotePath(path))
 	var out RemoteFile
-	err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/workspaces/%s/fs/file?%s", url.PathEscape(workspaceID), q.Encode()), nil, nil, &out)
+	// Binary files are base64 encoded on the JSON wire, so a 64 MiB decoded
+	// payload needs more than the ordinary 64 MiB response budget.
+	err := c.doJSONWithLimit(ctx, http.MethodGet, fmt.Sprintf("/v1/workspaces/%s/fs/file?%s", url.PathEscape(workspaceID), q.Encode()), nil, nil, &out, 96<<20, false)
 	return out, err
 }
 
@@ -1044,7 +1146,7 @@ func (c *HTTPClient) writeFile(ctx context.Context, workspaceID, path, baseRevis
 	return out, err
 }
 
-func (c *HTTPClient) WriteFilesBulk(ctx context.Context, workspaceID string, files []BulkWriteFile) (BulkWriteResponse, error) {
+func (c *HTTPClient) writeFilesBulkJSON(ctx context.Context, workspaceID string, files []BulkWriteFile) (BulkWriteResponse, error) {
 	if len(files) == 0 {
 		return BulkWriteResponse{}, ErrEmptyBulkWrite
 	}
@@ -1052,6 +1154,9 @@ func (c *HTTPClient) WriteFilesBulk(ctx context.Context, workspaceID string, fil
 		Files []BulkWriteFile `json:"files"`
 	}{
 		Files: files,
+	}
+	if wireBytes := bulkWriteRequestSize(files); wireBytes > 96<<20 {
+		return BulkWriteResponse{}, fmt.Errorf("bulk write request exceeds %d wire bytes (got %d)", 96<<20, wireBytes)
 	}
 	var out BulkWriteResponse
 	err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/workspaces/%s/fs/bulk", url.PathEscape(workspaceID)), nil, body, &out)
@@ -1134,6 +1239,9 @@ func (c *HTTPClient) ExportFiles(ctx context.Context, workspaceID, path string) 
 	q.Set("path", normalizeRemotePath(path))
 	var out []struct {
 		Path        string `json:"path"`
+		Type        string `json:"type"`
+		Target      string `json:"target"`
+		Mode        uint32 `json:"mode"`
 		Revision    string `json:"revision"`
 		ContentType string `json:"contentType"`
 		Content     string `json:"content"`
@@ -1151,6 +1259,9 @@ func (c *HTTPClient) ExportFiles(ctx context.Context, workspaceID, path string) 
 		}
 		files = append(files, RemoteFile{
 			Path:        remotePath,
+			Type:        strings.TrimSpace(file.Type),
+			Target:      file.Target,
+			Mode:        file.Mode,
 			Revision:    file.Revision,
 			ContentType: file.ContentType,
 			Content:     file.Content,
@@ -1166,8 +1277,14 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 	q.Set("decode", "github-working-tree")
 	q.Set("pathPrefix", normalizeRemotePath(seed.PathPrefix))
 	q.Set("headSha", strings.TrimSpace(seed.HeadSHA))
+	if sourceProfile := strings.TrimSpace(seed.SourceProfile); sourceProfile != "" {
+		q.Set("sourceProfile", sourceProfile)
+	}
 	if !seed.Gzip {
 		q.Set("gzip", "0")
+	}
+	if seed.SourceArchive {
+		q.Set("sourceArchive", "1")
 	}
 	requestPath := fmt.Sprintf("/v1/workspaces/%s/fs/export?%s", url.PathEscape(workspaceID), q.Encode())
 
@@ -1191,10 +1308,18 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 			return GithubWorkingTreeTar{}, err
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			stripComponents, stripErr := parseTarStripComponents(
+				resp.Header.Get("X-Relayfile-Tar-Strip-Components"),
+			)
+			if stripErr != nil {
+				_ = resp.Body.Close()
+				return GithubWorkingTreeTar{}, stripErr
+			}
 			c.logHTTPStatus(http.MethodGet, requestPath, resp.StatusCode, resp.Header.Get("Retry-After"), attempt)
 			return GithubWorkingTreeTar{
-				Body:        resp.Body,
-				ContentType: resp.Header.Get("Content-Type"),
+				Body:            resp.Body,
+				ContentType:     resp.Header.Get("Content-Type"),
+				StripComponents: stripComponents,
 			}, nil
 		}
 		payloadBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -1219,14 +1344,30 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 			Code    string `json:"code"`
 			Message string `json:"message"`
 			Action  string `json:"action"`
+			Details struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
 		}
 		_ = json.Unmarshal(payloadBytes, &errPayload)
 		return GithubWorkingTreeTar{}, &HTTPError{
 			StatusCode: resp.StatusCode,
 			Code:       errPayload.Code,
 			Message:    errPayload.Message,
+			Reason:     errPayload.Details.Reason,
 		}
 	}
+}
+
+func parseTarStripComponents(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	value, err := strconv.Atoi(trimmed)
+	if err != nil || value != 1 {
+		return 0, fmt.Errorf("invalid X-Relayfile-Tar-Strip-Components value %q", raw)
+	}
+	return value, nil
 }
 
 func (c *HTTPClient) LazyMaterialize(ctx context.Context, workspaceID, owner, repo string) error {
@@ -1319,6 +1460,10 @@ func (c *HTTPClient) doJSONWithLimit(
 			return err
 		}
 	}
+	return c.doBytesWithLimit(ctx, method, requestPath, headers, bodyBytes, out, maxResponseSize, retryBodyReadErrors)
+}
+
+func (c *HTTPClient) doBytesWithLimit(ctx context.Context, method, requestPath string, headers map[string]string, bodyBytes []byte, out any, maxResponseSize int64, retryBodyReadErrors bool) error {
 	authRefreshTried := false
 	for attempt := 0; ; attempt++ {
 		var bodyReader io.Reader
@@ -1332,7 +1477,7 @@ func (c *HTTPClient) doJSONWithLimit(
 		}
 		req.Header.Set("Authorization", "Bearer "+requestToken)
 		req.Header.Set("X-Correlation-Id", c.correlationIDForRequest())
-		if body != nil {
+		if bodyBytes != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		for key, value := range headers {
@@ -1375,6 +1520,9 @@ func (c *HTTPClient) doJSONWithLimit(
 			Code    string `json:"code"`
 			Message string `json:"message"`
 			Action  string `json:"action"`
+			Details struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
 		}
 		_ = json.Unmarshal(payloadBytes, &errPayload)
 
@@ -1420,6 +1568,7 @@ func (c *HTTPClient) doJSONWithLimit(
 			Code:       errPayload.Code,
 			Message:    errPayload.Message,
 			Action:     errPayload.Action,
+			Reason:     errPayload.Details.Reason,
 		}
 	}
 }
@@ -1461,14 +1610,17 @@ func (c *HTTPClient) refreshTokenAfterUnauthorized(attemptedToken string) bool {
 }
 
 type SyncerOptions struct {
-	WorkspaceID   string
-	RemoteRoot    string
-	LocalRoot     string
-	StateFile     string
-	StateDir      string
-	MountKind     string
-	ValidateState bool
-	EventProvider string
+	// ObjectCacheRoot overrides the content-addressed cache directory. The
+	// default HTTP mount cache is ~/.relayfile/cache/objects.
+	ObjectCacheRoot string
+	WorkspaceID     string
+	RemoteRoot      string
+	LocalRoot       string
+	StateFile       string
+	StateDir        string
+	MountKind       string
+	ValidateState   bool
+	EventProvider   string
 	// ScopedChild identifies a Syncer whose local root is one child beneath a
 	// catalog root. Provider paths that resemble catalog-only artifacts are
 	// ordinary content there; exact mounts keep those artifacts reserved.
@@ -1673,6 +1825,7 @@ func formatBytes(value uint64) string {
 
 type Syncer struct {
 	client               RemoteClient
+	objectCache          *objectCache
 	workspace            string
 	remoteRoot           string
 	localRoot            string
@@ -1713,6 +1866,11 @@ type Syncer struct {
 	localMutationMu           sync.Mutex
 	websocket                 bool
 	rootCtx                   context.Context
+	backgroundCtx             context.Context
+	backgroundCancel          context.CancelFunc
+	backgroundMu              sync.Mutex
+	backgroundClosed          bool
+	backgroundWG              sync.WaitGroup
 	wsConn                    *websocket.Conn
 	wsCancel                  context.CancelFunc
 	wsNextAttempt             time.Time
@@ -1724,6 +1882,7 @@ type Syncer struct {
 	wsLastPingAt              time.Time
 	listenerHeartbeatAt       time.Time
 	bulkFlushThreshold        int
+	bulkUploadConcurrency     int
 	mode                      string
 	interval                  time.Duration
 	fullPullEvery             int
@@ -1778,10 +1937,20 @@ type Syncer struct {
 	circuit               *CloudErrorCircuit
 	maxOutboxAttempts     int
 	nowFn                 func() time.Time
+
+	// retainPushLocalScan asks pushLocal to keep its hash-only scan in
+	// lastPushLocalScan so a one-shot caller can derive the public state from
+	// it instead of re-hashing the whole tree (PushLocalAndFlushOnce).
+	retainPushLocalScan bool
+	lastPushLocalScan   map[string]localSnapshot
+
 	// Test seam for proving that background local-tree hashing yields the
 	// real-time state lock. Production uses readLocalSnapshot directly.
 	readLocalSnapshotFn func(string, bool) (localSnapshot, error)
 	checkpointTestHook  func(string)
+	// checkpointDeferred records a coalesced checkpoint that could not be
+	// scheduled because shutdown already began; Close flushes it synchronously.
+	checkpointDeferred bool
 	// credExpiresAt is the RFC3339 expiry of the delegated access token,
 	// set by the CLI layer via SetCredentialExpiry and included in the
 	// public state as credExpiresInSecs so operators get advance warning.
@@ -1885,7 +2054,7 @@ func (s *Syncer) readLocalSnapshot(path string, includeContent bool) (localSnaps
 	if s.readLocalSnapshotFn != nil {
 		return s.readLocalSnapshotFn(path, includeContent)
 	}
-	return readLocalSnapshot(path, includeContent)
+	return readLocalSnapshotLimitedUnderRoot(s.localRoot, path, includeContent, maxWritebackBytes())
 }
 
 type mountState struct {
@@ -1926,7 +2095,18 @@ type mountState struct {
 	// BootstrapCursor and resets whenever either advances.
 	BootstrapPageOffset  int `json:"bootstrapPageOffset,omitempty"`
 	BootstrapFilesSynced int `json:"bootstrapFilesSynced,omitempty"`
-	BootstrapFilesTotal  int `json:"bootstrapFilesTotal,omitempty"`
+	// BootstrapStrictFilesSeen is the durable count of materializable files
+	// enumerated for a strict complete-v1 GitHub traversal. It is separate
+	// from FilesSynced because denied, skipped, and already-materialized files
+	// do not all advance that progress counter in the same way.
+	BootstrapStrictFilesSeen int `json:"bootstrapStrictFilesSeen,omitempty"`
+	// BootstrapAclMarkers durably records live `.relayfile.acl` rows observed
+	// during a resumable strict traversal. The count persists across cycles
+	// (BootstrapStrictFilesSeen), so the marker evidence must too — otherwise
+	// a resume that started after the marker's page would lose the only proof
+	// that an undercount is ACL-filtered rather than corrupt.
+	BootstrapAclMarkers []string `json:"bootstrapAclMarkers,omitempty"`
+	BootstrapFilesTotal int      `json:"bootstrapFilesTotal,omitempty"`
 	// BootstrapFilesTotalUnavailable is persisted once traversal prunes a
 	// reserved runtime subtree. The server's total includes those descendants,
 	// but the mount intentionally never enumerates them, so retaining that
@@ -1954,9 +2134,11 @@ type mountState struct {
 	// SkippedMaterializations durably retains per-path local apply failures
 	// after the traversal cursor advances. Later cycles retry these paths
 	// directly, so skip-and-continue cannot turn into silent mirror data loss.
-	SkippedMaterializations  map[string]skippedMaterialization `json:"skippedMaterializations,omitempty"`
-	SyncMode                 string                            `json:"syncMode,omitempty"`
-	GithubWorkingTreeHeadSHA string                            `json:"githubWorkingTreeHeadSha,omitempty"`
+	SkippedMaterializations        map[string]skippedMaterialization `json:"skippedMaterializations,omitempty"`
+	SyncMode                       string                            `json:"syncMode,omitempty"`
+	GithubWorkingTreeHeadSHA       string                            `json:"githubWorkingTreeHeadSha,omitempty"`
+	GithubWorkingTreeSourceProfile string                            `json:"githubWorkingTreeSourceProfile,omitempty"`
+	GithubWorkingTreeFilesExpected *int                              `json:"githubWorkingTreeFilesExpected,omitempty"`
 	// IncrementalReadNotReadySince records first-seen timestamps for
 	// incremental create/update events whose remote content was not readable
 	// yet. The daemon retries these without advancing EventsCursor until the
@@ -2111,6 +2293,9 @@ type trackedFile struct {
 	Revision    string `json:"revision"`
 	ContentType string `json:"contentType"`
 	Encoding    string `json:"encoding,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Mode        uint32 `json:"mode,omitempty"`
 	Hash        string `json:"hash"`
 	Dirty       bool   `json:"dirty,omitempty"`
 	// LocalRelativePath preserves the identity of a valid user-created local
@@ -2150,6 +2335,9 @@ type localSnapshot struct {
 	WireContent   string
 	ContentType   string
 	Encoding      string
+	Type          string
+	Target        string
+	Mode          uint32
 	Hash          string
 	LocalPath     string
 	SkipWriteback bool
@@ -2164,16 +2352,17 @@ type pendingBulkWrite struct {
 }
 
 type websocketEvent struct {
-	EventID       string `json:"eventId,omitempty"`
-	Type          string `json:"type"`
-	Path          string `json:"path,omitempty"`
-	Revision      string `json:"revision,omitempty"`
-	ContentHash   string `json:"contentHash,omitempty"`
-	ContentType   string `json:"contentType,omitempty"`
-	Content       string `json:"content,omitempty"`
-	Encoding      string `json:"encoding,omitempty"`
-	InlineContent bool   `json:"inlineContent,omitempty"`
-	Timestamp     string `json:"timestamp,omitempty"`
+	EventID       string             `json:"eventId,omitempty"`
+	Type          string             `json:"type"`
+	Path          string             `json:"path,omitempty"`
+	Revision      string             `json:"revision,omitempty"`
+	ContentHash   string             `json:"contentHash,omitempty"`
+	ContentType   string             `json:"contentType,omitempty"`
+	Content       string             `json:"content,omitempty"`
+	Encoding      string             `json:"encoding,omitempty"`
+	InlineContent bool               `json:"inlineContent,omitempty"`
+	Timestamp     string             `json:"timestamp,omitempty"`
+	TypeMetadata  *entryTypeMetadata `json:"typeMetadata,omitempty"`
 }
 
 type statusError struct {
@@ -2521,8 +2710,19 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		}
 	}
 	githubWorkingTree := detectGithubWorkingTreeMount(remoteRoot)
+	var cache *objectCache
+	if root := strings.TrimSpace(opts.ObjectCacheRoot); root != "" {
+		cache = &objectCache{root: root}
+	} else if _, ok := client.(*HTTPClient); ok {
+		cache = defaultObjectCache()
+	}
+	// Create the owned lifecycle context only after every constructor path that
+	// can still return an error. From here it is transferred directly to the
+	// Syncer and released by Close.
+	backgroundCtx, backgroundCancel := context.WithCancel(rootCtx)
 	return &Syncer{
 		client:                    client,
+		objectCache:               cache,
 		workspace:                 workspace,
 		remoteRoot:                remoteRoot,
 		localRoot:                 localRoot,
@@ -2540,9 +2740,12 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		websocket:                 websocketEnabled,
 		recoverStartupDrift:       true,
 		rootCtx:                   rootCtx,
+		backgroundCtx:             backgroundCtx,
+		backgroundCancel:          backgroundCancel,
 		logger:                    opts.Logger,
 		denialLogPath:             filepath.Join(localRoot, ".relay", "permissions-denied.log"),
 		bulkFlushThreshold:        bulkFlushThreshold,
+		bulkUploadConcurrency:     bulkUploadConcurrencyFromEnv(opts.Logger),
 		mode:                      strings.TrimSpace(opts.Mode),
 		pullOnly:                  normalizeSyncMode(opts.SyncMode) == "pull-only",
 		writeOnly:                 normalizeSyncMode(opts.SyncMode) == "write-only",
@@ -2578,6 +2781,78 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 			Files:       map[string]trackedFile{},
 		},
 	}, nil
+}
+
+// Close cancels and joins every deferred receipt and checkpoint writer owned by
+// the Syncer. Callers must stop admitting foreground work before calling Close.
+// Close is idempotent and does not return until no owned background task can
+// write beneath the mount root.
+func (s *Syncer) Close() {
+	if s == nil {
+		return
+	}
+	s.backgroundMu.Lock()
+	if !s.backgroundClosed {
+		s.backgroundClosed = true
+		if s.backgroundCancel != nil {
+			s.backgroundCancel()
+		}
+	}
+	s.backgroundMu.Unlock()
+	// A websocket reader owns a second receive goroutine and may be blocked in
+	// the transport even after its context is canceled. Closing the connection
+	// wakes that read; both goroutines are joined through backgroundWG below.
+	s.ResetWebSocket()
+
+	// Prevent a pending checkpoint timer from becoming a writer after shutdown.
+	// Timers whose callbacks already started remain counted in backgroundWG and
+	// are joined below.
+	s.checkpointMu.Lock()
+	s.checkpointVersion++
+	if s.checkpointTimer != nil && s.checkpointTimer.Stop() {
+		s.backgroundWG.Done()
+		s.checkpointDeferred = true
+	}
+	s.checkpointTimer = nil
+	s.checkpointStarted = time.Time{}
+	s.checkpointMu.Unlock()
+
+	s.backgroundWG.Wait()
+
+	// A coalesced checkpoint that was still pending (or was requested while
+	// workers drained) must not be discarded: it carries private recovery
+	// state the next mount reads before its first reconcile. Flush it once,
+	// synchronously, now that no background writer remains.
+	s.checkpointMu.Lock()
+	flush := s.checkpointDeferred
+	s.checkpointDeferred = false
+	s.checkpointMu.Unlock()
+	if flush {
+		s.mu.Lock()
+		err := s.savePrivateState()
+		s.mu.Unlock()
+		if err != nil {
+			s.logf("final local-write checkpoint failed during shutdown: %v", err)
+		}
+	}
+}
+
+func (s *Syncer) startBackground(run func(context.Context)) bool {
+	s.backgroundMu.Lock()
+	defer s.backgroundMu.Unlock()
+	if s.backgroundClosed {
+		return false
+	}
+	ctx := s.backgroundCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.backgroundWG.Add(1)
+	go func() {
+		defer s.backgroundWG.Done()
+		run(ctx)
+	}()
+	return true
 }
 
 // Circuit returns the cloud-error breaker for tests and status reporters.
@@ -2771,6 +3046,12 @@ func (s *Syncer) PushLocalAndFlushOnce(ctx context.Context) error {
 	if err := s.loadState(); err != nil {
 		return err
 	}
+	s.retainPushLocalScan = true
+	s.lastPushLocalScan = nil
+	defer func() {
+		s.retainPushLocalScan = false
+		s.lastPushLocalScan = nil
+	}()
 	conflicted, err := s.pushLocal(ctx)
 	if err != nil {
 		s.markSyncError(err)
@@ -2796,6 +3077,14 @@ func (s *Syncer) PushLocalAndFlushOnce(ctx context.Context) error {
 		return err
 	}
 	s.markSyncSuccess()
+	if s.lastPushLocalScan != nil {
+		// pushLocal just walked and hashed the tree. Reuse that scan rather
+		// than hashing every file a third time. The public state reads only
+		// presence and skip status from it, and the flush can remove local
+		// files (e.g. materializeSchemaInvalid deletes a rejected new draft),
+		// so first drop entries whose files have since vanished.
+		return s.saveStateWithLocalFiles(s.dropVanishedPushScanEntries(s.lastPushLocalScan))
+	}
 	return s.saveState()
 }
 
@@ -3064,7 +3353,7 @@ func (s *Syncer) HandbackCheckpoint(ctx context.Context, consumed CheckpointSeal
 	// requiring a second (impossible) transition.
 	if prepared.Status == "released" {
 		if prepared.SealID != consumed.SealID || prepared.WorkspaceID != s.workspace || prepared.Root != "/" || prepared.SessionID != consumed.SessionID || prepared.Generation != consumed.Generation ||
-			prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(prepared.EventCursor)) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || strings.TrimSpace(prepared.ReleasedAt) == "" || prepared.SourceResumedAt != "" {
+			prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(prepared.EventCursor) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || strings.TrimSpace(prepared.ReleasedAt) == "" || prepared.SourceResumedAt != "" {
 			return CheckpointSealOwnership{}, health, fmt.Errorf("%w: server returned a changed released handback replay", ErrCheckpointNonConverged)
 		}
 		for _, raw := range []string{prepared.PreparedAt, prepared.ReleasedAt} {
@@ -3083,7 +3372,7 @@ func (s *Syncer) HandbackCheckpoint(ctx context.Context, consumed CheckpointSeal
 		return prepared, health, nil
 	}
 	if prepared.Status != "prepared" || prepared.SealID != consumed.SealID || prepared.WorkspaceID != s.workspace || prepared.Root != "/" || prepared.SessionID != consumed.SessionID || prepared.Generation != consumed.Generation ||
-		prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(prepared.EventCursor)) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || prepared.ReleasedAt != "" || prepared.SourceResumedAt != "" {
+		prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(prepared.EventCursor) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || prepared.ReleasedAt != "" || prepared.SourceResumedAt != "" {
 		return CheckpointSealOwnership{}, health, fmt.Errorf("%w: server returned a changed handback preparation", ErrCheckpointNonConverged)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(prepared.PreparedAt)); err != nil {
@@ -3254,7 +3543,7 @@ func (s *Syncer) VerifyCheckpointOwnership(ctx context.Context, proof Checkpoint
 	}
 	if proof.Status != "source-resumed" || strings.TrimSpace(proof.SealID) == "" || proof.WorkspaceID != s.workspace || proof.Root != "/" || s.remoteRoot != "/" ||
 		!checkpointSessionPattern.MatchString(strings.TrimSpace(proof.SessionID)) || proof.Generation == 0 || !validCheckpointDigestString(proof.Digest) ||
-		!checkpointRevisionPattern.MatchString(strings.TrimSpace(proof.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(proof.EventCursor)) ||
+		!checkpointRevisionPattern.MatchString(strings.TrimSpace(proof.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(proof.EventCursor) ||
 		strings.TrimSpace(proof.ReleasedAt) == "" || strings.TrimSpace(proof.SourceResumedAt) == "" {
 		return verification, fmt.Errorf("%w: malformed or mismatched source-resume proof", ErrCheckpointNonConverged)
 	}
@@ -3317,7 +3606,7 @@ func (s *Syncer) VerifyCheckpointOwnership(ctx context.Context, proof Checkpoint
 
 func validateConsumedCheckpointReceipt(seal CheckpointSeal) error {
 	if strings.TrimSpace(seal.SealID) == "" || strings.TrimSpace(seal.SealToken) != "" || strings.TrimSpace(seal.WorkspaceID) == "" || seal.Root != "/" ||
-		!checkpointSessionPattern.MatchString(strings.TrimSpace(seal.SessionID)) || seal.Generation == 0 || !validCheckpointDigestString(seal.Digest) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(seal.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(seal.EventCursor)) || strings.TrimSpace(seal.ConsumedAt) == "" {
+		!checkpointSessionPattern.MatchString(strings.TrimSpace(seal.SessionID)) || seal.Generation == 0 || !validCheckpointDigestString(seal.Digest) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(seal.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(seal.EventCursor) || strings.TrimSpace(seal.ConsumedAt) == "" {
 		return errors.New("receipt must be an exact consumed full-root seal without sealToken")
 	}
 	for _, raw := range []string{seal.IssuedAt, seal.ExpiresAt, seal.ConsumedAt} {
@@ -3609,13 +3898,21 @@ func (s *Syncer) handleLocalChanges(ctx context.Context, changes []LocalChange, 
 					continue
 				}
 			}
-			localPath := filepath.Join(s.localDir, filepath.FromSlash(relativePath))
-			info, statErr := os.Stat(localPath)
+			localPath, pathErr := safeLocalPath(s.localRoot, relativePath)
+			if pathErr != nil {
+				return pathErr
+			}
+			info, statErr := os.Lstat(localPath)
 			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 				return statErr
 			}
 			fileExists := statErr == nil && !info.IsDir()
 			if statErr == nil && info.IsDir() {
+				continue
+			}
+			if max := maxWritebackBytes(); max > 0 && fileExists && info.Mode().IsRegular() && info.Size() > max {
+				s.logf("skipping oversized local file %s (%d bytes > %d byte writeback cap); not enqueued", localPath, info.Size(), max)
+				s.state.Counters.SkippedOversizeWriteback++
 				continue
 			}
 
@@ -3639,7 +3936,7 @@ func (s *Syncer) handleLocalChanges(ctx context.Context, changes []LocalChange, 
 				continue
 			}
 
-			snapshot, err := readLocalSnapshot(localPath, true)
+			snapshot, err := s.readLocalSnapshot(localPath, true)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					if err := s.pushSingleDelete(ctx, remotePath, localPath); err != nil {
@@ -3675,7 +3972,7 @@ func (s *Syncer) handleLocalChanges(ctx context.Context, changes []LocalChange, 
 }
 
 func (s *Syncer) handleLocalWriteOrCreate(ctx context.Context, remotePath, localPath string) error {
-	snapshot, err := readLocalSnapshot(localPath, true)
+	snapshot, err := s.readLocalSnapshot(localPath, true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return s.pushSingleDelete(ctx, remotePath, localPath)
@@ -3734,15 +4031,20 @@ func (s *Syncer) preparePendingBulkWrite(
 		if snapshot.Hash != tracked.Hash && tracked.Hash != "" {
 			return nil, s.revertReadonlyFile(ctx, remotePath, localPath, tracked, snapshot.ContentType)
 		}
-		if err := s.applyLocalPermissions(localPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.applyLocalPermissionsForMode(localPath, false, tracked.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		tracked.Dirty = false
 		s.state.Files[remotePath] = tracked
 		return nil, nil
 	}
+	if isSymlinkType(snapshot.Type) {
+		if err := validateSymlinkTarget(s.localRoot, localPath, snapshot.Target); err != nil {
+			return nil, fmt.Errorf("refusing local symlink %s: %w", remotePath, err)
+		}
+	}
 
-	if exists && !tracked.Dirty && tracked.Hash == snapshot.Hash {
+	if exists && !tracked.Dirty && localSnapshotMatchesTracked(snapshot, tracked) {
 		if tracked.ContentType == "" {
 			tracked.ContentType = snapshot.ContentType
 		}
@@ -3770,7 +4072,10 @@ func (s *Syncer) preparePendingBulkWrite(
 			return nil, outboxErr
 		}
 		for _, record := range pendingRecords {
-			if record.Hash == snapshot.Hash {
+			if record.Hash == snapshot.Hash &&
+				normalizeRemoteType(record.Type) == normalizeRemoteType(snapshot.Type) &&
+				record.Target == snapshot.Target &&
+				record.Mode == snapshot.Mode {
 				return nil, nil
 			}
 		}
@@ -3785,6 +4090,9 @@ func (s *Syncer) preparePendingBulkWrite(
 				tracked.Revision = remoteFile.Revision
 				tracked.ContentType = contentType
 				tracked.Encoding = normalizeEncoding(remoteFile.Encoding)
+				tracked.Type = normalizeRemoteType(remoteFile.Type)
+				tracked.Target = remoteFile.Target
+				tracked.Mode = remoteFile.Mode
 				tracked.Hash = snapshot.Hash
 				tracked.Dirty = false
 				s.state.Files[remotePath] = tracked
@@ -3795,6 +4103,9 @@ func (s *Syncer) preparePendingBulkWrite(
 
 	tracked.ContentType = snapshot.ContentType
 	tracked.Encoding = normalizeEncoding(snapshot.Encoding)
+	tracked.Type = normalizeRemoteType(snapshot.Type)
+	tracked.Target = snapshot.Target
+	tracked.Mode = snapshot.Mode
 	tracked.Hash = snapshot.Hash
 	tracked.Dirty = true
 	tracked.DeletePending = false
@@ -3811,6 +4122,30 @@ func (s *Syncer) preparePendingBulkWrite(
 		tracked:    tracked,
 		exists:     exists,
 	}, nil
+}
+
+func localSnapshotMatchesTracked(snapshot localSnapshot, tracked trackedFile) bool {
+	if tracked.Hash != snapshot.Hash || normalizeRemoteType(tracked.Type) != normalizeRemoteType(snapshot.Type) {
+		return false
+	}
+	if isSymlinkType(snapshot.Type) && tracked.Target != snapshot.Target {
+		return false
+	}
+	// Mode was absent from legacy state. Keep those records stable until a
+	// server has returned mode metadata, while allowing a new executable bit
+	// to be uploaded once the mode-aware contract is in use.
+	return tracked.Mode == 0 || tracked.Mode == snapshot.Mode
+}
+
+func localSnapshotMatchesReadonlyTracked(snapshot localSnapshot, tracked trackedFile) bool {
+	// Read-only materialization deliberately clears the write bits while
+	// preserving all other Git mode information, including executability.
+	// Compare against that effective on-disk mode or every clean read-only
+	// executable looks locally modified on every reconciliation cycle.
+	if tracked.Mode != 0 && !isSymlinkType(snapshot.Type) {
+		tracked.Mode &^= 0o222
+	}
+	return localSnapshotMatchesTracked(snapshot, tracked)
 }
 
 func (s *Syncer) flushPendingBulkWrites(ctx context.Context, pending []pendingBulkWrite, conflicted map[string]struct{}) error {
@@ -3876,12 +4211,7 @@ func (s *Syncer) flushSelectedOutboxRecords(ctx context.Context, records []outbo
 	}
 	flushCtx, cancel := s.outboxContext(ctx)
 	defer cancel()
-	for _, chunk := range chunkOutboxRecords(due, maxWritebackBatchBytes()) {
-		if err := s.flushOutboxRecordChunk(flushCtx, chunk, conflicted, settleReceipts, unlockDuringUpload); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.flushOutboxChunks(flushCtx, chunkOutboxRecords(due, maxWritebackBatchBytes()), conflicted, settleReceipts, unlockDuringUpload)
 }
 
 func (s *Syncer) flushDueOutboxRecords(ctx context.Context, conflicted map[string]struct{}) error {
@@ -3929,19 +4259,190 @@ func (s *Syncer) flushOutboxRecords(ctx context.Context, conflicted map[string]s
 	// writeback mid-flight and leave it retrying for minutes (see outboxContext).
 	flushCtx, cancel := s.outboxContext(ctx)
 	defer cancel()
-	for _, chunk := range chunkOutboxRecords(due, maxWritebackBatchBytes()) {
-		if err := s.flushOutboxRecordChunk(flushCtx, chunk, conflicted, settleReceipts, false); err != nil {
-			return err
+	return s.flushOutboxChunks(flushCtx, chunkOutboxRecords(due, maxWritebackBatchBytes()), conflicted, settleReceipts, false)
+}
+
+// flushOutboxChunks flushes chunks in order. With a single chunk, a
+// concurrency of 1, or unlockDuringUpload (the watcher path, whose state lock
+// handoff is per request), it is the original serial loop.
+//
+// Otherwise it pipelines up to bulkUploadConcurrency POSTs while keeping
+// every state transition serial and in chunk order on the calling goroutine,
+// which holds s.mu throughout:
+//
+//   - prepare (receipt settlement, capability gate) runs under s.mu, in order;
+//   - only the immutable request upload runs on a worker goroutine;
+//   - responses are applied under s.mu strictly in chunk order, so acks,
+//     failures, backoff and conflict handling see the same sequence as the
+//     serial loop, and a record is acked only after the server confirmed it;
+//   - a chunk sharing any path with an in-flight chunk waits for it, so two
+//     commands for one path are never in flight together;
+//   - completed uploads (not only the head) are inspected before every
+//     refill: a transport error or a failed receipt stops dispatch for good,
+//     and a completed chunk with per-path errors pauses dispatch until it has
+//     been applied, so no chunk is sent once a failure is observable (the
+//     serial loop's stop-on-first-error). Uploads already in flight are
+//     still applied, so a write the server accepted is acked, not re-sent.
+func (s *Syncer) flushOutboxChunks(ctx context.Context, chunks [][]outboxRecord, conflicted map[string]struct{}, settleReceipts, unlockDuringUpload bool) error {
+	limit := s.bulkUploadConcurrencyValue()
+	if len(chunks) <= 1 || limit <= 1 || unlockDuringUpload {
+		for _, chunk := range chunks {
+			if err := s.flushOutboxRecordChunk(ctx, chunk, conflicted, settleReceipts, unlockDuringUpload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type uploadResult struct {
+		response BulkWriteResponse
+		err      error
+	}
+	type inflightChunk struct {
+		upload  outboxChunkUpload
+		paths   []string
+		started time.Time
+		done    chan uploadResult
+		result  *uploadResult // set once the upload has completed
+	}
+	var (
+		queue        []*inflightChunk
+		inflightBy   = map[string]int{}
+		next         int
+		firstErr     error
+		stopDispatch bool
+	)
+	conflictsInflight := func(chunk []outboxRecord) bool {
+		for _, record := range chunk {
+			if inflightBy[normalizeRemotePath(record.RemotePath)] > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	// observeCompleted collects every upload that has already finished —
+	// not only the head — so a failure is acted on before any refill. It
+	// returns true while dispatch must pause: a completed chunk carries
+	// per-path errors whose handling (applied in order) may still fail the
+	// flush. A transport error always fails its chunk, so it stops dispatch
+	// for good, exactly as the serial loop stops at the first failed chunk.
+	observeCompleted := func() (hold bool) {
+		for _, item := range queue {
+			if item.result == nil {
+				select {
+				case result := <-item.done:
+					item.result = &result
+				default:
+					continue
+				}
+			}
+			if item.result.err != nil {
+				stopDispatch = true
+			}
+			if len(item.result.response.Errors) > 0 || item.result.response.ErrorCount > 0 {
+				hold = true
+			}
+		}
+		return hold
+	}
+	for {
+		for next < len(chunks) && len(queue) < limit && !conflictsInflight(chunks[next]) {
+			if hold := observeCompleted(); hold || stopDispatch {
+				break
+			}
+			chunk := chunks[next]
+			next++
+			upload, done, err := s.prepareOutboxChunkUpload(ctx, chunk, settleReceipts)
+			if done {
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					stopDispatch = true
+				}
+				continue
+			}
+			if upload.firstErr != nil {
+				// A receipt in this chunk already failed; the chunk's own new
+				// records still upload (as in the serial loop), but nothing
+				// after it may be sent.
+				stopDispatch = true
+			}
+			item := &inflightChunk{upload: upload, started: time.Now(), done: make(chan uploadResult, 1)}
+			for _, record := range upload.records {
+				path := normalizeRemotePath(record.RemotePath)
+				item.paths = append(item.paths, path)
+				inflightBy[path]++
+			}
+			queue = append(queue, item)
+			go func(files []BulkWriteFile, done chan<- uploadResult) {
+				response, err := s.client.WriteFilesBulk(ctx, s.workspace, files)
+				done <- uploadResult{response: response, err: err}
+			}(upload.files, item.done)
+		}
+		if len(queue) == 0 {
+			break
+		}
+		head := queue[0]
+		queue = queue[1:]
+		if head.result == nil {
+			result := <-head.done
+			head.result = &result
+		}
+		result := *head.result
+		for _, path := range head.paths {
+			if inflightBy[path]--; inflightBy[path] <= 0 {
+				delete(inflightBy, path)
+			}
+		}
+		s.traceLatency("bulk_response", head.started, "records", len(head.upload.records))
+		if err := s.applyOutboxChunkResponse(ctx, head.upload, result.response, result.err, conflicted, settleReceipts); err != nil && firstErr == nil {
+			firstErr = err
+			stopDispatch = true
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Syncer) flushOutboxRecordChunk(ctx context.Context, records []outboxRecord, conflicted map[string]struct{}, settleReceipts, unlockDuringUpload bool) error {
 	traceStarted := time.Now()
+	upload, done, err := s.prepareOutboxChunkUpload(ctx, records, settleReceipts)
+	if done {
+		return err
+	}
+	var response BulkWriteResponse
+	if unlockDuringUpload {
+		// The watcher has already persisted immutable outbox records, so the
+		// network wait no longer needs exclusive access to mount state. Let the
+		// WebSocket apply loop materialize peer edits while our own POST is in
+		// flight; reacquire before interpreting the response or mutating state.
+		s.mu.Unlock()
+		response, err = s.client.WriteFilesBulk(ctx, s.workspace, upload.files)
+		s.mu.Lock()
+	} else {
+		response, err = s.client.WriteFilesBulk(ctx, s.workspace, upload.files)
+	}
+	s.traceLatency("bulk_response", traceStarted, "records", len(upload.records))
+	return s.applyOutboxChunkResponse(ctx, upload, response, err, conflicted, settleReceipts)
+}
+
+// outboxChunkUpload is the network-only part of one outbox chunk flush: the
+// records that still need a POST and their immutable request files. The
+// upload itself touches no Syncer state, so it may run without s.mu and
+// concurrently with other chunks' uploads (see flushOutboxChunks).
+type outboxChunkUpload struct {
+	records  []outboxRecord
+	files    []BulkWriteFile
+	firstErr error
+}
+
+// prepareOutboxChunkUpload runs the state-touching pre-upload half of a chunk
+// flush under s.mu: control-path skips, receipt settlement for records that
+// already hold an opId, and the symlink capability gate. done reports that
+// nothing remains to upload, in which case err is the chunk's result.
+func (s *Syncer) prepareOutboxChunkUpload(ctx context.Context, records []outboxRecord, settleReceipts bool) (outboxChunkUpload, bool, error) {
 	var firstErr error
 	uploadRecords := make([]outboxRecord, 0, len(records))
-	deferredReceipts := make([]outboxRecord, 0, len(records))
 	for _, record := range records {
 		if isMountRuntimeRemotePath(record.RemotePath) {
 			s.logMountControlPathSkipped(strings.TrimPrefix(normalizeRemotePath(record.RemotePath), "/"))
@@ -3961,24 +4462,38 @@ func (s *Syncer) flushOutboxRecordChunk(ctx context.Context, records []outboxRec
 		uploadRecords = append(uploadRecords, record)
 	}
 	if len(uploadRecords) == 0 {
-		return firstErr
+		return outboxChunkUpload{}, true, firstErr
 	}
 
 	files := outboxRecordsAsBulkFiles(uploadRecords)
-	var response BulkWriteResponse
-	var err error
-	if unlockDuringUpload {
-		// The watcher has already persisted immutable outbox records, so the
-		// network wait no longer needs exclusive access to mount state. Let the
-		// WebSocket apply loop materialize peer edits while our own POST is in
-		// flight; reacquire before interpreting the response or mutating state.
-		s.mu.Unlock()
-		response, err = s.client.WriteFilesBulk(ctx, s.workspace, files)
-		s.mu.Lock()
-	} else {
-		response, err = s.client.WriteFilesBulk(ctx, s.workspace, files)
+	if hasSymlinkBulkWrite(files) {
+		capabilityClient, ok := s.client.(symlinkCapabilityClient)
+		if !ok {
+			return outboxChunkUpload{}, true, fmt.Errorf("%w: client did not advertise a capability check", ErrSymlinkUnsupported)
+		}
+		if err := capabilityClient.EnsureSymlinkSupport(ctx); err != nil {
+			for _, record := range uploadRecords {
+				if incErr := s.incrementOutboxAttempt(record, err); incErr != nil && firstErr == nil {
+					firstErr = incErr
+				}
+			}
+			if firstErr != nil {
+				return outboxChunkUpload{}, true, firstErr
+			}
+			return outboxChunkUpload{}, true, err
+		}
 	}
-	s.traceLatency("bulk_response", traceStarted, "records", len(uploadRecords))
+	return outboxChunkUpload{records: uploadRecords, files: files, firstErr: firstErr}, false, nil
+}
+
+// applyOutboxChunkResponse is the post-upload half of a chunk flush, run under
+// s.mu: it records the cloud outcome and acks, fails, or schedules a retry
+// for every uploaded record. Records are acknowledged only from a server
+// response; a transport error leaves them pending with backoff.
+func (s *Syncer) applyOutboxChunkResponse(ctx context.Context, upload outboxChunkUpload, response BulkWriteResponse, err error, conflicted map[string]struct{}, settleReceipts bool) error {
+	firstErr := upload.firstErr
+	uploadRecords := upload.records
+	deferredReceipts := make([]outboxRecord, 0, len(uploadRecords))
 	if err != nil {
 		s.recordCloudFailure(err)
 		for _, record := range uploadRecords {
@@ -4206,16 +4721,12 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 		sem := s.receiptSem
 		s.receiptMu.Unlock()
 
-		go func() {
+		started := s.startBackground(func(root context.Context) {
 			defer func() {
 				s.receiptMu.Lock()
 				delete(s.receiptActive, opID)
 				s.receiptMu.Unlock()
 			}()
-			root := s.rootCtx
-			if root == nil {
-				root = context.Background()
-			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -4229,6 +4740,11 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 			ctx, cancel := context.WithTimeout(root, timeout)
 			op, opErr := s.client.GetOperation(ctx, s.workspace, opID)
 			cancel()
+			// Owner shutdown leaves the durable receipt pending for the next
+			// mount; it must not consume retries or affect cloud health.
+			if root.Err() != nil {
+				return
+			}
 
 			s.mu.Lock()
 			current, readErr := s.readOutboxRecord(s.pendingOutboxPath(record.CommandID))
@@ -4254,7 +4770,12 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 			// derived state document instead of making every receipt worker hold
 			// the main state mutex through a full outbox summary scan.
 			s.scheduleLocalWriteCheckpoint()
-		}()
+		})
+		if !started {
+			s.receiptMu.Lock()
+			delete(s.receiptActive, opID)
+			s.receiptMu.Unlock()
+		}
 	}
 }
 
@@ -4276,9 +4797,22 @@ func (s *Syncer) scheduleLocalWriteCheckpoint() {
 		delay = time.Nanosecond
 	}
 	if s.checkpointTimer != nil {
-		s.checkpointTimer.Stop()
+		if s.checkpointTimer.Stop() {
+			s.backgroundWG.Done()
+		}
 	}
+	s.backgroundMu.Lock()
+	if s.backgroundClosed {
+		s.backgroundMu.Unlock()
+		s.checkpointTimer = nil
+		s.checkpointStarted = time.Time{}
+		s.checkpointDeferred = true
+		return
+	}
+	s.backgroundWG.Add(1)
+	s.backgroundMu.Unlock()
 	s.checkpointTimer = time.AfterFunc(delay, func() {
+		defer s.backgroundWG.Done()
 		s.checkpointMu.Lock()
 		if s.checkpointVersion != version {
 			s.checkpointMu.Unlock()
@@ -4288,6 +4822,7 @@ func (s *Syncer) scheduleLocalWriteCheckpoint() {
 		s.checkpointStarted = time.Time{}
 		s.checkpointMu.Unlock()
 
+		s.runCheckpointTestHook("local-write-checkpoint-before-save")
 		s.mu.Lock()
 		// Match the WebSocket checkpoint contract: persist only the private
 		// recovery cursor/state on the burst path. The public .relay/state.json
@@ -4308,15 +4843,24 @@ func chunkOutboxRecords(records []outboxRecord, maxBytes int64) [][]outboxRecord
 	if maxBytes <= 0 {
 		return [][]outboxRecord{records}
 	}
+	// Each record is encoded exactly once and the request size is tracked
+	// incrementally. The boundaries are byte-identical to measuring
+	// bulkWriteRequestSize(current+record) on every append (see
+	// TestChunkOutboxRecordsMatchesLegacyBoundaries), without re-encoding the
+	// whole pending chunk per record — that was O(n^2) in bytes and dominated
+	// large --push-local-once seeds.
 	chunks := make([][]outboxRecord, 0, 1)
 	current := make([]outboxRecord, 0, len(records))
+	var sizer bulkWriteRequestSizer
 	for _, record := range records {
-		candidate := append(append([]outboxRecord(nil), current...), record)
-		if len(current) > 0 && bulkWriteRequestSize(outboxRecordsAsBulkFiles(candidate)) > maxBytes {
+		itemSize, ok := bulkWriteFileEncodedSize(outboxRecordAsBulkFile(record))
+		if len(current) > 0 && sizer.sizeWith(itemSize, ok) > maxBytes {
 			chunks = append(chunks, append([]outboxRecord(nil), current...))
 			current = current[:0]
+			sizer = bulkWriteRequestSizer{}
 		}
 		current = append(current, record)
+		sizer.add(itemSize, ok)
 	}
 	if len(current) > 0 {
 		chunks = append(chunks, current)
@@ -4327,16 +4871,23 @@ func chunkOutboxRecords(records []outboxRecord, maxBytes int64) [][]outboxRecord
 func outboxRecordsAsBulkFiles(records []outboxRecord) []BulkWriteFile {
 	files := make([]BulkWriteFile, 0, len(records))
 	for _, record := range records {
-		files = append(files, BulkWriteFile{
-			Path:            record.RemotePath,
-			ContentType:     record.ContentType,
-			Content:         record.Content,
-			Encoding:        record.Encoding,
-			ContentIdentity: outboxRecordContentIdentity(record),
-			IfMatch:         record.ExpectedRevision,
-		})
+		files = append(files, outboxRecordAsBulkFile(record))
 	}
 	return files
+}
+
+func outboxRecordAsBulkFile(record outboxRecord) BulkWriteFile {
+	return BulkWriteFile{
+		Path:            record.RemotePath,
+		Type:            normalizeRemoteType(record.Type),
+		Target:          record.Target,
+		Mode:            record.Mode,
+		ContentType:     record.ContentType,
+		Content:         record.Content,
+		Encoding:        record.Encoding,
+		ContentIdentity: outboxRecordContentIdentity(record),
+		IfMatch:         record.ExpectedRevision,
+	}
 }
 
 // outboxRecordContentIdentity derives the server-side dedupe key for a durable
@@ -4362,15 +4913,31 @@ func outboxRecordContentIdentity(record outboxRecord) *ContentIdentity {
 func bulkWriteFilesForPending(workspaceID string, pending []pendingBulkWrite) []BulkWriteFile {
 	files := make([]BulkWriteFile, 0, len(pending))
 	for _, pendingWrite := range pending {
-		files = append(files, BulkWriteFile{
-			Path:            pendingWrite.remotePath,
-			ContentType:     pendingWrite.snapshot.ContentType,
-			Content:         pendingWrite.snapshot.WireContent,
-			Encoding:        pendingWrite.snapshot.Encoding,
-			ContentIdentity: mountWritebackCreateDraftContentIdentity(workspaceID, pendingWrite.remotePath, pendingWrite.snapshot.Hash),
-		})
+		files = append(files, bulkWriteFileForPending(workspaceID, pendingWrite))
 	}
 	return files
+}
+
+func bulkWriteFileForPending(workspaceID string, pendingWrite pendingBulkWrite) BulkWriteFile {
+	return BulkWriteFile{
+		Path:            pendingWrite.remotePath,
+		Type:            normalizeRemoteType(pendingWrite.snapshot.Type),
+		Target:          pendingWrite.snapshot.Target,
+		Mode:            pendingWrite.snapshot.Mode,
+		ContentType:     pendingWrite.snapshot.ContentType,
+		Content:         pendingWrite.snapshot.WireContent,
+		Encoding:        pendingWrite.snapshot.Encoding,
+		ContentIdentity: mountWritebackCreateDraftContentIdentity(workspaceID, pendingWrite.remotePath, pendingWrite.snapshot.Hash),
+	}
+}
+
+func hasSymlinkBulkWrite(files []BulkWriteFile) bool {
+	for _, file := range files {
+		if isSymlinkType(file.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 func mountWritebackCreateDraftContentIdentity(workspaceID, normalizedRemotePath, contentHash string) *ContentIdentity {
@@ -4423,13 +4990,16 @@ func chunkPendingBulkWrites(workspaceID string, pending []pendingBulkWrite, maxB
 	}
 	chunks := make([][]pendingBulkWrite, 0, 1)
 	current := make([]pendingBulkWrite, 0, len(pending))
+	var sizer bulkWriteRequestSizer
 	for _, item := range pending {
-		candidate := append(append([]pendingBulkWrite(nil), current...), item)
-		if len(current) > 0 && bulkWriteRequestSize(bulkWriteFilesForPending(workspaceID, candidate)) > maxBytes {
+		itemSize, ok := bulkWriteFileEncodedSize(bulkWriteFileForPending(workspaceID, item))
+		if len(current) > 0 && sizer.sizeWith(itemSize, ok) > maxBytes {
 			chunks = append(chunks, append([]pendingBulkWrite(nil), current...))
 			current = current[:0]
+			sizer = bulkWriteRequestSizer{}
 		}
 		current = append(current, item)
+		sizer.add(itemSize, ok)
 	}
 	if len(current) > 0 {
 		chunks = append(chunks, current)
@@ -4448,6 +5018,55 @@ func bulkWriteRequestSize(files []BulkWriteFile) int64 {
 	return int64(len(data))
 }
 
+// bulkWriteRequestEnvelopeBytes is len(`{"files":[`) + len(`]}`): the fixed
+// framing json.Marshal emits around a non-empty files array.
+const bulkWriteRequestEnvelopeBytes int64 = int64(len(`{"files":[`) + len(`]}`))
+
+// bulkWriteFileEncodedSize returns the length of file's JSON encoding as an
+// element of the bulk request array. encoding/json encodes slice elements
+// with the same encoder state (including HTML escaping) as a standalone
+// json.Marshal of the element, so the request body is exactly the envelope
+// plus each element plus one comma between elements.
+func bulkWriteFileEncodedSize(file BulkWriteFile) (int64, bool) {
+	data, err := json.Marshal(file)
+	if err != nil {
+		return 0, false
+	}
+	return int64(len(data)), true
+}
+
+// bulkWriteRequestSizer incrementally tracks bulkWriteRequestSize for a
+// growing files slice. It reproduces bulkWriteRequestSize exactly, including
+// its "0 on encode error" result, so callers keep identical batch boundaries.
+type bulkWriteRequestSizer struct {
+	count     int
+	itemBytes int64
+	invalid   bool
+}
+
+func (z *bulkWriteRequestSizer) add(itemSize int64, ok bool) {
+	if !ok {
+		z.invalid = true
+	}
+	z.count++
+	z.itemBytes += itemSize
+}
+
+// size is bulkWriteRequestSize of the files added so far (non-empty).
+func (z bulkWriteRequestSizer) size() int64 {
+	if z.invalid || z.count == 0 {
+		return 0
+	}
+	return bulkWriteRequestEnvelopeBytes + z.itemBytes + int64(z.count-1)
+}
+
+// sizeWith is bulkWriteRequestSize of the files added so far plus one more
+// element of itemSize bytes.
+func (z bulkWriteRequestSizer) sizeWith(itemSize int64, ok bool) int64 {
+	z.add(itemSize, ok)
+	return z.size()
+}
+
 func (s *Syncer) reconcileBulkWrite(ctx context.Context, pendingWrite pendingBulkWrite, revision string) error {
 	tracked := pendingWrite.tracked
 	contentType := strings.TrimSpace(pendingWrite.snapshot.ContentType)
@@ -4460,6 +5079,11 @@ func (s *Syncer) reconcileBulkWrite(ctx context.Context, pendingWrite pendingBul
 		revision = remoteFile.Revision
 		if contentType == "" {
 			contentType = strings.TrimSpace(remoteFile.ContentType)
+		}
+		if remoteFile.Type != "" {
+			pendingWrite.snapshot.Type = normalizeRemoteType(remoteFile.Type)
+			pendingWrite.snapshot.Target = remoteFile.Target
+			pendingWrite.snapshot.Mode = remoteFile.Mode
 		}
 	}
 	// The realtime watcher path deliberately releases s.mu while the bulk POST
@@ -4476,6 +5100,9 @@ func (s *Syncer) reconcileBulkWrite(ctx context.Context, pendingWrite pendingBul
 		Revision:          revision,
 		ContentType:       tracked.ContentType,
 		Encoding:          normalizeEncoding(pendingWrite.snapshot.Encoding),
+		Type:              normalizeRemoteType(pendingWrite.snapshot.Type),
+		Target:            pendingWrite.snapshot.Target,
+		Mode:              pendingWrite.snapshot.Mode,
 		Hash:              pendingWrite.snapshot.Hash,
 		Dirty:             false,
 		LocalRelativePath: tracked.LocalRelativePath,
@@ -4637,17 +5264,29 @@ func (s *Syncer) materializeConflict(ctx context.Context, remotePath, localPath 
 	if decodeErr != nil {
 		return decodeErr
 	}
+	remoteFile.Type = normalizeRemoteType(remoteFile.Type)
+	if isSymlinkType(remoteFile.Type) {
+		if err := validateSymlinkTarget(s.localRoot, localPath, remoteFile.Target); err != nil {
+			return err
+		}
+	}
 	if err := s.assertNotMountRoot(localPath); err != nil {
 		s.logf("skipping conflict materialization for %s: %v", remotePath, err)
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(localPath, remoteBytes, 0o644); err != nil {
-		return err
+	var writeErr error
+	if isSymlinkType(remoteFile.Type) {
+		writeErr = writeSymlinkAtomicSecure(s.localRoot, localPath, remoteFile.Target)
+	} else {
+		writeErr = writeFileAtomicSecure(s.localRoot, localPath, remoteBytes, 0o644)
 	}
-	if err := s.applyLocalPermissions(localPath, s.canWritePath(remotePath)); err != nil {
+	if writeErr != nil {
+		return writeErr
+	}
+	if err := s.applyLocalPermissionsForMode(localPath, s.canWritePath(remotePath), remoteFile.Mode); err != nil {
 		return err
 	}
 
@@ -4659,6 +5298,9 @@ func (s *Syncer) materializeConflict(ctx context.Context, remotePath, localPath 
 		Revision:          remoteFile.Revision,
 		ContentType:       contentType,
 		Encoding:          normalizeEncoding(remoteFile.Encoding),
+		Type:              remoteFile.Type,
+		Target:            remoteFile.Target,
+		Mode:              remoteFile.Mode,
 		Hash:              hashBytes(remoteBytes),
 		LocalRelativePath: tracked.LocalRelativePath,
 		ReadOnly:          !s.canWritePath(remotePath),
@@ -4709,6 +5351,12 @@ func (s *Syncer) attemptMountRolloutMerge(ctx context.Context, remotePath, local
 		s.logf("mount rollout: merge for %s applied (revision %s) but readback failed (%v), falling back to conflict handling", remotePath, result.TargetRevision, readErr)
 		return false
 	}
+	if isSymlinkType(remoteFile.Type) {
+		// A successful text merge cannot produce a symlink. Defer to the
+		// ordinary conflict path so the remote link is materialized with its
+		// target metadata instead of being flattened into a regular file.
+		return false
+	}
 	remoteBytes, decodeErr := decodeRemoteFileContent(remoteFile)
 	if decodeErr != nil {
 		s.logf("mount rollout: merge for %s applied but readback content was undecodable (%v), falling back to conflict handling", remotePath, decodeErr)
@@ -4718,15 +5366,15 @@ func (s *Syncer) attemptMountRolloutMerge(ctx context.Context, remotePath, local
 		s.logf("skipping merge materialization for %s: %v", remotePath, err)
 		return false
 	}
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
 		s.logf("mount rollout: merge for %s applied but local write failed (%v), falling back to conflict handling", remotePath, err)
 		return false
 	}
-	if err := writeFileAtomic(localPath, remoteBytes, 0o644); err != nil {
+	if err := writeFileAtomicSecure(s.localRoot, localPath, remoteBytes, 0o644); err != nil {
 		s.logf("mount rollout: merge for %s applied but local write failed (%v), falling back to conflict handling", remotePath, err)
 		return false
 	}
-	if err := s.applyLocalPermissions(localPath, s.canWritePath(remotePath)); err != nil {
+	if err := s.applyLocalPermissionsForMode(localPath, s.canWritePath(remotePath), remoteFile.Mode); err != nil {
 		s.logf("mount rollout: merge for %s applied but permission apply failed (%v), falling back to conflict handling", remotePath, err)
 		return false
 	}
@@ -4781,7 +5429,7 @@ func (s *Syncer) materializeSchemaInvalid(
 		// No prior remote version to restore — typical for a CREATE that
 		// violated the schema. Remove the local file and stop tracking
 		// it so the next reconcile does not re-push.
-		_ = os.Remove(localPath)
+		_ = removeLocalNoFollow(s.localRoot, localPath)
 		delete(s.state.Files, remotePath)
 		s.logf("schema validation failed at %s (%s); local saved at %s; no prior remote version to restore",
 			remotePath, violationDescription, artifactPath)
@@ -4792,17 +5440,29 @@ func (s *Syncer) materializeSchemaInvalid(
 	if decodeErr != nil {
 		return decodeErr
 	}
+	remoteFile.Type = normalizeRemoteType(remoteFile.Type)
+	if isSymlinkType(remoteFile.Type) {
+		if err := validateSymlinkTarget(s.localRoot, localPath, remoteFile.Target); err != nil {
+			return err
+		}
+	}
 	if err := s.assertNotMountRoot(localPath); err != nil {
 		s.logf("skipping schema-invalid materialization for %s: %v", remotePath, err)
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(localPath, remoteBytes, 0o644); err != nil {
-		return err
+	var writeErr error
+	if isSymlinkType(remoteFile.Type) {
+		writeErr = writeSymlinkAtomicSecure(s.localRoot, localPath, remoteFile.Target)
+	} else {
+		writeErr = writeFileAtomicSecure(s.localRoot, localPath, remoteBytes, 0o644)
 	}
-	if err := s.applyLocalPermissions(localPath, s.canWritePath(remotePath)); err != nil {
+	if writeErr != nil {
+		return writeErr
+	}
+	if err := s.applyLocalPermissionsForMode(localPath, s.canWritePath(remotePath), remoteFile.Mode); err != nil {
 		return err
 	}
 
@@ -4814,6 +5474,9 @@ func (s *Syncer) materializeSchemaInvalid(
 		Revision:          remoteFile.Revision,
 		ContentType:       contentType,
 		Encoding:          normalizeEncoding(remoteFile.Encoding),
+		Type:              remoteFile.Type,
+		Target:            remoteFile.Target,
+		Mode:              remoteFile.Mode,
 		Hash:              hashBytes(remoteBytes),
 		LocalRelativePath: tracked.LocalRelativePath,
 		ReadOnly:          !s.canWritePath(remotePath),
@@ -4867,6 +5530,43 @@ func bulkWriteErrorAsError(writeErr BulkWriteError) error {
 	return fmt.Errorf("bulk write failed for %s", normalizeRemotePath(writeErr.Path))
 }
 
+// defaultBulkUploadConcurrency bounds concurrent /fs/bulk POSTs while one
+// flush drains several outbox chunks. Two full 8 MiB chunks fit the Cloud
+// workspace's 16 MiB in-flight body budget; a third would only trade time for
+// 429 workspace_busy retries.
+const defaultBulkUploadConcurrency = 2
+
+// maxBulkUploadConcurrency caps RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY.
+const maxBulkUploadConcurrency = 8
+
+func (s *Syncer) bulkUploadConcurrencyValue() int {
+	if s.bulkUploadConcurrency > 0 {
+		return s.bulkUploadConcurrency
+	}
+	return defaultBulkUploadConcurrency
+}
+
+// bulkUploadConcurrencyFromEnv reads RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY:
+// a positive integer (1 restores strictly serial uploads), clamped to
+// maxBulkUploadConcurrency. Invalid values keep the default.
+func bulkUploadConcurrencyFromEnv(logger Logger) int {
+	raw := strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY"))
+	if raw == "" {
+		return defaultBulkUploadConcurrency
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		if logger != nil {
+			logger.Printf("ignoring invalid RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY=%q", raw)
+		}
+		return defaultBulkUploadConcurrency
+	}
+	if v > maxBulkUploadConcurrency {
+		return maxBulkUploadConcurrency
+	}
+	return v
+}
+
 func (s *Syncer) bulkFlushThresholdValue() int {
 	if s.bulkFlushThreshold > 0 {
 		return s.bulkFlushThreshold
@@ -4882,6 +5582,12 @@ func (s *Syncer) revertReadonlyFile(ctx context.Context, remotePath, localPath s
 	}
 	remoteFile, readErr := s.client.ReadFile(ctx, s.workspace, remotePath)
 	if readErr == nil {
+		remoteFile.Type = normalizeRemoteType(remoteFile.Type)
+		if isSymlinkType(remoteFile.Type) {
+			if err := validateSymlinkTarget(s.localRoot, localPath, remoteFile.Target); err != nil {
+				return err
+			}
+		}
 		remoteBytes, decodeErr := decodeRemoteFileContent(remoteFile)
 		if decodeErr != nil {
 			return decodeErr
@@ -4893,22 +5599,31 @@ func (s *Syncer) revertReadonlyFile(ctx context.Context, remotePath, localPath s
 				contentType = detectContentType(localPath)
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
 			return err
 		}
-		if err := writeFileAtomic(localPath, remoteBytes, 0o444); err != nil {
-			return err
+		var writeErr error
+		if isSymlinkType(remoteFile.Type) {
+			writeErr = writeSymlinkAtomicSecure(s.localRoot, localPath, remoteFile.Target)
+		} else {
+			writeErr = writeFileAtomicSecure(s.localRoot, localPath, remoteBytes, 0o444)
 		}
-		if err := os.Chmod(localPath, 0o444); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if writeErr != nil {
+			return writeErr
+		}
+		if err := s.applyLocalPermissionsForMode(localPath, false, remoteFile.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		tracked.Revision = remoteFile.Revision
 		tracked.ContentType = contentType
 		tracked.Encoding = normalizeEncoding(remoteFile.Encoding)
+		tracked.Type = remoteFile.Type
+		tracked.Target = remoteFile.Target
+		tracked.Mode = remoteFile.Mode
 		tracked.Hash = hashBytes(remoteBytes)
 		s.logDenial("WRITE_REVERTED", remotePath, "file is read-only; content reverted to server version")
 	} else {
-		if err := s.applyLocalPermissions(localPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.applyLocalPermissionsForMode(localPath, false, tracked.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if tracked.ContentType == "" {
@@ -5237,7 +5952,7 @@ func (s *Syncer) connectWebSocket(ctx context.Context) error {
 	}
 	conn.SetReadLimit(maxWebSocketMessageBytes)
 
-	readCtx, cancel := context.WithCancel(s.rootCtx)
+	readCtx, cancel := context.WithCancel(s.backgroundCtx)
 
 	s.mu.Lock()
 	if s.wsGeneration != generation || s.wsConn != nil {
@@ -5257,16 +5972,25 @@ func (s *Syncer) connectWebSocket(ctx context.Context) error {
 	s.wsLastConnectedAt = time.Now().UTC()
 	s.mu.Unlock()
 
-	go s.readWebSocketLoop(readCtx, conn)
+	if !s.startBackground(func(context.Context) {
+		s.readWebSocketLoop(readCtx, conn)
+	}) {
+		cancel()
+		s.ResetWebSocket()
+	}
 	return nil
 }
 
 func (s *Syncer) readWebSocketLoop(ctx context.Context, conn *websocket.Conn) {
 	defer s.handleWebSocketDisconnect(conn)
+	ctx, cancelReader := context.WithCancel(ctx)
 
 	eventCh := make(chan websocketEvent, webSocketApplyQueueSize)
 	readErrCh := make(chan error, 1)
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
 	go func() {
+		defer readerWG.Done()
 		for {
 			var event websocketEvent
 			if err := wsjson.Read(ctx, conn, &event); err != nil {
@@ -5282,6 +6006,13 @@ func (s *Syncer) readWebSocketLoop(ctx context.Context, conn *websocket.Conn) {
 				return
 			}
 		}
+	}()
+	defer func() {
+		// The apply loop can stop before the transport read does (for example,
+		// after a persistence failure). Cancel first, then join, so the nested
+		// reader cannot survive the lifecycle owner or deadlock its return path.
+		cancelReader()
+		readerWG.Wait()
 	}()
 
 	var checkpointTimer *time.Timer
@@ -5483,6 +6214,11 @@ func (s *Syncer) applyWebSocketEventWithPersistence(ctx context.Context, event w
 				Content:     event.Content,
 				Encoding:    strings.TrimSpace(event.Encoding),
 				ContentHash: strings.TrimSpace(event.ContentHash),
+			}
+			if event.TypeMetadata != nil {
+				file.Type = normalizeRemoteType(event.TypeMetadata.Type)
+				file.Target = event.TypeMetadata.Target
+				file.Mode = event.TypeMetadata.Mode
 			}
 			content, err := decodeRemoteFileContent(file)
 			if err != nil {
@@ -5746,9 +6482,6 @@ func (s *Syncer) scheduleWebSocketReconnectLocked(retryAfter time.Duration) {
 	if delay <= 0 {
 		delay = websocketReconnectDelay(s.wsReconnectFailures)
 	}
-	if delay > defaultWebSocketReconnectMax {
-		delay = defaultWebSocketReconnectMax
-	}
 	s.wsNextAttempt = time.Now().Add(delay)
 }
 
@@ -5777,15 +6510,7 @@ func websocketReconnectDelay(failures int) time.Duration {
 			break
 		}
 	}
-	jitter := time.Duration(time.Now().UnixNano()%int64(defaultWebSocketReconnectJitter*2)) - defaultWebSocketReconnectJitter
-	delay += jitter
-	if delay < defaultWebSocketReconnectBase {
-		return defaultWebSocketReconnectBase
-	}
-	if delay > defaultWebSocketReconnectMax {
-		return defaultWebSocketReconnectMax
-	}
-	return delay
+	return time.Duration(rand.Float64() * float64(delay))
 }
 
 // listenerHealthLocked returns listener state independently of LastEventAt.
@@ -5923,7 +6648,9 @@ func (s *Syncer) bootstrapContext(parent context.Context) (context.Context, cont
 		pollEvery = 10 * time.Millisecond
 	}
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		ticker := time.NewTicker(pollEvery)
 		defer ticker.Stop()
 		for {
@@ -5948,6 +6675,7 @@ func (s *Syncer) bootstrapContext(parent context.Context) (context.Context, cont
 	wrapped := func() {
 		close(done)
 		cancel()
+		<-stopped
 	}
 	return ctx, wrapped, prog, nil
 }
@@ -6335,9 +7063,14 @@ func (s *Syncer) pullRemoteFull(ctx context.Context, conflicted map[string]struc
 	if client, ok := s.client.(githubWorkingTreeTarClient); ok {
 		used, err := s.pullRemoteFullGithubTarSeed(ctx, client, conflicted, prog)
 		if used {
-			return err
+			if err == nil {
+				return nil
+			}
+			s.logf("github tar seed failed; falling back to resumable tree pull: %v", err)
+			seedErr = err
+		} else {
+			seedErr = err
 		}
-		seedErr = err
 	}
 	if !s.state.BootstrapComplete {
 		s.logf("skipping atomic export for initial bootstrap; using bounded resumable tree pull")
@@ -6361,7 +7094,10 @@ type githubCloneManifest struct {
 	DefaultBranch string
 	EventsCursor  string
 	EventID       string
+	SourceProfile string
+	FilesExpected *int
 	Path          string
+	Revision      string
 }
 
 func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubWorkingTreeTarClient, conflicted map[string]struct{}, prog bootstrapProgress) (bool, error) {
@@ -6371,7 +7107,11 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 	var manifest githubCloneManifest
 	var err error
 	s.runFullPullIO(func() {
-		manifest, err = s.readGithubCloneManifest(ctx)
+		err = fullPullReadGate.do(ctx, func() error {
+			var readErr error
+			manifest, readErr = s.readGithubCloneManifest(ctx)
+			return readErr
+		})
 	})
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
@@ -6386,6 +7126,16 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 	}
 	s.githubWorkingTree.HeadSHA = headSHA
 	s.state.GithubWorkingTreeHeadSHA = headSHA
+	s.state.GithubWorkingTreeSourceProfile = strings.TrimSpace(manifest.SourceProfile)
+	if strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1") {
+		if manifest.FilesExpected == nil || *manifest.FilesExpected < 0 {
+			return true, fmt.Errorf("complete-v1 clone manifest must declare a non-negative filesExpected count")
+		}
+		expected := *manifest.FilesExpected
+		s.state.GithubWorkingTreeFilesExpected = &expected
+	} else {
+		s.state.GithubWorkingTreeFilesExpected = nil
+	}
 
 	cursor := strings.TrimSpace(manifest.EventsCursor)
 	if cursor == "" {
@@ -6407,27 +7157,66 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 
 	var tree map[string]githubTreeFile
 	var maxObservedRevision string
+	var aclMarkers []string
 	s.runFullPullIO(func() {
-		tree, maxObservedRevision, err = s.githubWorkingTreeSnapshot(ctx, prog)
+		tree, maxObservedRevision, aclMarkers, err = s.githubWorkingTreeSnapshot(ctx, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
 	})
 	if err != nil {
 		s.logf("github tar seed unavailable: tree verification snapshot failed: %v", err)
 		return false, err
 	}
-	if len(tree) == 0 {
-		return false, nil
+	if manifest.FilesExpected != nil && len(tree) != *manifest.FilesExpected {
+		countErr := fmt.Errorf("github tar seed verification failed: tree listed %d entries, clone manifest expected %d", len(tree), *manifest.FilesExpected)
+		if len(tree) > *manifest.FilesExpected {
+			return true, countErr
+		}
+		// An undercount is only legitimate when workspace ACL markers can hide
+		// part of the caller's view — the tar↔tree checks below still verify
+		// every visible entry against the downloaded archive.
+		aclMayFilter, aclErr := s.workspaceAclMayFilterView(ctx, s.githubWorkingTree.ContentsRoot, aclMarkers)
+		if aclErr != nil {
+			return true, fmt.Errorf("%w; acl marker probe failed: %v", countErr, aclErr)
+		}
+		if !aclMayFilter {
+			return true, countErr
+		}
+		s.logf("github tar seed: tree listed %d of %d manifest entries; workspace ACL markers filter this caller's view — continuing with strict tar verification", len(tree), *manifest.FilesExpected)
 	}
 
+	// The tar stream is the largest full-pull read: hold one process-wide slot
+	// from the export request until its body is closed, not just until the
+	// response headers arrive. Wait for the slot inside runFullPullIO so the
+	// Syncer mutex is free while sibling scopes own every slot.
 	var tarBody GithubWorkingTreeTar
+	var releaseTarSlot func()
+	var slotErr error
 	s.runFullPullIO(func() {
+		releaseTarSlot, slotErr = fullPullReadGate.acquire(ctx)
+		if slotErr != nil {
+			return
+		}
 		tarBody, err = client.ExportGithubWorkingTreeTar(ctx, s.workspace, GithubWorkingTreeSeedRequest{
-			Owner:      s.githubWorkingTree.Owner,
-			Repo:       s.githubWorkingTree.Repo,
-			PathPrefix: s.githubWorkingTree.ContentsRoot,
-			HeadSHA:    headSHA,
-			Gzip:       false,
+			Owner:         s.githubWorkingTree.Owner,
+			Repo:          s.githubWorkingTree.Repo,
+			PathPrefix:    s.githubWorkingTree.ContentsRoot,
+			HeadSHA:       headSHA,
+			SourceProfile: manifest.SourceProfile,
+			// Raw tar, not gzip: the flag only affects server-generated
+			// tars — the retained source archive is served from R2 either
+			// way. A gzipped generated tar is held to the server's 128 MiB
+			// buffered ceiling, so any repo past that size 413s on the
+			// merged/base-snapshot paths (including the ACL deny
+			// fall-through) and drops to per-file pulls. Raw tar gets the
+			// multi-GiB streaming ceiling and skips the CompressionStream
+			// CPU the ceiling exists to protect.
+			Gzip:          false,
+			SourceArchive: true,
 		})
 	})
+	if slotErr != nil {
+		return true, slotErr
+	}
+	defer releaseTarSlot()
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
 			return false, nil
@@ -6440,7 +7229,7 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 	}()
 	s.recordCloudSuccess()
 
-	remotePaths, err := s.applyGithubWorkingTreeTarSeed(tarBody, tree, conflicted, prog)
+	remotePaths, err := s.applyGithubWorkingTreeTarSeedStrict(tarBody, tree, conflicted, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
 	if err != nil {
 		return true, err
 	}
@@ -6485,7 +7274,11 @@ func (s *Syncer) pullRemoteFullExport(ctx context.Context, client exportSnapshot
 	var files []RemoteFile
 	var err error
 	s.runFullPullIO(func() {
-		files, err = client.ExportFiles(exportCtx, s.workspace, s.remoteRoot)
+		err = fullPullReadGate.do(exportCtx, func() error {
+			var exportErr error
+			files, exportErr = client.ExportFiles(exportCtx, s.workspace, s.remoteRoot)
+			return exportErr
+		})
 	})
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
@@ -6516,6 +7309,8 @@ func (s *Syncer) pullRemoteFullExport(ctx context.Context, client exportSnapshot
 	})
 	if !s.state.BootstrapComplete {
 		s.state.BootstrapFilesSynced = 0
+		s.state.BootstrapStrictFilesSeen = 0
+		s.state.BootstrapAclMarkers = nil
 		if s.lazyRepos {
 			// The export total includes intentionally-unhydrated GitHub repo
 			// contents, so it is not a valid materialization denominator.
@@ -6613,6 +7408,7 @@ func (s *Syncer) readGithubCloneManifest(ctx context.Context) (githubCloneManife
 			continue
 		}
 		manifest.Path = manifestPath
+		manifest.Revision = strings.TrimSpace(file.Revision)
 		return manifest, nil
 	}
 	if lastErr != nil {
@@ -6634,11 +7430,39 @@ func parseGithubCloneManifest(payload []byte) (githubCloneManifest, bool) {
 		}
 		return ""
 	}
+	readInt := func(keys ...string) *int {
+		for _, key := range keys {
+			value, ok := raw[key]
+			if !ok || value == nil {
+				continue
+			}
+			var parsed int
+			switch typed := value.(type) {
+			case float64:
+				if typed < 0 || typed != math.Trunc(typed) || typed > float64(^uint(0)>>1) {
+					continue
+				}
+				parsed = int(typed)
+			case string:
+				candidate, err := strconv.Atoi(strings.TrimSpace(typed))
+				if err != nil || candidate < 0 {
+					continue
+				}
+				parsed = candidate
+			default:
+				continue
+			}
+			return &parsed
+		}
+		return nil
+	}
 	manifest := githubCloneManifest{
 		HeadSHA:       read("headSha", "headSHA", "head_sha"),
 		DefaultBranch: read("defaultBranch", "default_branch"),
 		EventsCursor:  read("eventsCursor", "events_cursor", "eventCursor", "event_cursor", "fsEventsCursor", "fs_events_cursor", "cursor"),
 		EventID:       read("eventId", "eventID", "event_id"),
+		SourceProfile: read("sourceProfile", "source_profile"),
+		FilesExpected: readInt("filesExpected", "files_expected"),
 	}
 	return manifest, manifest.HeadSHA != ""
 }
@@ -6648,22 +7472,93 @@ func (s *Syncer) resolveGithubCloneManifestCursor(ctx context.Context, manifest 
 	if manifestPath == "/" {
 		return "", nil
 	}
+	manifestRevision := strings.TrimSpace(manifest.Revision)
+	matchesManifest := func(event FilesystemEvent) bool {
+		if normalizeRemotePath(event.Path) != manifestPath || strings.TrimSpace(event.EventID) == "" {
+			return false
+		}
+		return manifestRevision == "" || strings.TrimSpace(event.Revision) == manifestRevision
+	}
+	// Without an exact revision, a server that silently ignores direction=desc
+	// could make the first path match the oldest sentinel event. Preserve the
+	// legacy full scan in that compatibility case so it selects the latest
+	// matching event instead.
+	if client, ok := s.client.(descendingEventClient); ok && manifestRevision != "" {
+		cursor := ""
+		seenCursors := make(map[string]struct{})
+		for {
+			feed, err := client.ListEventsDescending(ctx, s.workspace, s.eventProvider, cursor, 200)
+			if err != nil {
+				var httpErr *HTTPError
+				if !errors.As(err, &httpErr) || (httpErr.StatusCode != http.StatusBadRequest && httpErr.StatusCode != http.StatusNotFound) {
+					return "", err
+				}
+				// Older servers do not understand direction=desc. Preserve the
+				// legacy oldest-to-newest scan below for compatibility.
+				break
+			}
+			for _, event := range feed.Events {
+				if matchesManifest(event) {
+					return strings.TrimSpace(event.EventID), nil
+				}
+			}
+			nextCursor := ""
+			if feed.NextCursor != nil {
+				nextCursor = strings.TrimSpace(*feed.NextCursor)
+			}
+			if nextCursor == "" {
+				return "", nil
+			}
+			reason := "next cursor did not advance"
+			if nextCursor != cursor {
+				reason = "next cursor repeated a previous page"
+			}
+			if _, seen := seenCursors[nextCursor]; seen || nextCursor == cursor {
+				return "", &MalformedPaginationError{
+					Feed:       "github clone manifest events",
+					Cursor:     cursor,
+					NextCursor: nextCursor,
+					Reason:     reason,
+				}
+			}
+			seenCursors[nextCursor] = struct{}{}
+			cursor = nextCursor
+		}
+	}
 	cursor := ""
 	latest := ""
+	seenCursors := make(map[string]struct{})
 	for {
 		feed, err := s.client.ListEvents(ctx, s.workspace, s.eventProvider, cursor, 200)
 		if err != nil {
 			return "", err
 		}
 		for _, event := range feed.Events {
-			if normalizeRemotePath(event.Path) == manifestPath && strings.TrimSpace(event.EventID) != "" {
+			if matchesManifest(event) {
 				latest = strings.TrimSpace(event.EventID)
 			}
 		}
-		if feed.NextCursor == nil || strings.TrimSpace(*feed.NextCursor) == "" {
+		nextCursor := ""
+		if feed.NextCursor != nil {
+			nextCursor = strings.TrimSpace(*feed.NextCursor)
+		}
+		if nextCursor == "" {
 			break
 		}
-		cursor = strings.TrimSpace(*feed.NextCursor)
+		reason := "next cursor did not advance"
+		if nextCursor != cursor {
+			reason = "next cursor repeated a previous page"
+		}
+		if _, seen := seenCursors[nextCursor]; seen || nextCursor == cursor {
+			return "", &MalformedPaginationError{
+				Feed:       "github clone manifest events",
+				Cursor:     cursor,
+				NextCursor: nextCursor,
+				Reason:     reason,
+			}
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
 	}
 	return latest, nil
 }
@@ -6673,22 +7568,51 @@ type githubTreeFile struct {
 	Revision    string
 	ContentHash string
 	Encoding    string
+	Size        int64
+	Type        string
+	Target      string
+	Mode        uint32
 }
 
-func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapProgress) (map[string]githubTreeFile, string, error) {
+// githubWorkingTreeSnapshot returns the caller-visible projection of one
+// GitHub snapshot head: the working-tree files, the maximum observed
+// revision, and whether the listing saw a live (unencoded) `.relayfile.acl`
+// row inside the contents subtree — live markers filter the caller's view,
+// so their presence means an undercount against the manifest's filesExpected
+// may be legitimate rather than corrupt. Marker paths (capped) are returned
+// so the verifier can re-read each and confirm it carries a read-deny rule
+// covering the subtree.
+func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapProgress, strictComplete bool) (map[string]githubTreeFile, string, []string, error) {
 	files := map[string]githubTreeFile{}
 	cursor := ""
+	seenCursors := make(map[string]struct{})
 	maxObservedRevision := ""
+	var aclMarkers []string
 	for {
-		page, err := s.client.ListTree(ctx, s.workspace, s.githubWorkingTree.ContentsRoot, 200, cursor)
+		pageStartCursor := cursor
+		var page TreeResponse
+		err := fullPullReadGate.do(ctx, func() error {
+			var listErr error
+			page, listErr = s.client.ListTree(ctx, s.workspace, s.githubWorkingTree.ContentsRoot, 200, cursor)
+			return listErr
+		})
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		s.recordCloudSuccess()
 		prog.touch()
 		for _, entry := range page.Entries {
-			if entry.Type != "file" {
+			if !isMaterializableTreeEntryType(entry.Type) {
+				if strictComplete && entry.Type != "dir" {
+					return nil, "", nil, fmt.Errorf("complete-v1 github tree contains unsupported entry type %q at %s", entry.Type, entry.Path)
+				}
 				continue
+			}
+			// Live ACL markers inside the snapshot subtree appear as plain
+			// (unencoded) rows — a manifest-carried marker keeps the `@<sha>`
+			// suffix and fails closed server-side instead.
+			if remote := normalizeRemotePath(entry.Path); path.Base(remote) == relayfile.DirectoryPermissionMarkerFile && len(aclMarkers) < aclMarkerEvidenceLimit {
+				aclMarkers = append(aclMarkers, remote)
 			}
 			if revisionAdvances(maxObservedRevision, entry.Revision) {
 				maxObservedRevision = entry.Revision
@@ -6702,24 +7626,312 @@ func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapPr
 			}
 			contentHash := strings.TrimSpace(entry.ContentHash)
 			if contentHash == "" {
-				return nil, "", fmt.Errorf("tree entry %s missing contentHash", entry.Path)
+				return nil, "", nil, fmt.Errorf("tree entry %s missing contentHash", entry.Path)
 			}
 			files[rel] = githubTreeFile{
 				RemotePath:  normalizeRemotePath(entry.Path),
 				Revision:    entry.Revision,
 				ContentHash: contentHash,
 				Encoding:    normalizeEncoding(entry.Encoding),
+				Size:        entry.Size,
+				Type:        normalizeRemoteType(entry.Type),
+				Target:      entry.Target,
+				Mode:        entry.Mode,
 			}
 		}
-		if page.NextCursor == nil || strings.TrimSpace(*page.NextCursor) == "" {
+		nextCursor := ""
+		if page.NextCursor != nil {
+			nextCursor = strings.TrimSpace(*page.NextCursor)
+		}
+		if nextCursor == "" {
 			break
 		}
-		cursor = strings.TrimSpace(*page.NextCursor)
+		reason := "next cursor did not advance"
+		if nextCursor != pageStartCursor {
+			reason = "next cursor repeated a previous page"
+		}
+		if _, seen := seenCursors[nextCursor]; seen || nextCursor == pageStartCursor {
+			return nil, "", nil, &MalformedPaginationError{
+				Feed:       "github working-tree",
+				Cursor:     pageStartCursor,
+				NextCursor: nextCursor,
+				Reason:     reason,
+			}
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
 	}
-	return files, maxObservedRevision, nil
+	return files, maxObservedRevision, aclMarkers, nil
+}
+
+// aclMarkerEvidenceLimit bounds how many marker paths one traversal records
+// for later probing. The probe loop early-exits on the first marker carrying
+// read-deny evidence, so the cap only bounds pathological marker-only trees —
+// it must be generous enough that legitimate markers beyond it are unlikely.
+const aclMarkerEvidenceLimit = 256
+
+// aclMarkerDeniesReadUnder reports whether marker content carries at least one
+// deny rule that can hide reads under root. Marker bodies carry rules either as
+// newline-delimited `deny:scope:...` text or as a
+// `{"semantics":{"permissions":[...]}}` JSON blob (bulk-write seeding). A
+// marker that exists but denies no reads under this subtree is NOT evidence —
+// presence alone cannot prove which manifest entries were filtered.
+func aclMarkerDeniesReadUnder(content, root string) bool {
+	for _, rule := range aclMarkerRules(content) {
+		if aclRuleDeniesReadUnder(rule, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// aclMarkerRules extracts raw permission rule strings from a marker body.
+func aclMarkerRules(content string) []string {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var decoded struct {
+			Semantics struct {
+				Permissions []string `json:"permissions"`
+			} `json:"semantics"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil && len(decoded.Semantics.Permissions) > 0 {
+			return decoded.Semantics.Permissions
+		}
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var asArray []string
+		if err := json.Unmarshal([]byte(trimmed), &asArray); err == nil && len(asArray) > 0 {
+			return asArray
+		}
+	}
+	var rules []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			rules = append(rules, line)
+		}
+	}
+	return rules
+}
+
+// aclRuleDeniesReadUnder reports whether one raw ACL rule denies reads beneath
+// root. Only `deny:scope:...` rules carry filesystem actions; the scope's path
+// glob must intersect the subtree — its literal prefix (everything before the
+// first glob metachar) must be a string-prefix of root or vice versa, because a
+// glob can match mid-segment. Rules without a path glob (e.g. `fs:read`) cover
+// the whole workspace.
+func aclRuleDeniesReadUnder(rule, root string) bool {
+	rule = strings.TrimSpace(rule)
+	lower := strings.ToLower(rule)
+	if !strings.HasPrefix(lower, "deny:") {
+		return false
+	}
+	rest := strings.TrimSpace(rule[len("deny:"):])
+	if !strings.HasPrefix(strings.ToLower(rest), "scope:") {
+		return false
+	}
+	scope := strings.TrimSpace(rest[len("scope:"):])
+	segs := strings.SplitN(scope, ":", 4)
+	var action, glob string
+	switch {
+	case len(segs) == 2 && segs[0] == "fs":
+		action = segs[1]
+	case len(segs) == 4:
+		action, glob = segs[2], segs[3]
+	default:
+		return false
+	}
+	if action != "read" && action != "manage" && action != "*" {
+		return false
+	}
+	if glob == "" {
+		return true
+	}
+	literalPrefix := glob
+	if idx := strings.IndexAny(glob, "*?["); idx >= 0 {
+		literalPrefix = glob[:idx]
+	}
+	normalizedRoot := normalizeRemotePath(root)
+	// literalPrefix extending past root must break on a path boundary —
+	// `.../contents-old/` must not count as covering `.../contents`. The
+	// reverse direction needs no boundary: a glob literal prefix can end
+	// mid-segment (`.../cont` still covers `.../contents/x`).
+	return strings.HasPrefix(normalizedRoot, literalPrefix) ||
+		strings.HasPrefix(literalPrefix, normalizedRoot+"/")
+}
+
+// workspaceAclMayFilterView reports whether workspace ACL markers could
+// legitimately hide part of the caller's view under root — the only reason a
+// strict complete-v1 listing may undercount the clone manifest's
+// filesExpected. Evidence requires a marker that actually denies reads under
+// root: a marker observed in the listing is re-read to confirm it carries a
+// read-deny rule covering this subtree, and markers at ancestors of root (which
+// never appear in the listing) are probed directly the same way. A denied
+// marker read (403) proves ACL enforcement is active on this caller. Probe
+// failures fail closed: the caller keeps the strict count check rather than
+// guessing.
+func (s *Syncer) workspaceAclMayFilterView(ctx context.Context, root string, subtreeMarkers []string) (bool, error) {
+	normalizedRoot := normalizeRemotePath(root)
+	probeMarker := func(markerPath string) (bool, error) {
+		var marker RemoteFile
+		var err error
+		s.runFullPullIO(func() {
+			err = fullPullReadGate.do(ctx, func() error {
+				var readErr error
+				marker, readErr = s.client.ReadFile(ctx, s.workspace, markerPath)
+				return readErr
+			})
+		})
+		if err == nil {
+			// Mirror the server's precedence: structured semantics is the
+			// authoritative rule source when populated; the body only
+			// carries rules when seeded as text or a semantics JSON blob.
+			rules := aclMarkerRules(marker.Content)
+			if marker.Semantics != nil && len(marker.Semantics.Permissions) > 0 {
+				rules = marker.Semantics.Permissions
+			}
+			for _, rule := range rules {
+				if aclRuleDeniesReadUnder(rule, normalizedRoot) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			return false, err
+		}
+		switch httpErr.StatusCode {
+		case http.StatusForbidden:
+			// The read itself was ACL-enforced — filtering is active.
+			return true, nil
+		case http.StatusNotFound:
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+	for _, markerPath := range subtreeMarkers {
+		filtered, err := probeMarker(markerPath)
+		if err != nil {
+			return false, err
+		}
+		if filtered {
+			return true, nil
+		}
+	}
+	dir := normalizedRoot
+	for {
+		markerPath := dir
+		if markerPath == "/" {
+			markerPath = "/" + relayfile.DirectoryPermissionMarkerFile
+		} else {
+			markerPath += "/" + relayfile.DirectoryPermissionMarkerFile
+		}
+		filtered, err := probeMarker(markerPath)
+		if err != nil {
+			return false, err
+		}
+		if filtered {
+			return true, nil
+		}
+		parent := path.Dir(dir)
+		if parent == dir || parent == "." {
+			break
+		}
+		dir = parent
+	}
+	return false, nil
 }
 
 func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tree map[string]githubTreeFile, conflicted map[string]struct{}, prog bootstrapProgress) (map[string]struct{}, error) {
+	return s.applyGithubWorkingTreeTarSeedStrict(tarBody, tree, conflicted, prog, false)
+}
+
+func stripTarPathComponents(name string, count int) (string, error) {
+	normalized := strings.ReplaceAll(name, "\\", "/")
+	cleaned := path.Clean(normalized)
+	if count == 0 {
+		return cleaned, nil
+	}
+	if count != 1 || cleaned == "" || cleaned == "." || path.IsAbs(cleaned) || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "", fmt.Errorf("github source archive contains unsafe path %q", name)
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) <= count || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		return "", fmt.Errorf("github source archive path %q has no file after stripping %d component", name, count)
+	}
+	return strings.Join(parts[count:], "/"), nil
+}
+
+func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTar, tree map[string]githubTreeFile, conflicted map[string]struct{}, prog bootstrapProgress, strictComplete bool) (map[string]struct{}, error) {
+	const maxAbandonedStagingEntries = 100000
+	type localPathObservation struct {
+		snapshot localSnapshot
+		existed  bool
+		readable bool
+		readErr  error
+	}
+	// Capture the local baseline before consuming any archive bytes. Otherwise
+	// an edit made while a large tar entry streams could become the baseline and
+	// then be overwritten during publication.
+	localBaselines := make(map[string]localPathObservation, len(tree))
+	baselinePaths := make([]string, 0, len(tree))
+	for rel := range tree {
+		baselinePaths = append(baselinePaths, rel)
+	}
+	sort.Strings(baselinePaths)
+	for _, rel := range baselinePaths {
+		localPath, err := safeLocalPath(s.localRoot, rel)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.assertNotMountRoot(localPath); err != nil {
+			return nil, err
+		}
+		snapshot, readErr := s.readLocalSnapshot(localPath, false)
+		observation := localPathObservation{snapshot: snapshot, existed: readErr == nil, readable: readErr == nil || errors.Is(readErr, os.ErrNotExist), readErr: readErr}
+		localBaselines[rel] = observation
+		// A warm mount can hash thousands of local files here. Yield between
+		// paths so watcher/outbox work remains responsive, and expose liveness
+		// to both the internal and state-file watchdogs.
+		s.yieldFullPullStateLock()
+		prog.touch()
+	}
+	// Keep the unverified tree outside the visible mount root. Besides making
+	// publication explicit, this prevents the watcher from observing staging
+	// writes and avoids following a user-controlled infrastructure symlink.
+	stagingRoot := filepath.Join(
+		filepath.Dir(s.localRoot),
+		".relayfile-github-tar-stage-"+hashString(filepath.Clean(s.localRoot))[:16],
+	)
+	// The name is stable per mount root, so a restart after SIGKILL reclaims
+	// the abandoned tree instead of accumulating another full repository copy.
+	// Cleanup first verifies ownership and a fixed entry budget without following
+	// symlinks; subsequent secure writes also open every directory component
+	// with O_NOFOLLOW.
+	if err := removeOwnedStagingTreeBounded(stagingRoot, maxAbandonedStagingEntries); err != nil {
+		return nil, fmt.Errorf("remove abandoned github tar staging directory: %w", err)
+	}
+	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
+		return nil, fmt.Errorf("create github tar staging directory: %w", err)
+	}
+	defer os.RemoveAll(stagingRoot)
+	type pendingPublish struct {
+		remotePath    string
+		localPath     string
+		stagedPath    string
+		localObserved localSnapshot
+		localExisted  bool
+		state         trackedFile
+		observedState trackedFile
+		observed      bool
+		canWrite      bool
+		mode          uint32
+	}
+	pending := make([]pendingPublish, 0, len(tree))
 	reader := io.Reader(tarBody.Body)
 	buffered := bufio.NewReader(reader)
 	if strings.Contains(strings.ToLower(tarBody.ContentType), "gzip") {
@@ -6754,10 +7966,24 @@ func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tre
 		if header == nil || header.FileInfo().IsDir() {
 			continue
 		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			// GitHub/git-archive source tarballs carry repository-wide PAX
+			// metadata (notably the commit id). It is not a working-tree entry.
 			continue
 		}
-		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(header.Name)))
+		isRegular := header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA
+		isSymlink := header.Typeflag == tar.TypeSymlink
+		if !isRegular && !isSymlink {
+			if strictComplete && !header.FileInfo().IsDir() {
+				return nil, fmt.Errorf("complete-v1 github tar seed contains unsupported entry type %d at %s", header.Typeflag, header.Name)
+			}
+			continue
+		}
+		rel, err := stripTarPathComponents(header.Name, tarBody.StripComponents)
+		if err != nil {
+			return nil, err
+		}
+		rel = path.Clean(strings.ReplaceAll(rel, "\\", "/"))
 		rel = strings.TrimPrefix(rel, "/")
 		if rel == "" || rel == "." || strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") {
 			return nil, fmt.Errorf("github tar seed contains unsafe path %q", header.Name)
@@ -6770,6 +7996,9 @@ func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tre
 		if !ok {
 			return nil, fmt.Errorf("github tar seed contains unexpected file %s", rel)
 		}
+		if isSymlink != isSymlinkType(meta.Type) {
+			return nil, fmt.Errorf("github tar seed entry type mismatch for %s", rel)
+		}
 		if conflicted != nil {
 			if _, skip := conflicted[meta.RemotePath]; skip {
 				remotePaths[meta.RemotePath] = struct{}{}
@@ -6777,11 +8006,24 @@ func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tre
 			}
 		}
 		var data []byte
-		s.runFullPullIO(func() {
-			data, err = io.ReadAll(tr)
-		})
-		if err != nil {
-			return nil, err
+		if isSymlink {
+			data = []byte(header.Linkname)
+		} else {
+			if header.Size < 0 {
+				return nil, fmt.Errorf("github tar seed contains invalid negative size for %s", rel)
+			}
+			if max := maxWritebackBytes(); max > 0 && header.Size > max {
+				return nil, fmt.Errorf("github tar seed file %s is %d bytes, exceeds %d byte writeback limit", rel, header.Size, max)
+			}
+			s.runFullPullIO(func() {
+				data, err = io.ReadAll(io.LimitReader(tr, header.Size+1))
+			})
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(data)) != header.Size {
+				return nil, fmt.Errorf("github tar seed truncated file %s: read=%d header=%d", rel, len(data), header.Size)
+			}
 		}
 		hash := hashBytes(data)
 		if hash != meta.ContentHash {
@@ -6807,42 +8049,96 @@ func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tre
 		if err := s.assertNotMountRoot(localPath); err != nil {
 			return nil, err
 		}
-		tracked := s.state.Files[meta.RemotePath]
+		if isSymlink {
+			if header.Linkname != meta.Target {
+				return nil, fmt.Errorf("github tar seed symlink target mismatch for %s", rel)
+			}
+			if max := maxWritebackBytes(); max > 0 && int64(len(header.Linkname)) > max {
+				return nil, fmt.Errorf("github tar seed symlink %s target exceeds %d byte writeback limit", rel, max)
+			}
+			if err := validateSymlinkTarget(s.localRoot, localPath, header.Linkname); err != nil {
+				return nil, fmt.Errorf("github tar seed contains unsafe symlink %s: %w", rel, err)
+			}
+		}
+		tracked, trackedExists := s.state.Files[meta.RemotePath]
 		canWrite := s.canWritePath(meta.RemotePath)
 		if tracked.Dirty {
-			if err := s.applyLocalPermissions(localPath, canWrite); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
 			tracked.ReadOnly = !canWrite
-			s.state.Files[meta.RemotePath] = tracked
+			pending = append(pending, pendingPublish{
+				remotePath:    meta.RemotePath,
+				localPath:     localPath,
+				state:         tracked,
+				observedState: tracked,
+				observed:      trackedExists,
+				canWrite:      canWrite,
+				mode:          tracked.Mode,
+			})
 			remotePaths[meta.RemotePath] = struct{}{}
+			prog.touch()
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-			return nil, err
+		localBaseline := localBaselines[rel]
+		if !localBaseline.readable {
+			// A transient editor replacement, unsupported local type, or
+			// oversized local file is not evidence that the remote is invalid.
+			// Preserve this path and continue publishing unrelated entries.
+			s.recordGithubSourceArchiveSkipped(meta.RemotePath, "github source archive baseline snapshot", localBaseline.readErr)
+			remotePaths[meta.RemotePath] = struct{}{}
+			prog.touch()
+			continue
 		}
 		shouldWrite := true
-		if current, err := os.ReadFile(localPath); err == nil && hashBytes(current) == hash {
+		if isSymlink && localBaseline.existed && isSymlinkType(localBaseline.snapshot.Type) && localBaseline.snapshot.Target == header.Linkname {
+			shouldWrite = false
+		} else if !isSymlink && localBaseline.existed && localBaseline.snapshot.Type == remoteTypeFile && localBaseline.snapshot.Hash == hash {
 			shouldWrite = false
 		}
+		stagedPath := ""
 		if shouldWrite {
-			if err := writeFileAtomic(localPath, data, 0o644); err != nil {
+			stagedPath, err = safeLocalPath(stagingRoot, rel)
+			if err != nil {
 				return nil, err
 			}
-		}
-		if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
-			return nil, err
+			if err := ensureSecureParentDirectory(stagingRoot, stagedPath); err != nil {
+				return nil, err
+			}
+			var writeErr error
+			if isSymlink {
+				writeErr = writeSymlinkAtomicSecure(stagingRoot, stagedPath, header.Linkname)
+			} else {
+				// Staging is private and must remain readable by the publisher
+				// even when legacy metadata reports mode 0000. The authoritative
+				// mode is applied only to the final path after publication.
+				writeErr = writeFileAtomicSecure(stagingRoot, stagedPath, data, 0o600)
+			}
+			if writeErr != nil {
+				return nil, writeErr
+			}
 		}
 		contentType := detectContentType(localPath)
-		s.state.Files[meta.RemotePath] = trackedFile{
-			Revision:    meta.Revision,
-			ContentType: contentType,
-			Encoding:    meta.Encoding,
-			Hash:        hash,
-			Dirty:       false,
-			Denied:      false,
-			ReadOnly:    !canWrite,
-		}
+		pending = append(pending, pendingPublish{
+			remotePath:    meta.RemotePath,
+			localPath:     localPath,
+			stagedPath:    stagedPath,
+			localObserved: localBaseline.snapshot,
+			localExisted:  localBaseline.existed,
+			state: trackedFile{
+				Revision:    meta.Revision,
+				ContentType: contentType,
+				Encoding:    meta.Encoding,
+				Type:        meta.Type,
+				Target:      meta.Target,
+				Mode:        meta.Mode,
+				Hash:        hash,
+				Dirty:       false,
+				Denied:      false,
+				ReadOnly:    !canWrite,
+			},
+			observedState: tracked,
+			observed:      trackedExists,
+			canWrite:      canWrite,
+			mode:          meta.Mode,
+		})
 		remotePaths[meta.RemotePath] = struct{}{}
 		s.yieldFullPullStateLock()
 		prog.touch()
@@ -6852,7 +8148,79 @@ func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tre
 			return nil, fmt.Errorf("github tar seed missing tree file %s", rel)
 		}
 	}
+	// Nothing under the visible mount root changes until the complete archive
+	// has passed count/path/hash verification. Publish each staged entry with
+	// the existing secure atomic writer; a crash leaves only an ignored staging
+	// directory outside the mount, and the next bootstrap can restart cleanly.
+	for _, entry := range pending {
+		// Give watcher/outbox work a turn between each disk publication, then
+		// fence on both accepted writes and pending/failed local edits. The
+		// archive entry was staged against observedState; any newer tracked
+		// state owns the path even if its cloud write has not succeeded yet.
+		s.yieldFullPullStateLock()
+		current, currentExists := s.state.Files[entry.remotePath]
+		if s.fullPullPathTouchedByUpPath(entry.remotePath) ||
+			current.Dirty ||
+			currentExists != entry.observed ||
+			(currentExists && current != entry.observedState) {
+			// A local writeback may have landed after this entry was staged but
+			// before the full archive finished verification. Preserve that newer
+			// local state just as the streaming path does before staging.
+			if currentExists {
+				current.ReadOnly = !entry.canWrite
+				s.state.Files[entry.remotePath] = current
+				if err := s.applyLocalPermissionsForMode(entry.localPath, entry.canWrite, current.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return nil, err
+				}
+			}
+			prog.touch()
+			continue
+		}
+		localNow, localReadErr := s.readLocalSnapshot(entry.localPath, false)
+		localExistsNow := localReadErr == nil
+		if localReadErr != nil && !errors.Is(localReadErr, os.ErrNotExist) {
+			// Treat an unreadable final snapshot as a local concurrent change.
+			// Skipping one uncertain path must not discard the verified archive
+			// or prevent unrelated staged entries from being published.
+			s.recordGithubSourceArchiveSkipped(entry.remotePath, "github source archive final snapshot", localReadErr)
+			prog.touch()
+			continue
+		}
+		if localExistsNow != entry.localExisted ||
+			(localExistsNow && !sameLocalSnapshotIdentity(localNow, entry.localObserved)) {
+			// The watcher may still be inside its debounce window, so tracked
+			// state can look clean even though the destination changed after
+			// staging. Preserve the newer disk state and let the watcher own it.
+			prog.touch()
+			continue
+		}
+		if entry.stagedPath != "" {
+			if err := movePathAtomicSecure(stagingRoot, entry.stagedPath, s.localRoot, entry.localPath, localPermissionsForMode(entry.canWrite, entry.mode)); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := s.applyLocalPermissionsForMode(entry.localPath, entry.canWrite, entry.mode); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		}
+		s.state.Files[entry.remotePath] = entry.state
+		s.clearSkippedMaterialization(entry.remotePath)
+		prog.touch()
+	}
 	return remotePaths, nil
+}
+
+func (s *Syncer) recordGithubSourceArchiveSkipped(remotePath, operation string, err error) {
+	s.recordSkippedMaterialization(remotePath, operation, err)
+	s.state.Counters.PathMaterializationSkipped++
+	s.logf("warning: preserving local file %s because %s failed: %v; queued for retry", normalizeRemotePath(remotePath), operation, err)
+}
+
+func sameLocalSnapshotIdentity(left, right localSnapshot) bool {
+	return normalizeRemoteType(left.Type) == normalizeRemoteType(right.Type) &&
+		left.Target == right.Target &&
+		left.Mode == right.Mode &&
+		left.Hash == right.Hash
 }
 
 func exportSnapshotUnsupported(err error) bool {
@@ -6963,12 +8331,20 @@ func (s *Syncer) markBootstrapTotalUnavailable(runtimeRoot string) {
 }
 
 func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]struct{}, prog bootstrapProgress) (returnErr error) {
+	strictCompleteGithubSource := s.githubWorkingTree != nil && strings.EqualFold(strings.TrimSpace(s.state.GithubWorkingTreeSourceProfile), "complete-v1")
 	maxDirectories := s.bootstrapMaxDirectories
 	if maxDirectories <= 0 {
 		maxDirectories = defaultBootstrapMaxDirectories
 	}
 	metrics := fullTreeTraversalMetrics{startedAt: time.Now()}
 	expectedFiles := 0
+	strictFilesSeen := 0
+	if strictCompleteGithubSource {
+		if s.state.GithubWorkingTreeFilesExpected == nil || *s.state.GithubWorkingTreeFilesExpected < 0 {
+			return fmt.Errorf("complete-v1 source is missing a verified filesExpected count")
+		}
+		expectedFiles = *s.state.GithubWorkingTreeFilesExpected
+	}
 	defer func() {
 		s.logf(
 			"mount full-tree traversal summary remote_root=%q list_calls=%d entries_seen=%d files_seen=%d directories_seen=%d bytes_seen=%d runtime_entries_seen=%d runtime_subtrees_pruned=%d traversal_complete=%t traversal_failed=%t duration_ms=%d",
@@ -6986,6 +8362,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		)
 	}()
 	remotePaths := map[string]struct{}{}
+	var traversalAclMarkers []string
 	// Traverse in bounded-depth chunks. A depth=200 ListTree request makes the
 	// server enumerate every descendant before the client can reject reserved
 	// runtime paths. A small fixed depth sees a nested .relay directory before
@@ -7014,7 +8391,17 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 			// omit totalFiles). Keep it across retries and daemon restarts so an
 			// empty-tree failure cannot become successful on the next cycle.
 			// Fresh traversals must not inherit a historical bootstrap total.
-			expectedFiles = s.state.BootstrapFilesTotal
+			if !strictCompleteGithubSource {
+				expectedFiles = s.state.BootstrapFilesTotal
+			}
+			strictFilesSeen = s.state.BootstrapStrictFilesSeen
+			traversalAclMarkers = append(traversalAclMarkers, s.state.BootstrapAclMarkers...)
+			if strictCompleteGithubSource && strictFilesSeen == 0 && s.state.BootstrapFilesSynced > 0 {
+				// Older checkpoints predate the strict counter. Their synced
+				// count is a safe lower-bound compatibility signal; any denied
+				// or otherwise uncounted entry still fails closed below.
+				strictFilesSeen = s.state.BootstrapFilesSynced
+			}
 			s.logf("resuming bootstrap bounded-tree pull at %s from persisted cursor and page offset %d (%d directories pending, %d files already synced)", directories[0], pageOffset, len(directories), s.state.BootstrapFilesSynced)
 		}
 	} else if !s.state.BootstrapComplete && strings.TrimSpace(s.state.BootstrapCursor) != "" {
@@ -7110,7 +8497,11 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		if !pageLoaded || loadedDirectory != currentDirectory || loadedCursor != cursor {
 			var err error
 			s.runFullPullIO(func() {
-				page, err = s.client.ListTree(ctx, s.workspace, currentDirectory, fullTreeTraversalDepth, cursor)
+				err = fullPullReadGate.do(ctx, func() error {
+					var listErr error
+					page, listErr = s.client.ListTree(ctx, s.workspace, currentDirectory, fullTreeTraversalDepth, cursor)
+					return listErr
+				})
 			})
 			metrics.listCalls++
 			if err != nil {
@@ -7120,6 +8511,24 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 					cursor = ""
 					pageOffset = 0
 					pageLoaded = false
+					if strictCompleteGithubSource {
+						// The complete-v1 count is an exact traversal invariant. A
+						// rejected cursor makes it impossible to know how much of the
+						// current directory is already represented by the persisted
+						// global count, so restart the entire frontier and its counters.
+						// Replaying from the root is safe through the local-hash fast
+						// path and avoids double-counting the page prefix.
+						directories = []string{s.remoteRoot}
+						queuedDirectories = map[string]struct{}{s.remoteRoot: {}}
+						strictFilesSeen = 0
+						filesThisTraversal = 0
+						traversalAclMarkers = nil
+						s.state.BootstrapAclMarkers = nil
+						s.state.BootstrapStrictFilesSeen = 0
+						s.state.BootstrapFilesSynced = 0
+						s.state.BootstrapDirectoriesDiscovered = 1
+						s.state.BootstrapBlockedPath = ""
+					}
 					// Replaying the current directory and its local-hash fast path is
 					// idempotent. It is not safe to grant snapshot-delete authority to
 					// this recovery traversal because it began from a persisted frontier.
@@ -7155,7 +8564,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 					}
 				}
 			}
-			if currentDirectory == s.remoteRoot && !s.lazyRepos && !s.state.BootstrapFilesTotalUnavailable && page.TotalFiles > 0 {
+			if currentDirectory == s.remoteRoot && !strictCompleteGithubSource && !s.lazyRepos && !s.state.BootstrapFilesTotalUnavailable && page.TotalFiles > 0 {
 				expectedFiles = page.TotalFiles
 				// totalFiles is stable across server pagination and counts the full
 				// caller-visible subtree, not just this page. Persist it on the root
@@ -7194,7 +8603,15 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 			}
 		}
 		for i := entryStart; i < len(page.Entries); i++ {
-			if page.Entries[i].Type != "file" {
+			if !isMaterializableTreeEntryType(page.Entries[i].Type) {
+				if strictCompleteGithubSource && page.Entries[i].Type != "dir" {
+					return fmt.Errorf("complete-v1 github tree contains unsupported entry type %q at %s", page.Entries[i].Type, page.Entries[i].Path)
+				}
+				continue
+			}
+			if strictCompleteGithubSource &&
+				(page.Entries[i].Type == remoteTypeFile || page.Entries[i].Type == remoteTypeSymlink) &&
+				s.githubWorkingTreeRemotePathHasStaleHead(page.Entries[i].Path) {
 				continue
 			}
 			if remainingFileBudget >= 0 && fileEntriesThisChunk >= remainingFileBudget {
@@ -7209,15 +8626,24 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		}
 		pageComplete := entryEnd == len(page.Entries)
 		filesThisPage := 0
+		strictFilesThisChunk := 0
 		readJobs := make([]bootstrapReadJob, 0, entryEnd-entryStart)
 		for _, entry := range page.Entries[entryStart:entryEnd] {
 			remotePath := normalizeRemotePath(entry.Path)
 			metrics.entriesSeen++
 			switch entry.Type {
-			case "file":
+			case "file", "symlink":
 				metrics.filesSeen++
 				if entry.Size > 0 {
 					metrics.bytesSeen += entry.Size
+				}
+				// A live `.relayfile.acl` row inside the mounted subtree can
+				// legitimately filter the caller's view below the manifest's
+				// filesExpected count.
+				if path.Base(remotePath) == relayfile.DirectoryPermissionMarkerFile &&
+					len(traversalAclMarkers) < aclMarkerEvidenceLimit {
+					traversalAclMarkers = append(traversalAclMarkers, remotePath)
+					s.state.BootstrapAclMarkers = traversalAclMarkers
 				}
 			case "dir":
 				metrics.directoriesSeen++
@@ -7229,6 +8655,19 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 			}
 			if !isUnderRemoteRoot(s.remoteRoot, remotePath) {
 				continue
+			}
+			if strictCompleteGithubSource &&
+				(entry.Type == remoteTypeFile || entry.Type == remoteTypeSymlink) &&
+				s.githubWorkingTreeRemotePathHasStaleHead(remotePath) {
+				continue
+			}
+			// Live markers are not manifest entries — counting them would
+			// mask a missing snapshot file or force a false overcount.
+			if strictCompleteGithubSource &&
+				(entry.Type == remoteTypeFile || entry.Type == remoteTypeSymlink) &&
+				runtimeRoot == "" &&
+				path.Base(remotePath) != relayfile.DirectoryPermissionMarkerFile {
+				strictFilesThisChunk++
 			}
 			if runtimeRoot != "" {
 				if _, pruned := prunedRuntimeRoots[runtimeRoot]; !pruned {
@@ -7264,7 +8703,10 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				}
 				continue
 			}
-			if entry.Type != "file" {
+			if !isMaterializableTreeEntryType(entry.Type) {
+				if strictCompleteGithubSource {
+					return fmt.Errorf("complete-v1 github tree contains unsupported entry type %q at %s", entry.Type, entry.Path)
+				}
 				continue
 			}
 			if revisionAdvances(maxObservedRevision, entry.Revision) {
@@ -7312,6 +8754,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				Index:      len(readJobs),
 				RemotePath: remotePath,
 				Size:       entry.Size,
+				Entry:      entry,
 			})
 		}
 		var readErr error
@@ -7385,6 +8828,11 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 			}
 			break
 		}
+		strictFilesSeen += strictFilesThisChunk
+		if strictCompleteGithubSource {
+			s.state.BootstrapStrictFilesSeen = strictFilesSeen
+			s.state.BootstrapAclMarkers = traversalAclMarkers
+		}
 		pageOffset = entryEnd
 		filesThisTraversal += fileEntriesThisChunk
 		if !pageComplete {
@@ -7448,7 +8896,26 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 	// positive server total independently proves an empty listing is incomplete.
 	// A resumed final page may legitimately contain no files after earlier
 	// cycles mirrored the prefix, and pruned/lazy totals are not comparable.
-	if len(remotePaths) == 0 && (startedFromEmpty || s.state.BootstrapFilesSynced == 0) && !s.lazyRepos {
+	aclFilteredUndercount := false
+	if strictCompleteGithubSource && strictFilesSeen != expectedFiles {
+		countErr := fmt.Errorf("complete-v1 github tree verification failed: listed %d files, manifest expected %d", strictFilesSeen, expectedFiles)
+		if strictFilesSeen > expectedFiles {
+			return countErr
+		}
+		// An undercount is only legitimate when workspace ACL markers can hide
+		// part of the caller's view — every listed file was still verified
+		// against the snapshot above.
+		aclMayFilter, aclErr := s.workspaceAclMayFilterView(ctx, s.githubWorkingTree.ContentsRoot, traversalAclMarkers)
+		if aclErr != nil {
+			return fmt.Errorf("%w; acl marker probe failed: %v", countErr, aclErr)
+		}
+		if !aclMayFilter {
+			return countErr
+		}
+		aclFilteredUndercount = true
+		s.logf("complete-v1 github tree listed %d of %d manifest files; workspace ACL markers filter this caller's view", strictFilesSeen, expectedFiles)
+	}
+	if len(remotePaths) == 0 && (startedFromEmpty || s.state.BootstrapFilesSynced == 0) && !s.lazyRepos && !aclFilteredUndercount && !(strictCompleteGithubSource && expectedFiles == 0) {
 		if s.state.BootstrapFilesTotalUnavailable {
 			expectedFiles = 0
 		}
@@ -7522,6 +8989,7 @@ type bootstrapReadJob struct {
 	RemotePath     string
 	Size           int64
 	ForcePointRead bool
+	Entry          TreeEntry
 }
 
 type bootstrapReadResult struct {
@@ -7551,7 +9019,7 @@ func (s *Syncer) trySkipBootstrapRead(remotePath string, entry TreeEntry) (bool,
 		s.logf("skipping local hash probe for %s: %v", remotePath, err)
 		return false, nil
 	}
-	snapshot, err := readLocalSnapshot(localPath, false)
+	snapshot, err := s.readLocalSnapshot(localPath, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -7559,11 +9027,13 @@ func (s *Syncer) trySkipBootstrapRead(remotePath string, entry TreeEntry) (bool,
 		s.logf("local hash probe failed for %s (%s): %v", remotePath, localPath, err)
 		return false, nil
 	}
-	if snapshot.Hash != entry.ContentHash {
+	if snapshot.Hash != entry.ContentHash || normalizeRemoteType(snapshot.Type) != normalizeRemoteType(entry.Type) ||
+		(isSymlinkType(entry.Type) && snapshot.Target != entry.Target) ||
+		(entry.Mode != 0 && snapshot.Mode != entry.Mode) {
 		return false, nil
 	}
 	canWrite := s.canWritePath(remotePath)
-	if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
+	if err := s.applyLocalPermissionsForMode(localPath, canWrite, entry.Mode); err != nil {
 		if s.skipPathLocalMaterializationError(remotePath, "permission update", err) {
 			return true, nil
 		}
@@ -7572,6 +9042,9 @@ func (s *Syncer) trySkipBootstrapRead(remotePath string, entry TreeEntry) (bool,
 	s.state.Files[remotePath] = trackedFile{
 		Revision:          entry.Revision,
 		ContentType:       snapshot.ContentType,
+		Type:              normalizeRemoteType(entry.Type),
+		Target:            entry.Target,
+		Mode:              entry.Mode,
 		Hash:              snapshot.Hash,
 		Dirty:             false,
 		LocalRelativePath: tracked.LocalRelativePath,
@@ -7595,6 +9068,20 @@ func (s *Syncer) readBootstrapFiles(ctx context.Context, jobs []bootstrapReadJob
 	return results
 }
 
+// cachedBootstrapFile materializes a bootstrap job from the local
+// content-addressed store when the authorizing tree entry names a hash the
+// store already holds. The store holds bytes only; every piece of path
+// metadata comes from this mount's own tree entry.
+func (s *Syncer) cachedBootstrapFile(job bootstrapReadJob) (RemoteFile, bool) {
+	cached, ok := s.objectCache.get(job.Entry.ContentHash, job.Entry.Encoding)
+	if !ok {
+		return RemoteFile{}, false
+	}
+	cached.Path, cached.Revision = job.RemotePath, job.Entry.Revision
+	cached.Type, cached.Target, cached.Mode = job.Entry.Type, job.Entry.Target, job.Entry.Mode
+	return cached, true
+}
+
 // readBootstrapFilesEach dispatches bulk reads and oversized point reads in
 // index order. Oversized point reads are each passed as a singleton, so their
 // response body is released before the next oversized read begins. The
@@ -7602,6 +9089,22 @@ func (s *Syncer) readBootstrapFiles(ctx context.Context, jobs []bootstrapReadJob
 // complete; callers that need incremental oversized reads stay on the bulk
 // path above.
 func (s *Syncer) readBootstrapFilesEach(ctx context.Context, jobs []bootstrapReadJob, prog bootstrapProgress, handle func(bootstrapReadResult) error) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	remaining := make([]bootstrapReadJob, 0, len(jobs))
+	for _, job := range jobs {
+		cached, ok := s.cachedBootstrapFile(job)
+		if !ok {
+			remaining = append(remaining, job)
+			continue
+		}
+		prog.touch()
+		if err := handle(bootstrapReadResult{Index: job.Index, RemotePath: job.RemotePath, File: cached}); err != nil {
+			return err
+		}
+	}
+	jobs = remaining
 	if len(jobs) == 0 {
 		return nil
 	}
@@ -7630,7 +9133,12 @@ func (s *Syncer) readBootstrapFilesBulkEach(ctx context.Context, client bulkRead
 		for index, job := range batch {
 			paths[index] = job.RemotePath
 		}
-		response, err := client.ReadFilesBulk(ctx, s.workspace, paths)
+		var response BulkReadResponse
+		err := fullPullReadGate.do(ctx, func() error {
+			var readErr error
+			response, readErr = client.ReadFilesBulk(ctx, s.workspace, paths)
+			return readErr
+		})
 		if err != nil {
 			if isBulkReadUnsupported(err) {
 				unsupported = &bulkReadUnsupportedError{remaining: append([]bootstrapReadJob(nil), remaining...)}
@@ -7681,17 +9189,16 @@ func (s *Syncer) readBootstrapFilesBulkEach(ctx context.Context, client bulkRead
 				continue
 			}
 			prog.touch()
+			file := RemoteFile{
+				Path: result.Path, Type: result.Type, Target: result.Target, Mode: result.Mode,
+				Revision: result.Revision, ContentType: result.ContentType, Content: result.Content,
+				Encoding: result.Encoding, ContentHash: result.ContentHash,
+			}
+			s.objectCache.put(file)
 			if callbackErr := handle(bootstrapReadResult{
 				Index:      job.Index,
 				RemotePath: job.RemotePath,
-				File: RemoteFile{
-					Path:        result.Path,
-					Revision:    result.Revision,
-					ContentType: result.ContentType,
-					Content:     result.Content,
-					Encoding:    result.Encoding,
-					ContentHash: result.ContentHash,
-				},
+				File:       file,
 			}); callbackErr != nil {
 				return callbackErr
 			}
@@ -7852,8 +9359,19 @@ func (s *Syncer) readBootstrapFilesIndividuallyBatchEach(ctx context.Context, jo
 		go func() {
 			defer wg.Done()
 			for job := range jobCh {
-				file, err := s.client.ReadFile(readCtx, s.workspace, job.RemotePath)
+				if cached, ok := s.cachedBootstrapFile(job); ok {
+					prog.touch()
+					resultCh <- bootstrapReadResult{Index: job.Index, RemotePath: job.RemotePath, File: cached}
+					continue
+				}
+				var file RemoteFile
+				err := fullPullReadGate.do(readCtx, func() error {
+					var readErr error
+					file, readErr = s.client.ReadFile(readCtx, s.workspace, job.RemotePath)
+					return readErr
+				})
 				if err == nil {
+					s.objectCache.put(file)
 					prog.touch()
 				}
 				resultCh <- bootstrapReadResult{
@@ -7891,8 +9409,8 @@ func bootstrapReadWorkers() int {
 	if err != nil || v <= 0 {
 		return defaultBootstrapReadWorkers
 	}
-	if v > 64 {
-		return 64
+	if v > 4 {
+		return 4
 	}
 	return v
 }
@@ -7908,6 +9426,8 @@ func (s *Syncer) markBootstrapComplete() {
 	s.state.BootstrapPageOffset = 0
 	s.state.BootstrapStartedAt = ""
 	s.state.BootstrapFilesSynced = 0
+	s.state.BootstrapStrictFilesSeen = 0
+	s.state.BootstrapAclMarkers = nil
 	s.state.BootstrapFilesTotal = 0
 	s.state.BootstrapFilesTotalUnavailable = false
 	s.state.BootstrapStallCycles = 0
@@ -8086,15 +9606,14 @@ func (s *Syncer) recordCloudSuccess() {
 	s.circuit.RecordSuccess()
 }
 
-// defaultMaxWritebackBytes caps the size of a local file eligible for
-// writeback. The clobber incident involved an ~11MB file renamed over the
-// mount root; 8MB is a generous text/document ceiling that keeps such
-// pathological payloads out of the sync pipeline by default.
-const defaultMaxWritebackBytes int64 = 8 << 20
+// defaultMaxWritebackBytes caps the decoded size of a local file eligible for
+// writeback. The live repository contract supports binaries through 64 MiB;
+// request chunking below accounts for base64/JSON expansion on the wire.
+const defaultMaxWritebackBytes int64 = 64 << 20
 
 // defaultMaxWritebackBatchBytes caps the serialized /fs/bulk request body.
-// The cloud rejects requests above roughly 10 MiB; 8 MiB leaves room for
-// transport and schema overhead while still batching normal writebacks.
+// Keep ordinary batches below the Cloud Worker 10 MiB JSON body limit.
+// Individual large files use raw streaming rather than base64 JSON.
 const defaultMaxWritebackBatchBytes int64 = 8 << 20
 
 // maxWritebackBytes returns the writeback body size cap in bytes.
@@ -8901,8 +10420,8 @@ func incrementalReadWorkers() int {
 	if err != nil || workers <= 0 {
 		return defaultIncrementalReadWorkers
 	}
-	if workers > 64 {
-		return 64
+	if workers > 4 {
+		return 4
 	}
 	return workers
 }
@@ -8950,7 +10469,7 @@ func (s *Syncer) trySkipIncrementalRead(remotePath string, event FilesystemEvent
 		s.logf("skipping local hash probe for %s: %v", remotePath, err)
 		return false, nil
 	}
-	snapshot, err := readLocalSnapshot(localPath, false)
+	snapshot, err := s.readLocalSnapshot(localPath, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -8962,7 +10481,20 @@ func (s *Syncer) trySkipIncrementalRead(remotePath string, event FilesystemEvent
 		return false, nil
 	}
 	canWrite := s.canWritePath(remotePath)
-	if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
+	desiredType := normalizeRemoteType(tracked.Type)
+	desiredTarget := tracked.Target
+	desiredMode := tracked.Mode
+	if event.TypeMetadata != nil {
+		desiredType = normalizeRemoteType(event.TypeMetadata.Type)
+		desiredTarget = event.TypeMetadata.Target
+		desiredMode = event.TypeMetadata.Mode
+	}
+	if normalizeRemoteType(snapshot.Type) != desiredType ||
+		(isSymlinkType(desiredType) && snapshot.Target != desiredTarget) ||
+		(desiredMode != 0 && snapshot.Mode != desiredMode) {
+		return false, nil
+	}
+	if err := s.applyLocalPermissionsForMode(localPath, canWrite, desiredMode); err != nil {
 		return false, err
 	}
 	revision := strings.TrimSpace(event.Revision)
@@ -8972,6 +10504,9 @@ func (s *Syncer) trySkipIncrementalRead(remotePath string, event FilesystemEvent
 	s.state.Files[remotePath] = trackedFile{
 		Revision:          revision,
 		ContentType:       snapshot.ContentType,
+		Type:              desiredType,
+		Target:            desiredTarget,
+		Mode:              desiredMode,
 		Hash:              snapshot.Hash,
 		Dirty:             false,
 		LocalRelativePath: tracked.LocalRelativePath,
@@ -9155,13 +10690,29 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 	if err != nil {
 		return nil
 	}
+	if err := ensureNoSymlinkParents(s.localRoot, localPath); err != nil {
+		return fmt.Errorf("refusing materialization under symlinked parent: %w", err)
+	}
 	if s.excludeInfrastructureLocalPath(localPath, remotePath, conflicted) {
 		return nil
 	}
-	remoteBytes, err := decodeRemoteFileContent(file)
-	if err != nil {
-		return err
+	file.Type = normalizeRemoteType(file.Type)
+	var remoteBytes []byte
+	if file.Type == remoteTypeSymlink {
+		if err := validateSymlinkTarget(s.localRoot, localPath, file.Target); err != nil {
+			return fmt.Errorf("refusing remote symlink %s: %w", remotePath, err)
+		}
+	} else {
+		var decodeErr error
+		remoteBytes, decodeErr = decodeRemoteFileContent(file)
+		if decodeErr != nil {
+			return decodeErr
+		}
 	}
+	if file.Type == remoteTypeSymlink {
+		remoteBytes = []byte(file.Target)
+	}
+	remoteHash := hashBytes(remoteBytes)
 	tracked, trackedExists := s.state.Files[remotePath]
 	canWrite := s.canWritePath(remotePath)
 	tracked.ReadOnly = !canWrite
@@ -9187,7 +10738,7 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 			s.logf("skipping remote file %s: %v", remotePath, err)
 			return nil
 		}
-		if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
+		if err := s.applyLocalPermissionsForMode(localPath, canWrite, tracked.Mode); err != nil {
 			if s.skipPathLocalMaterializationError(remotePath, "permission update", err) {
 				return nil
 			}
@@ -9208,7 +10759,7 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 	// Virtual <provider>/.layout.md manifests are registered from snapshots by
 	// materializeProviderLayouts; remote-supplied .layout.md payloads still
 	// pass through to disk unchanged.
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
 		if isRemotePathCollision(err) {
 			s.quarantineRemotePath(remotePath, "cannot create parent directory", err)
 			return nil
@@ -9218,10 +10769,15 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 		}
 		return err
 	}
-	remoteHash := hashBytes(remoteBytes)
 	shouldWrite := true
-	if current, err := os.ReadFile(localPath); err == nil {
-		localHash := hashBytes(current)
+	if file.Type == remoteTypeSymlink {
+		currentTarget, readlinkErr := readLocalSymlinkNoFollow(s.localRoot, localPath, maxWritebackBytes())
+		if readlinkErr == nil && normalizeRemoteType(tracked.Type) == remoteTypeSymlink && currentTarget == file.Target && tracked.Mode == file.Mode {
+			shouldWrite = false
+		}
+	} else if currentSnapshot, readErr := s.readLocalSnapshot(localPath, true); readErr == nil && currentSnapshot.Type == remoteTypeFile {
+		current := currentSnapshot.RawContent
+		localHash := currentSnapshot.Hash
 		if localHash == remoteHash {
 			shouldWrite = false
 		} else {
@@ -9263,20 +10819,53 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 				s.logf("conflict at %s before remote apply; debounced local edit saved at %s", remotePath, artifactPath)
 			}
 		}
-	}
-	if shouldWrite {
-		if err := writeFileAtomic(localPath, remoteBytes, 0o644); err != nil {
-			if isRemotePathCollision(err) {
-				s.quarantineRemotePath(remotePath, "cannot write file (target is a directory)", err)
+	} else if readErr != nil && errors.Is(readErr, errLocalSnapshotTooLarge) {
+		// A bounded local read must never turn an oversized local edit into a
+		// remote overwrite during pull. Preserve it as dirty; the scan phase
+		// will mark it writeback-skipped and surface the size cap.
+		tracked.Dirty = true
+		s.state.Files[remotePath] = tracked
+		s.logf("preserving oversized local file %s during remote apply: %v", remotePath, readErr)
+		return nil
+	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		// A failed read of an existing local file is not evidence that it is
+		// safe to replace. Preserve it and retry once the path is readable.
+		// Directories are the deliberate exception: the secure atomic writer
+		// below rejects that type collision and records it in quarantine.
+		info, statErr := os.Lstat(localPath)
+		if statErr == nil && !info.IsDir() {
+			return fmt.Errorf("read existing local path before remote apply: %w", readErr)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			if isRemotePathCollision(statErr) {
+				s.quarantineRemotePath(remotePath, "local read preflight path collision", statErr)
 				return nil
 			}
-			if s.skipPathLocalMaterializationError(remotePath, "atomic write", err) {
+			if s.skipPathLocalMaterializationError(remotePath, "local read preflight", statErr) {
 				return nil
 			}
-			return err
+			return fmt.Errorf("inspect unreadable local path before remote apply: %w", statErr)
 		}
 	}
-	if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
+	if shouldWrite {
+		var writeErr error
+		if file.Type == remoteTypeSymlink {
+			writeErr = writeSymlinkAtomicSecure(s.localRoot, localPath, file.Target)
+		} else {
+			writeErr = writeFileAtomicSecure(s.localRoot, localPath, remoteBytes, 0o644)
+		}
+		if writeErr != nil {
+			if isRemotePathCollision(writeErr) {
+				s.quarantineRemotePath(remotePath, "cannot materialize remote entry (path collision)", writeErr)
+				return nil
+			}
+			if s.skipPathLocalMaterializationError(remotePath, "atomic materialization", writeErr) {
+				return nil
+			}
+			return writeErr
+		}
+	}
+	if err := s.applyLocalPermissionsForMode(localPath, canWrite, file.Mode); err != nil {
 		if s.skipPathLocalMaterializationError(remotePath, "permission update", err) {
 			return nil
 		}
@@ -9291,6 +10880,9 @@ func (s *Syncer) applyRemoteFile(remotePath string, file RemoteFile, conflicted 
 		Revision:          file.Revision,
 		ContentType:       contentType,
 		Encoding:          normalizeEncoding(file.Encoding),
+		Type:              file.Type,
+		Target:            file.Target,
+		Mode:              file.Mode,
 		Hash:              remoteHash,
 		Dirty:             false,
 		LocalRelativePath: tracked.LocalRelativePath,
@@ -9355,10 +10947,31 @@ func (s *Syncer) isActiveMountRuntimeLocalPath(localPath string) bool {
 }
 
 func (s *Syncer) applyLocalPermissions(localPath string, canWrite bool) error {
-	if canWrite {
-		return os.Chmod(localPath, 0o644)
+	return s.applyLocalPermissionsForMode(localPath, canWrite, 0)
+}
+
+func (s *Syncer) applyLocalPermissionsForMode(localPath string, canWrite bool, remoteMode uint32) error {
+	info, err := os.Lstat(localPath)
+	if err != nil {
+		return err
 	}
-	return os.Chmod(localPath, 0o444)
+	if info.Mode()&os.ModeSymlink != 0 {
+		// chmod follows links on Unix. Never apply mount permissions through a
+		// symlink, even when a remote event races a local type replacement.
+		return nil
+	}
+	return os.Chmod(localPath, localPermissionsForMode(canWrite, remoteMode))
+}
+
+func localPermissionsForMode(canWrite bool, remoteMode uint32) os.FileMode {
+	mode := os.FileMode(remoteMode & 0o7777)
+	if mode.Perm() == 0 {
+		mode = 0o644
+	}
+	if !canWrite {
+		mode &^= 0o222
+	}
+	return mode.Perm()
 }
 
 // enforceSyncModePermissionsOnTransition applies the current scope-derived
@@ -9403,12 +11016,15 @@ func (s *Syncer) enforceSyncModePermissionsOnTransition() error {
 			s.logf("skipping non-regular tracked path %s during %s->%s transition", remotePath, previousMode, currentMode)
 			continue
 		}
-		desiredMode := os.FileMode(0o444)
-		if canWrite {
+		desiredMode := os.FileMode(tracked.Mode & 0o7777)
+		if desiredMode.Perm() == 0 {
 			desiredMode = 0o644
 		}
+		if !canWrite {
+			desiredMode &^= 0o222
+		}
 		if info.Mode().Perm() != desiredMode {
-			if err := s.applyLocalPermissions(localPath, canWrite); err != nil {
+			if err := s.applyLocalPermissionsForMode(localPath, canWrite, tracked.Mode); err != nil {
 				return fmt.Errorf("apply permissions to tracked path %s during %s->%s transition: %w", remotePath, previousMode, currentMode, err)
 			}
 			changed++
@@ -9534,9 +11150,14 @@ func (s *Syncer) applyRemoteDelete(remotePath string, conflicted map[string]stru
 		delete(s.state.Files, remotePath)
 		return nil
 	}
-	currentBytes, readErr := os.ReadFile(localPath)
-	if readErr == nil && hashBytes(currentBytes) == tracked.Hash {
-		_ = os.Remove(localPath)
+	if snapshot, snapshotErr := s.readLocalSnapshot(localPath, true); snapshotErr == nil {
+		matches := snapshot.Hash == tracked.Hash && normalizeRemoteType(snapshot.Type) == normalizeRemoteType(tracked.Type)
+		if matches && isSymlinkType(tracked.Type) {
+			matches = snapshot.Target == tracked.Target
+		}
+		if matches {
+			_ = removeLocalNoFollow(s.localRoot, localPath)
+		}
 	}
 	delete(s.state.Files, remotePath)
 	return nil
@@ -9555,9 +11176,12 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 	if !s.recoverStartupDrift && s.localWatcherActive && !s.pollLocalChanges {
 		return conflicted, nil
 	}
-	localFiles, err := s.scanLocalFiles()
+	localFiles, capturedContent, err := s.scanLocalFilesCapturing(true)
 	if err != nil {
 		return nil, err
+	}
+	if s.retainPushLocalScan {
+		s.lastPushLocalScan = localFiles
 	}
 
 	localRemotePaths := make([]string, 0, len(localFiles))
@@ -9588,7 +11212,7 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 			exists &&
 			canWrite &&
 			!tracked.Dirty &&
-			tracked.Hash != snapshot.Hash {
+			!localSnapshotMatchesTracked(snapshot, tracked) {
 			// A fresh process cannot have observed edits made while the daemon
 			// was stopped. A watcherless process must likewise infer edits from
 			// the hash scan it already performs. In watcher mode, later passes
@@ -9605,7 +11229,7 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 				s.logf("skipping denied-file removal for %s: %v", remotePath, err)
 				continue
 			}
-			if err := os.Remove(localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := removeLocalNoFollow(s.localRoot, localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 			tracked.Dirty = false
@@ -9614,21 +11238,15 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 		}
 		if exists && tracked.ReadOnly {
 			// Check if agent modified the readonly file (e.g. via chmod bypass)
-			if snapshot.Hash != tracked.Hash {
-				// Revert to server content
-				remoteFile, readErr := s.client.ReadFile(ctx, s.workspace, remotePath)
-				if readErr == nil {
-					remoteBytes, decodeErr := decodeRemoteFileContent(remoteFile)
-					if decodeErr == nil && os.WriteFile(localPath, remoteBytes, 0o444) == nil {
-						tracked.Hash = hashBytes(remoteBytes)
-						tracked.Revision = remoteFile.Revision
-						tracked.Encoding = normalizeEncoding(remoteFile.Encoding)
-						s.logDenial("WRITE_REVERTED", remotePath, "file is read-only; content reverted to server version")
-						s.logf("write denied, reverted: %s", remotePath)
-					}
+			if !localSnapshotMatchesReadonlyTracked(snapshot, tracked) {
+				// Revert through the directory-FD anchored writer. A read-only
+				// tracked path may have been replaced by a symlink, so a direct
+				// os.WriteFile would follow it outside the mount root.
+				if err := s.revertReadonlyFile(ctx, remotePath, localPath, tracked, snapshot.ContentType); err != nil {
+					return nil, err
 				}
 			}
-			if err := s.applyLocalPermissions(localPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := s.applyLocalPermissionsForMode(localPath, false, tracked.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 			// A read-only file is never writeback-eligible regardless of how
@@ -9639,14 +11257,14 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 			continue
 		}
 		if exists && !canWrite {
-			if err := s.applyLocalPermissions(localPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := s.applyLocalPermissionsForMode(localPath, false, tracked.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 			tracked.Dirty = false
 			s.state.Files[remotePath] = tracked
 			continue
 		}
-		if exists && tracked.Hash == snapshot.Hash && !tracked.Dirty {
+		if exists && !tracked.Dirty && localSnapshotMatchesTracked(snapshot, tracked) {
 			// This is pushLocal's own confirmed-clean short-circuit — it
 			// returns before ever calling preparePendingBulkWrite, so it is
 			// the only place the default poll-mode scan proves an eligible text
@@ -9698,11 +11316,23 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 			s.state.Files[remotePath] = tracked
 			continue
 		}
-		fullSnapshot, err := readLocalSnapshot(localPath, true)
-		if err != nil {
-			return nil, err
+		if captured, ok := capturedContent[remotePath]; ok && !exists && captured.fresh(localPath) {
+			// The scan already read this untracked file whole and it is
+			// provably unchanged since (same inode, size and mtime as before
+			// that read). Release the map's reference so content is retained
+			// only as long as the pending batch needs it.
+			delete(capturedContent, remotePath)
+			snapshot = captured.snapshot
+		} else {
+			// Not captured, or the file changed after the scan read it: read
+			// the current bytes, exactly as before content capture existed.
+			delete(capturedContent, remotePath)
+			fullSnapshot, err := s.readLocalSnapshot(localPath, true)
+			if err != nil {
+				return nil, err
+			}
+			snapshot = fullSnapshot
 		}
-		snapshot = fullSnapshot
 		pendingWrite, err := s.preparePendingBulkWrite(ctx, remotePath, localPath, snapshot, tracked, exists)
 		if err != nil {
 			return nil, err
@@ -9802,7 +11432,7 @@ func (s *Syncer) markReadDenied(remotePath string) error {
 		return nil
 	}
 	s.logDenial("READ_DENIED", remotePath, "agent does not have read permission; file removed")
-	if err := os.Remove(localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeLocalNoFollow(s.localRoot, localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -9824,11 +11454,65 @@ func (s *Syncer) applyWriteDenied(ctx context.Context, remotePath, localPath str
 }
 
 func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
+	results, _, err := s.scanLocalFilesCapturing(false)
+	return results, err
+}
+
+// capturedLocalFile is a full snapshot read during pushLocal's scan plus the
+// Lstat taken immediately before that read.
+type capturedLocalFile struct {
+	snapshot localSnapshot
+	info     os.FileInfo
+}
+
+// fresh reports whether localPath is still the same regular file, with the
+// same size and modification time, that was observed before the captured
+// read. Any write that began during or after the read moves mtime past the
+// pre-read stat, so a match proves the captured bytes are still current.
+func (c capturedLocalFile) fresh(localPath string) bool {
+	if c.info == nil {
+		return false
+	}
+	current, err := os.Lstat(localPath)
+	if err != nil || !current.Mode().IsRegular() {
+		return false
+	}
+	return os.SameFile(c.info, current) &&
+		current.Size() == c.info.Size() &&
+		current.ModTime().Equal(c.info.ModTime()) &&
+		current.Mode() == c.info.Mode()
+}
+
+const (
+	// localScanCaptureMaxFileBytes bounds which untracked files pushLocal's
+	// scan keeps in memory instead of hashing and then re-reading them.
+	localScanCaptureMaxFileBytes int64 = 1 << 20
+	// localScanCaptureBudgetBytes bounds the total raw bytes captured by one
+	// scan. Beyond it the scan falls back to hash-only reads, so a huge
+	// untracked tree costs no more memory than before.
+	localScanCaptureBudgetBytes int64 = 64 << 20
+)
+
+// scanLocalFilesCapturing is scanLocalFiles that, when captureUntracked is
+// set, reads small untracked regular files whole during the walk and returns
+// those full snapshots in captured (keyed by remote path), together with the
+// file's pre-read Lstat. pushLocal must read every untracked file in full
+// anyway; capturing it here turns the hash-then-reread double read into one
+// read. The scan map keeps its usual hash-only shape, derived from the very
+// same read, so the hash and the captured content always agree. Consumers
+// must check capturedLocalFile.fresh before using the content; a file that
+// changed after the scan read it is re-read, so the latest bytes are pushed.
+func (s *Syncer) scanLocalFilesCapturing(captureUntracked bool) (map[string]localSnapshot, map[string]capturedLocalFile, error) {
 	results := map[string]localSnapshot{}
+	var captured map[string]capturedLocalFile
+	captureBudget := localScanCaptureBudgetBytes
+	if captureUntracked && !s.lowMemory {
+		captured = map[string]capturedLocalFile{}
+	}
 	githubPathIndex := s.githubWorkingTreePathIndex()
 	statePathAbs, err := filepath.Abs(s.stateFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = filepath.WalkDir(s.localRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -9872,9 +11556,36 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 		if err == nil && absPath == statePathAbs {
 			return nil
 		}
-		info, err := d.Info()
+		// DirEntry.Info may follow a symlink on some platforms. Lstat is
+		// mandatory here: a local link must be uploaded as a link target and
+		// must never cause the scanner to read outside the mount root.
+		info, err := os.Lstat(path)
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			remotePath, err := s.localPathToRemotePath(path, githubPathIndex)
+			if err != nil {
+				return nil
+			}
+			if relativeErr == nil && isEphemeralAtomicSaveRelativePath(relativePath) {
+				if _, tracked := s.state.Files[remotePath]; !tracked {
+					return nil
+				}
+			}
+			snapshot, readErr := s.readLocalSnapshot(path, true)
+			if readErr != nil {
+				if errors.Is(readErr, os.ErrNotExist) {
+					return nil
+				}
+				return readErr
+			}
+			if s.shouldSkipLazyUntrackedPush(remotePath) {
+				snapshot.SkipWriteback = true
+				s.logLazyUntrackedPushSkipped(remotePath)
+			}
+			results[remotePath] = snapshot
+			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return nil
@@ -9900,24 +11611,29 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 				s.logf("skipping oversized local file %s (%d bytes > %d byte writeback cap); not enqueued", path, info.Size(), max)
 				s.oversizedLogged[logKey] = struct{}{}
 			}
-			var snapshot localSnapshot
-			s.runReservedSyncIO(func() {
-				snapshot, err = s.readLocalSnapshot(path, false)
-			})
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
+			// The size check above already proves this path cannot be written.
+			// Keep the scan bounded: do not hash the entire oversized file just
+			// to produce a snapshot that will be skipped.
+			snapshot := localSnapshot{
+				ContentType: detectContentType(path),
+				Type:        remoteTypeFile,
+				Mode:        uint32(info.Mode().Perm()),
+				LocalPath:   path,
 			}
 			snapshot.SkipWriteback = true
 			results[remotePath] = snapshot
 			s.state.Counters.SkippedOversizeWriteback++
 			return nil
 		}
+		skipLazyUntracked := s.shouldSkipLazyUntrackedPush(remotePath)
+		capture := false
+		if captured != nil && !skipLazyUntracked && info.Size() <= localScanCaptureMaxFileBytes && info.Size() <= captureBudget {
+			_, tracked := s.state.Files[remotePath]
+			capture = !tracked
+		}
 		var snapshot localSnapshot
 		s.runReservedSyncIO(func() {
-			snapshot, err = s.readLocalSnapshot(path, false)
+			snapshot, err = s.readLocalSnapshot(path, capture)
 		})
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -9925,7 +11641,18 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 			}
 			return err
 		}
-		if s.shouldSkipLazyUntrackedPush(remotePath) {
+		if capture && !isSymlinkType(snapshot.Type) {
+			captureBudget -= int64(len(snapshot.RawContent))
+			captured[remotePath] = capturedLocalFile{snapshot: snapshot, info: info}
+			snapshot = localSnapshot{
+				ContentType: snapshot.ContentType,
+				Type:        snapshot.Type,
+				Mode:        snapshot.Mode,
+				Hash:        snapshot.Hash,
+				LocalPath:   snapshot.LocalPath,
+			}
+		}
+		if skipLazyUntracked {
 			// Only flag the snapshot here; do NOT increment
 			// Counters.SkippedLazyUntrackedPush in this function.
 			// scanLocalFiles also runs from savePublicState (status-display
@@ -9941,9 +11668,9 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return results, nil
+	return results, captured, nil
 }
 
 // githubAdapterCreateCommandPathPatterns enumerate the GitHub Relayfile
@@ -10376,6 +12103,43 @@ func (s *Syncer) savePublicStateWithLocalScan(scanLocal bool) error {
 			return err
 		}
 	}
+	return s.savePublicStateWithLocalFiles(currentFiles, scanLocal)
+}
+
+// dropVanishedPushScanEntries removes, from a scan taken before a flush, the
+// paths whose local files no longer exist. Only entries the public state
+// would publish from the scan itself are checked — untracked paths (listed as
+// writeback-pending/skipped) and tracked DeletePending paths — so after a
+// successful drain this is a handful of Lstats, not a tree walk.
+func (s *Syncer) dropVanishedPushScanEntries(scan map[string]localSnapshot) map[string]localSnapshot {
+	for remotePath, snapshot := range scan {
+		if tracked, ok := s.state.Files[remotePath]; ok && !tracked.DeletePending {
+			continue
+		}
+		localPath := snapshot.LocalPath
+		if strings.TrimSpace(localPath) == "" {
+			var err error
+			if localPath, err = s.remoteToLocalPath(remotePath); err != nil {
+				continue
+			}
+		}
+		if _, err := os.Lstat(localPath); errors.Is(err, os.ErrNotExist) {
+			delete(scan, remotePath)
+		}
+	}
+	return scan
+}
+
+// saveStateWithLocalFiles is saveState with a caller-supplied local scan
+// (the hash-only map scanLocalFiles returns) instead of a fresh tree walk.
+func (s *Syncer) saveStateWithLocalFiles(currentFiles map[string]localSnapshot) error {
+	if err := s.savePrivateState(); err != nil {
+		return err
+	}
+	return s.savePublicStateWithLocalFiles(currentFiles, !s.lowMemory)
+}
+
+func (s *Syncer) savePublicStateWithLocalFiles(currentFiles map[string]localSnapshot, scanLocal bool) error {
 	conflictsByPath, pendingConflicts, err := s.listConflictArtifacts()
 	if err != nil {
 		return err
@@ -10751,14 +12515,20 @@ func (s *Syncer) refreshShadowContentFromDisk(remotePath, revision, localPath st
 		content []byte
 		err     error
 		cached  bool
+		regular bool
 	)
 	s.runReservedSyncIO(func() {
 		_, cached = s.readShadowContent(remotePath, revision)
 		if !cached {
-			content, err = os.ReadFile(localPath)
+			var snapshot localSnapshot
+			snapshot, err = s.readLocalSnapshot(localPath, true)
+			if err == nil && snapshot.Type == remoteTypeFile {
+				content = snapshot.RawContent
+				regular = true
+			}
 		}
 	})
-	if cached || err != nil {
+	if cached || err != nil || !regular {
 		return
 	}
 	// A live event may have advanced this path while the disk read ran without
@@ -10862,6 +12632,10 @@ func sanitizeRevision(value string) string {
 }
 
 func newLocalSnapshot(path string, data []byte) localSnapshot {
+	return newLocalSnapshotWithMode(path, data, 0o644)
+}
+
+func newLocalSnapshotWithMode(path string, data []byte, mode uint32) localSnapshot {
 	contentType := detectContentType(path)
 	encoding := ""
 	wireContent := string(data)
@@ -10874,30 +12648,103 @@ func newLocalSnapshot(path string, data []byte) localSnapshot {
 		WireContent: wireContent,
 		ContentType: contentType,
 		Encoding:    encoding,
+		Type:        remoteTypeFile,
+		Mode:        mode & 0o7777,
 		Hash:        hashBytes(data),
 		LocalPath:   path,
 	}
 }
 
 func readLocalSnapshot(path string, includeContent bool) (localSnapshot, error) {
-	if includeContent {
-		data, err := os.ReadFile(path)
+	return readLocalSnapshotLimitedUnderRoot("", path, includeContent, maxWritebackBytes())
+}
+
+var errLocalSnapshotTooLarge = errors.New("local file exceeds the writeback size limit")
+
+func readLocalSnapshotLimited(path string, includeContent bool, maxBytes int64) (localSnapshot, error) {
+	return readLocalSnapshotLimitedUnderRoot("", path, includeContent, maxBytes)
+}
+
+func readLocalSnapshotLimitedUnderRoot(localRoot, path string, includeContent bool, maxBytes int64) (localSnapshot, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return localSnapshot{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := readLocalSymlinkNoFollow(localRoot, path, maxBytes)
 		if err != nil {
 			return localSnapshot{}, err
 		}
-		return newLocalSnapshot(path, data), nil
+		if maxBytes > 0 && int64(len(target)) > maxBytes {
+			return localSnapshot{}, fmt.Errorf("%w: %s symlink target is %d bytes (limit %d)", errLocalSnapshotTooLarge, path, len(target), maxBytes)
+		}
+		return localSnapshot{
+			RawContent:  []byte(target),
+			WireContent: target,
+			ContentType: "application/x-symlink",
+			Encoding:    "utf-8",
+			Type:        remoteTypeSymlink,
+			Target:      target,
+			Mode:        0o777,
+			Hash:        hashBytes([]byte(target)),
+			LocalPath:   path,
+		}, nil
 	}
-	f, err := os.Open(path)
+	if !info.Mode().IsRegular() {
+		return localSnapshot{}, fmt.Errorf("unsupported local file type at %s: %s", path, info.Mode().String())
+	}
+	if includeContent {
+		f, err := openLocalRegularNoFollow(localRoot, path)
+		if err != nil {
+			return localSnapshot{}, err
+		}
+		openedInfo, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return localSnapshot{}, statErr
+		}
+		var reader io.Reader = f
+		if maxBytes > 0 {
+			reader = io.LimitReader(f, maxBytes+1)
+		}
+		data, readErr := io.ReadAll(reader)
+		closeErr := f.Close()
+		if readErr != nil {
+			return localSnapshot{}, readErr
+		}
+		if closeErr != nil {
+			return localSnapshot{}, closeErr
+		}
+		if maxBytes > 0 && int64(len(data)) > maxBytes {
+			return localSnapshot{}, fmt.Errorf("%w: %s is %d bytes (limit %d)", errLocalSnapshotTooLarge, path, len(data), maxBytes)
+		}
+		return newLocalSnapshotWithMode(path, data, uint32(openedInfo.Mode().Perm())), nil
+	}
+	f, err := openLocalRegularNoFollow(localRoot, path)
 	if err != nil {
 		return localSnapshot{}, err
 	}
 	defer f.Close()
+	openedInfo, statErr := f.Stat()
+	if statErr != nil {
+		return localSnapshot{}, statErr
+	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	var reader io.Reader = f
+	if maxBytes > 0 {
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	n, err := io.Copy(h, reader)
+	if err != nil {
 		return localSnapshot{}, err
+	}
+	if maxBytes > 0 && n > maxBytes {
+		return localSnapshot{}, fmt.Errorf("%w: %s is larger than %d bytes", errLocalSnapshotTooLarge, path, maxBytes)
 	}
 	return localSnapshot{
 		ContentType: detectContentType(path),
+		Type:        remoteTypeFile,
+		Mode:        uint32(openedInfo.Mode().Perm()),
 		Hash:        hex.EncodeToString(h.Sum(nil)),
 		LocalPath:   path,
 	}, nil
@@ -10907,7 +12754,46 @@ func shouldEncodeLocalContentAsBase64(data []byte, contentType string) bool {
 	if !utf8.Valid(data) || !isTextLikeContentType(contentType) {
 		return true
 	}
-	return containsNonTextControlBytes(data)
+	if containsNonTextControlBytes(data) {
+		return true
+	}
+	// JSON's HTML-safe encoder expands '<', '>', and '&' to six-byte
+	// escapes. A 64 MiB otherwise-valid text file can therefore exceed the
+	// 96 MiB request budget even though base64 would fit. Estimate the escaped
+	// string size without allocating a second copy and choose base64 whenever
+	// the raw representation would overflow the wire cap.
+	maxWire := int64(96 << 20)
+	if maxWire <= 0 {
+		return false
+	}
+	raw := jsonEscapedStringSize(data) + 4096
+	base64Size := int64((len(data)+2)/3*4) + 4096
+	return raw > maxWire && base64Size <= maxWire
+}
+
+func jsonEscapedStringSize(data []byte) int64 {
+	size := int64(0)
+	for index := 0; index < len(data); {
+		r, width := utf8.DecodeRune(data[index:])
+		if width == 0 {
+			break
+		}
+		size += int64(width)
+		switch r {
+		case '"', '\\':
+			size++
+		case '\t', '\n', '\r':
+			// encoding/json emits these one-byte controls as two-byte
+			// escapes (\\t, \\n, or \\r).
+			size++
+		case '<', '>', '&':
+			size += 5 // one byte becomes six bytes (\\u00xx)
+		case '\u2028', '\u2029':
+			size += 6 - int64(width) // encoding/json emits a six-byte escape
+		}
+		index += width
+	}
+	return size
 }
 
 func containsNonTextControlBytes(data []byte) bool {
@@ -10951,14 +12837,54 @@ func normalizeEncoding(value string) string {
 	}
 }
 
+func normalizeRemoteType(value string) string {
+	if strings.EqualFold(strings.TrimSpace(value), remoteTypeSymlink) {
+		return remoteTypeSymlink
+	}
+	return remoteTypeFile
+}
+
+func isSymlinkType(value string) bool {
+	return normalizeRemoteType(value) == remoteTypeSymlink
+}
+
+func isMaterializableTreeEntryType(value string) bool {
+	return value == remoteTypeFile || value == remoteTypeSymlink
+}
+
 func decodeRemoteFileContent(file RemoteFile) ([]byte, error) {
+	if isSymlinkType(file.Type) {
+		if max := maxWritebackBytes(); max > 0 && int64(len(file.Target)) > max {
+			return nil, fmt.Errorf("symlink target exceeds %d byte limit", max)
+		}
+		return []byte(file.Target), nil
+	}
 	if normalizeEncoding(file.Encoding) != "base64" {
+		if max := maxWritebackBytes(); max > 0 && int64(len(file.Content)) > max {
+			return nil, fmt.Errorf("remote content exceeds %d byte limit", max)
+		}
 		return []byte(file.Content), nil
 	}
-	if decoded, err := base64.StdEncoding.DecodeString(file.Content); err == nil {
-		return decoded, nil
+	// DecodedLen is an upper bound: padding can put an exactly-at-limit
+	// file two bytes over it. Bound actual decoded bytes instead, also
+	// handling permitted CR/LF without allocating an oversized output.
+	encoding := base64.StdEncoding
+	if !strings.Contains(file.Content, "=") {
+		encoding = base64.RawStdEncoding
 	}
-	return base64.RawStdEncoding.DecodeString(file.Content)
+	var reader io.Reader = base64.NewDecoder(encoding, strings.NewReader(file.Content))
+	max := maxWritebackBytes()
+	if max > 0 && max < math.MaxInt64 {
+		reader = io.LimitReader(reader, max+1)
+	}
+	decoded, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if max > 0 && int64(len(decoded)) > max {
+		return nil, fmt.Errorf("remote base64 content exceeds %d byte limit", max)
+	}
+	return decoded, nil
 }
 
 func classifyStatusError(err error) *statusError {
@@ -11432,6 +13358,24 @@ func (s *Syncer) githubWorkingTreeRemotePathMatchesHead(remotePath string) bool 
 	return strings.HasSuffix(normalizeRemotePath(remotePath), "@"+headSHA+".json")
 }
 
+func (s *Syncer) githubWorkingTreeRemotePathHasStaleHead(remotePath string) bool {
+	if s.githubWorkingTree == nil {
+		return false
+	}
+	headSHA := strings.TrimSpace(s.githubWorkingTree.HeadSHA)
+	if headSHA == "" {
+		return false
+	}
+	normalized := normalizeRemotePath(remotePath)
+	if strings.HasSuffix(normalized, "@"+headSHA+".json") {
+		return false
+	}
+	if _, ok := s.githubWorkingTree.remotePathToWorkingTreeRel(normalized); !ok {
+		return false
+	}
+	return true
+}
+
 func safeLocalPath(localRoot, rel string) (string, error) {
 	localRoot = filepath.Clean(localRoot)
 	rel = filepath.ToSlash(strings.TrimSpace(rel))
@@ -11450,7 +13394,91 @@ func safeLocalPath(localRoot, rel string) (string, error) {
 	if !strings.HasPrefix(cleanJoined, localRoot+string(filepath.Separator)) {
 		return "", fmt.Errorf("resolved path %s escapes local root %s", joined, localRoot)
 	}
+	if err := ensureNoSymlinkParents(localRoot, cleanJoined); err != nil {
+		return "", err
+	}
 	return cleanJoined, nil
+}
+
+// ensureNoSymlinkParents prevents MkdirAll, Open, and Rename from following
+// an attacker-controlled directory link that already exists beneath the
+// mount. The final path itself may be a symlink because materialization
+// atomically replaces that entry; every existing ancestor must be a real
+// directory rooted at localRoot.
+func ensureNoSymlinkParents(localRoot, localPath string) error {
+	root, err := filepath.Abs(filepath.Clean(localRoot))
+	if err != nil {
+		return err
+	}
+	pathAbs, err := filepath.Abs(filepath.Clean(localPath))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, pathAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path %s escapes local root %s", localPath, localRoot)
+	}
+	if info, statErr := os.Lstat(root); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("mount root %s is a symlink", localRoot)
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	current := root
+	for index, part := range parts {
+		if part == "" || (index == len(parts)-1) {
+			break
+		}
+		current = filepath.Join(current, part)
+		info, statErr := os.Lstat(current)
+		if errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if errors.Is(statErr, syscall.ENOTDIR) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path component %s is a symlink", current)
+		}
+		// A regular-file collision is handled by the existing materialization
+		// quarantine path. Only symlink ancestors are rejected here because
+		// they can redirect a supposedly rooted write outside the mount.
+	}
+	return nil
+}
+
+func ensureNoSymlinkPathComponents(localRoot, localPath string) error {
+	root, err := filepath.Abs(filepath.Clean(localRoot))
+	if err != nil {
+		return err
+	}
+	pathAbs, err := filepath.Abs(filepath.Clean(localPath))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, pathAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path %s escapes local root %s", localPath, localRoot)
+	}
+	current := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, statErr := os.Lstat(current)
+		if errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path component %s is a symlink", current)
+		}
+	}
+	return nil
 }
 
 func detectGithubWorkingTreeMount(remoteRoot string) *githubWorkingTreeMount {
@@ -11689,12 +13717,7 @@ func (c *HTTPClient) retryDelay(attempt int, retryAfterHeader string) time.Durat
 	if maxDelay <= 0 {
 		maxDelay = defaultRetryAfterMaxDelay
 	}
-	if retryAfter := parseRetryAfter(retryAfterHeader); retryAfter > 0 {
-		if retryAfter > maxDelay {
-			return maxDelay
-		}
-		return retryAfter
-	}
+	retryAfter := parseRetryAfter(retryAfterHeader)
 	delay := c.baseDelay
 	if delay <= 0 {
 		delay = 100 * time.Millisecond
@@ -11702,13 +13725,18 @@ func (c *HTTPClient) retryDelay(attempt int, retryAfterHeader string) time.Durat
 	for i := 1; i < attempt; i++ {
 		delay *= 2
 		if delay >= maxDelay {
-			return maxDelay
+			delay = maxDelay
+			break
 		}
 	}
 	if delay > maxDelay {
-		return maxDelay
+		delay = maxDelay
 	}
-	return delay
+	jittered := time.Duration(rand.Float64() * float64(delay))
+	if retryAfter > jittered {
+		return retryAfter
+	}
+	return jittered
 }
 
 func parseRetryAfter(header string) time.Duration {
@@ -11801,4 +13829,70 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	committed = true
 	return nil
+}
+
+// maxSymlinkChainHops bounds how many in-root links validateSymlinkTarget
+// follows through a chain such as GEMINI.md -> CLAUDE.md -> AGENTS.md, so a
+// cycle is refused instead of recursing forever.
+const maxSymlinkChainHops = 8
+
+func validateSymlinkTarget(localRoot, localPath, target string) error {
+	return validateSymlinkTargetHops(localRoot, localPath, target, 0)
+}
+
+func validateSymlinkTargetHops(localRoot, localPath, target string, hops int) error {
+	if target == "" || strings.ContainsRune(target, '\x00') || strings.ContainsAny(target, "\r\n") {
+		return errors.New("empty or control-character target")
+	}
+	normalizedTarget := strings.ReplaceAll(target, "\\", "/")
+	if filepath.IsAbs(target) || path.IsAbs(normalizedTarget) || filepath.VolumeName(target) != "" || isWindowsDrivePath(normalizedTarget) {
+		return errors.New("absolute target is not allowed")
+	}
+	resolved := filepath.Clean(filepath.Join(filepath.Dir(localPath), filepath.FromSlash(target)))
+	root, err := filepath.Abs(localRoot)
+	if err != nil {
+		return err
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return err
+	}
+	relative, err := filepath.Rel(root, resolved)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return errors.New("target escapes the mount root")
+	}
+	// Only the target's directories must be real: a symlinked directory there
+	// could redirect the link outside the mount. The target itself may be
+	// another link (a chain), because creating a link never follows its
+	// target; that next hop is validated by the same rules instead of being
+	// refused, so the verdict no longer depends on whether it was
+	// materialized first.
+	if resolved != root {
+		if err := ensureNoSymlinkPathComponents(localRoot, filepath.Dir(resolved)); err != nil {
+			return fmt.Errorf("target traverses a symlinked path component: %w", err)
+		}
+		if info, statErr := os.Lstat(resolved); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if hops >= maxSymlinkChainHops {
+				return fmt.Errorf("symlink chain exceeds %d hops", maxSymlinkChainHops)
+			}
+			next, err := os.Readlink(resolved)
+			if err != nil {
+				return err
+			}
+			if err := validateSymlinkTargetHops(localRoot, resolved, next, hops+1); err != nil {
+				return fmt.Errorf("chained target %s: %w", relative, err)
+			}
+		}
+	}
+	if err := ensureNoSymlinkParents(localRoot, localPath); err != nil {
+		return fmt.Errorf("symlink path traverses a symlinked parent: %w", err)
+	}
+	return nil
+}
+
+// filepath.VolumeName is intentionally host-specific. Symlink targets are a
+// wire contract, so reject Windows drive prefixes even when the mount runs on
+// Unix (where filepath.VolumeName("C:/...") is empty).
+func isWindowsDrivePath(target string) bool {
+	return len(target) >= 2 && ((target[0] >= 'a' && target[0] <= 'z') || (target[0] >= 'A' && target[0] <= 'Z')) && target[1] == ':'
 }

@@ -229,18 +229,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WritebackSecret"
-  /v1/workspaces/{workspaceId}/webhooks:
-    parameters:
-      - $ref: "#/components/parameters/WorkspaceId"
+  /v1/integrations/webhook-subscriptions:
     get:
       operationId: listWebhookSubscriptions
-      summary: List outbound webhook subscriptions for a workspace
+      summary: List server-side relayfile webhook subscriptions
       description: >-
-        Lists the workspace's outbound webhook subscriptions so callers can
+        Lists the workspace's inbound webhook subscriptions so callers can
         reconcile subscriptions created by runs that crashed before persisting
         the server-assigned id.
       parameters:
         - $ref: "#/components/parameters/ApiVersionHeader"
+        - name: workspace
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: Webhook subscriptions for the workspace
@@ -250,57 +253,7 @@ paths:
                 $ref: "#/components/schemas/ListWebhookSubscriptionsResponse"
     post:
       operationId: createWebhookSubscription
-      summary: Create an outbound webhook subscription for a workspace
-      description: |
-        Relayfile generates a per-subscription secret and returns it only in
-        this create response. Store it securely; it is not included when
-        subscriptions are listed.
-
-        Outbound deliveries include `X-Relay-Signature`,
-        `X-Relay-Timestamp`, and `X-Relay-Event-Id`. The signature is the
-        lowercase-hex HMAC-SHA256 of `timestamp + "." + rawBody`, keyed by the
-        per-subscription secret. Receivers must verify the exact raw body bytes,
-        use a constant-time comparison, reject timestamps outside their replay
-        window, and deduplicate on `X-Relay-Event-Id` because delivery is
-        at-least-once.
-
-        Example Node.js/Express verification, where `req.body` is a `Buffer`
-        captured before JSON parsing and `processOnce` durably deduplicates the
-        event ID:
-
-        ```js
-        const signature = req.get("X-Relay-Signature");
-        const timestamp = req.get("X-Relay-Timestamp");
-        const eventId = req.get("X-Relay-Event-Id");
-        if (!signature || !timestamp || !eventId || !/^\d+$/.test(timestamp)) {
-          return res.sendStatus(400);
-        }
-        const sentAt = Number(timestamp);
-        if (!Number.isSafeInteger(sentAt) ||
-            Math.abs(Math.floor(Date.now() / 1000) - sentAt) > 300) {
-          return res.sendStatus(401);
-        }
-        const expected = crypto
-          .createHmac("sha256", subscriptionSecret)
-          .update(`${timestamp}.`, "utf8")
-          .update(req.body)
-          .digest();
-        const valid = /^[0-9a-f]{64}$/.test(signature) &&
-          crypto.timingSafeEqual(expected, Buffer.from(signature, "hex"));
-        if (!valid) return res.sendStatus(401);
-        await processOnce(eventId, () => handleRelayfileEvent(req.body));
-        ```
-
-        Each attempt has a 5-second timeout. Failed deliveries are retried up
-        to 3 total attempts with exponential backoff (10 seconds, then 20
-        seconds), capped at 600 seconds and adjusted by plus or minus 20%
-        jitter. Redirects and all other HTTP statuses of 300 or greater are
-        failures. After the third failure, the delivery is dead-lettered.
-
-        This outbound partner scheme is distinct from internal Relayfile
-        ingress, which signs `timestamp + "\n" + body` with
-        `INTERNAL_HMAC_SECRET` even though it also uses an
-        `X-Relay-Signature` header.
+      summary: Create a server-side relayfile webhook subscription
       parameters:
         - $ref: "#/components/parameters/ApiVersionHeader"
       requestBody:
@@ -318,7 +271,7 @@ paths:
                 $ref: "#/components/schemas/WebhookSubscriptionResponse"
     delete:
       operationId: deleteWebhookSubscription
-      summary: Delete an outbound webhook subscription for a workspace
+      summary: Delete a server-side relayfile webhook subscription
       description: >-
         Idempotent: deleting a subscription that no longer exists succeeds, so
         retried cleanups of a known-deleted id observe progress instead of an
@@ -340,13 +293,6 @@ paths:
                 $ref: "#/components/schemas/DeleteWebhookSubscriptionResponse"
 components:
   parameters:
-    WorkspaceId:
-      name: workspaceId
-      in: path
-      required: true
-      schema:
-        type: string
-        minLength: 1
     ApiVersionHeader:
       name: X-Relayfile-API-Version
       in: header
@@ -426,6 +372,75 @@ components:
           items:
             type: string
         docs:
+          type: string
+        events:
+          type: array
+          description: Catalog-published provider events; inspect each event's support before treating it as subscribable (known-only and unsupported events are listed too). Absent when the catalog does not publish events; the local fallback catalog never includes them. Listing never implies runtime subscribe availability.
+          items:
+            $ref: '#/components/schemas/IntegrationEvent'
+        eventsSource:
+          type: string
+          description: Provenance of the events list as reported by the cloud catalog.
+        eventsVersion:
+          type: string
+          description: Version of the events list as reported by the cloud catalog.
+        eventsBackend:
+          type: string
+          description: Backend (nango or composio) whose metadata produced the events list.
+    IntegrationEvent:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Normalized semantic event name, e.g. comment.created.
+        native:
+          type: array
+          description: Provider-native event names, e.g. comment_created.
+          items:
+            type: string
+        object:
+          type: string
+        action:
+          type: [string, "null"]
+          description: Semantic action (created, updated, ...); null when the producer publishes a native-only event such as Slack app_mention.
+        paths:
+          type: array
+          description: Delivered relayfile path globs.
+          items:
+            type: string
+        support:
+          type: string
+          enum: [subscribable, known-only, unsupported]
+          description: Whether the backend can register the event for agent delivery; absent means unknown. known-only means the adapter recognizes the event but no backend subscription path exists yet.
+        mode:
+          type: string
+          description: Upstream registration mode, e.g. oauth-dynamic-webhook.
+        reason:
+          type: string
+          description: Why the event is not subscribable, when it is not.
+        backend:
+          type: string
+          description: Backend (nango or composio) whose metadata published this event.
+        provenance:
+          type: array
+          description: Catalog sources that contributed the event, e.g. adapter_catalog, nango_connection_manifest, provider_contract.
+          items:
+            type: string
+        schema:
+          oneOf:
+            - $ref: '#/components/schemas/IntegrationEventSchema'
+            - type: "null"
+          description: Payload-schema status object, or null when the catalog has not assessed the event. Clients must treat null and status unknown alike; neither enables subscribe.
+        description:
+          type: string
+    IntegrationEventSchema:
+      type: object
+      description: Payload-schema status for an event. status unknown means no typed capture exists; clients must not present an example as the schema.
+      properties:
+        status:
+          type: string
+        reason:
           type: string
     ProviderStatusRequest:
       type: object
@@ -607,8 +622,10 @@ components:
           type: string
     WebhookSubscriptionRequest:
       type: object
-      required: [url, pathGlobs]
+      required: [url, pathGlobs, secret]
       properties:
+        workspace:
+          type: string
         url:
           type: string
           format: uri
@@ -617,9 +634,11 @@ components:
           minItems: 1
           items:
             type: string
+        secret:
+          type: string
     WebhookSubscriptionResponse:
       type: object
-      required: [subscriptionId, secret]
+      required: [subscriptionId]
       properties:
         workspaceId:
           type: string
@@ -630,14 +649,12 @@ components:
           type: string
         secret:
           type: string
-          description: >-
-            Server-generated per-subscription signing secret. Returned only by
-            the create operation; store it securely because it cannot be
-            retrieved by listing subscriptions.
     DeleteWebhookSubscriptionRequest:
       type: object
       required: [subscriptionId]
       properties:
+        workspace:
+          type: string
         subscriptionId:
           type: string
     DeleteWebhookSubscriptionResponse:
@@ -669,6 +686,25 @@ components:
           type: array
           items:
             type: string
+        githubPrIdentityAuthorized:
+          type: boolean
+          description: Whether `/pulls/<n>/**` identity expansion (title slugs, reviews, comments, checks via resource_ref) is enabled for this subscription.
+        health:
+          type: object
+          properties:
+            lastDeliveryAt:
+              type: string
+              format: date-time
+              nullable: true
+            lastSuccessAt:
+              type: string
+              format: date-time
+              nullable: true
+            lastError:
+              type: string
+              nullable: true
+            consecutiveFailures:
+              type: integer
     ErrorEnvelope:
       type: object
       required: [error]

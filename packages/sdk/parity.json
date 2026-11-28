@@ -116,6 +116,8 @@
         "RelayFileClientOptions",
         "RelayFileJwtClaims",
         "RelayFileRetryOptions",
+        "RelayFileTokenPair",
+        "RelayFileTokenPersister",
         "ReplayOptions",
         "ResourceAtEventResult",
         "RevisionConflictError",
@@ -414,12 +416,14 @@
     },
     {
       "id": "client-read-cache",
-      "status": "planned",
+      "status": "both",
       "summary": "Client-side read cache with write-through invalidation.",
       "tsExports": [
         "RelayFileReadCacheOptions"
       ],
-      "pyExports": []
+      "pyExports": [
+        "RelayFileReadCacheOptions"
+      ]
     },
     {
       "id": "sync-socket-manager",
@@ -445,6 +449,18 @@
         "RelayfileCloudLoginOptions",
         "RelayfileCloudTokenSet",
         "RelayfileCloudTokenSetupOptions"
+      ],
+      "pyExports": []
+    },
+    {
+      "id": "relayauth-path-token-refresh",
+      "status": "ts-only",
+      "summary": "Access-token provider that refreshes relay_pa path tokens against RelayAuth.",
+      "tsExports": [
+        "RelayauthPathTokenSet",
+        "RelayauthPathTokenSetupOptions",
+        "createRelayauthPathTokenAccessTokenProvider",
+        "isRelayauthRefreshToken"
       ],
       "pyExports": []
     },

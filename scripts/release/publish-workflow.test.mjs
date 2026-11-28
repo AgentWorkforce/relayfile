@@ -24,6 +24,7 @@ import {
   RELEASE_BINARY_NAMES,
   RELEASE_PACKAGE_NAMES,
 } from "./create-release-attestation.mjs";
+import { RELEASE_PACKAGE_PATHS } from "./resolve-release-baseline.mjs";
 
 const VALID_INTEGRITY = `sha512-${"A".repeat(86)}==`;
 const VALID_SHASUM = "a".repeat(40);
@@ -67,12 +68,17 @@ const EXPECTED_PACKAGE_PATHS = [
   "packages/client/package.json",
   "packages/agents/package.json",
   "packages/cli/package.json",
-  "packages/file-observer/package.json",
   "packages/local-mount/package.json",
   "packages/mount-darwin-arm64/package.json",
   "packages/mount-darwin-x64/package.json",
   "packages/mount-linux-arm64/package.json",
   "packages/mount-linux-x64/package.json",
+  "packages/cli-darwin-arm64/package.json",
+  "packages/cli-darwin-x64/package.json",
+  "packages/cli-linux-arm64/package.json",
+  "packages/cli-linux-x64/package.json",
+  "packages/cli-win32-arm64/package.json",
+  "packages/cli-win32-x64/package.json",
 ];
 
 function dedent(block) {
@@ -759,6 +765,24 @@ test("the shared package list still covers every published package", () => {
   assert.deepEqual(paths, EXPECTED_PACKAGE_PATHS);
 });
 
+test("the trust resolver and the attestation cover the release set the workflow ships", () => {
+  // A release commit that touches a package the resolver does not know about
+  // falls outside RELEASE_COMMIT_PATHS, so its tag stops being a trusted
+  // baseline and the next dispatch bumps back onto the already-tagged version.
+  assert.deepEqual(RELEASE_PACKAGE_PATHS, [
+    "package.json",
+    ...EXPECTED_PACKAGE_PATHS,
+  ]);
+  // Every versioned package is published and reconciled, so the attestation
+  // must name exactly as many packages as the release job demands records for.
+  assert.equal(RELEASE_PACKAGE_NAMES.length, EXPECTED_PACKAGE_PATHS.length);
+  const gate = WORKFLOW.match(
+    /find package-attestations -type f -name '\*\.json' \| wc -l \| tr -d ' '\)" -eq (\d+)/,
+  );
+  assert.ok(gate, "package attestation count gate not found");
+  assert.equal(Number(gate[1]), RELEASE_PACKAGE_NAMES.length);
+});
+
 test("the version-sync script consumes the shared list rather than its own copy", () => {
   assert.match(WORKFLOW, /const packagePaths = \$\{PACKAGE_PATHS_JSON\};/);
   const inlineArrays =
@@ -871,6 +895,43 @@ test("package publication goes through reconciliation and post-publish attestati
     /if \[ -z "\$CUSTOM_VERSION" \]; then[\s\S]*?npm view/,
     "a preflight collision guard would prevent resumable reconciliation",
   );
+});
+
+test("reconcile-package is the only internal-dependency wait on the publish path", () => {
+  assert.equal(
+    existsSync(join(REPO, "scripts/release/assert-internal-deps.mjs")),
+    false,
+    "a second dependency gate would poll and time out independently of reconcile-package",
+  );
+  assert.doesNotMatch(WORKFLOW, /assert-internal-deps/);
+  for (const [job, next] of [
+    ["publish-packages", "publish-single"],
+    ["publish-single", "create-release"],
+  ]) {
+    const start = WORKFLOW.indexOf(`\n  ${job}:`);
+    assert.ok(start > 0, `${job} missing`);
+    const body = WORKFLOW.slice(start, WORKFLOW.indexOf(`\n  ${next}:`));
+    assert.match(body, /scripts\/release\/reconcile-package\.mjs/);
+  }
+});
+
+test("publish matrix lists every internal dependency before its dependents", () => {
+  // max-parallel is smaller than the matrix, so a dependent scheduled ahead of
+  // its dependency can hold a slot while waiting for a package that has not
+  // started.
+  const start = WORKFLOW.indexOf("\n  publish-packages:");
+  const end = WORKFLOW.indexOf("\n  publish-single:");
+  const paths = [...WORKFLOW.slice(start, end).matchAll(/path: (packages\/[^\n]+)/g)].map((m) => m[1]);
+  const manifests = paths.map((p) => JSON.parse(readFileSync(join(REPO, p, "package.json"), "utf8")));
+  const names = manifests.map((m) => m.name);
+  manifests.forEach((pkg, i) => {
+    for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      for (const dep of Object.keys(pkg[field] ?? {})) {
+        const j = names.indexOf(dep);
+        if (j >= 0) assert.ok(j < i, `${pkg.name} is scheduled before its dependency ${dep}`);
+      }
+    }
+  });
 });
 
 test("all package publication is behind a successful read-only reconciliation barrier", () => {
