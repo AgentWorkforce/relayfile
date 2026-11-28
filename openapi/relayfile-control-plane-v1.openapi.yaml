@@ -234,7 +234,7 @@ paths:
       operationId: listWebhookSubscriptions
       summary: List server-side relayfile webhook subscriptions
       description: >-
-        Lists the workspace's inbound webhook subscriptions so callers can
+        Lists the workspace's outbound webhook subscriptions so callers can
         reconcile subscriptions created by runs that crashed before persisting
         the server-assigned id.
       parameters:
@@ -254,6 +254,7 @@ paths:
     post:
       operationId: createWebhookSubscription
       summary: Create a server-side relayfile webhook subscription
+      description: The local daemon forwards the caller-supplied signing secret to the workspace service.
       parameters:
         - $ref: "#/components/parameters/ApiVersionHeader"
       requestBody:

@@ -175,11 +175,14 @@ export interface paths {
         };
         /**
          * List server-side relayfile webhook subscriptions
-         * @description Lists the workspace's inbound webhook subscriptions so callers can reconcile subscriptions created by runs that crashed before persisting the server-assigned id.
+         * @description Lists the workspace's outbound webhook subscriptions so callers can reconcile subscriptions created by runs that crashed before persisting the server-assigned id.
          */
         get: operations["listWebhookSubscriptions"];
         put?: never;
-        /** Create a server-side relayfile webhook subscription */
+        /**
+         * Create a server-side relayfile webhook subscription
+         * @description The local daemon forwards the caller-supplied signing secret to the workspace service.
+         */
         post: operations["createWebhookSubscription"];
         /**
          * Delete a server-side relayfile webhook subscription
