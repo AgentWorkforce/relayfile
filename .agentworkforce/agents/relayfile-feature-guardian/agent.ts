@@ -160,7 +160,7 @@ function canonicalTimestamp(value: unknown): value is string {
 }
 
 function slackTimestamp(value: unknown): value is string {
-  return typeof value === 'string' && /^\d+\.\d+$/.test(value.trim());
+  return typeof value === 'string' && value.trim().length <= 64 && /^\d+\.\d+$/.test(value.trim());
 }
 
 function assertByteLimit(value: string): void {
@@ -210,7 +210,7 @@ export function parseFeatures(raw: string): Feature[] {
         tier: candidate.verify_tier,
         criticality: entry.criticality,
         category,
-        locations: candidate.locations ?? (candidate.location ? [candidate.location] : []),
+        locations: Array.isArray(candidate.locations) ? candidate.locations : (candidate.location ? [candidate.location] : []),
         covers: [...candidate.covers],
         procedure: manifest.verification.categories[category],
         verificationDocument: manifest.verification.document,
@@ -219,6 +219,10 @@ export function parseFeatures(raw: string): Feature[] {
   }
   if (features.length === 0 || features.length > MAX_FEATURES) throw new Error('feature manifest count is invalid');
   if (manifest.summary?.features !== features.length) throw new Error('feature manifest summary is stale');
+  const state = initialState(features, new Date());
+  const longest = state.knownIds.reduce((a, b) => a.length >= b.length ? a : b);
+  assertByteLimit(JSON.stringify({ ...state, generation: Number.MAX_SAFE_INTEGER,
+    checkedIds: state.knownIds, lastPost: { featureId: longest, ts: '9'.repeat(64) } }) + '\n');
   return features;
 }
 
@@ -244,7 +248,7 @@ export function parseProgressState(
   const currentIds = featureIds(features);
   const current = new Set(currentIds);
   const knownIds = value.knownIds.map((id) => {
-    if (typeof id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
+    if (typeof id !== 'string' || id.length > 256 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
       throw new Error('cycle state contains an invalid known feature id');
     }
     return id;
@@ -351,6 +355,8 @@ export function assertTransition(
     return;
   }
   const previous = expected.state;
+  const delta = classifyManifestDelta(previous, features);
+  if (delta.kind === 'unsafe') throw new Error('unsafe manifest reconcile: ' + delta.reason);
   if (next.generation === previous.generation) {
     if (next.cycleStartedAt !== previous.cycleStartedAt) throw new Error('cycle timestamp changed within generation');
     const sameProgress = next.checkedIds.length === previous.checkedIds.length &&
@@ -361,7 +367,7 @@ export function assertTransition(
     if (sameProgress && JSON.stringify(next.lastPost) !== JSON.stringify(previous.lastPost)) {
       throw new Error('reconcile overwrote the latest receipt');
     }
-    if (sameProgress && classifyManifestDelta(previous, features).kind !== 'preserve') {
+    if (delta.kind !== 'preserve') {
       throw new Error('unsafe manifest reconcile did not reset the cycle');
     }
     if (oneCheckpoint && next.lastPost?.featureId !== next.checkedIds.at(-1)) {
@@ -369,7 +375,6 @@ export function assertTransition(
     }
     return;
   }
-  const delta = classifyManifestDelta(previous, features);
   const complete = features.every((feature) => previous.checkedIds.includes(feature.id));
   if (
     next.generation !== previous.generation + 1 ||
@@ -444,19 +449,20 @@ async function httpRead(
 
 export function createHttpProgressStore(
   credentials: RelayfileCredentials,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number; signal?: AbortSignal } = {},
 ): ProgressStore {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? STATE_IO_TIMEOUT_MS;
   return {
     load: (features) => withDeadline('cycle state load', timeoutMs, (signal) =>
-      httpRead(credentials, features, fetchImpl, signal, `guardian-load-${randomUUID()}`, true)),
+      httpRead(credentials, features, fetchImpl, options.signal ? AbortSignal.any([signal, options.signal]) : signal, `guardian-load-${randomUUID()}`, true)),
     save: (state, expected, features) => {
       const canonical = parseProgressState(state, features);
       assertTransition(expected, canonical, features);
       const content = `${JSON.stringify(canonical)}\n`;
       assertByteLimit(content);
       return withDeadline('cycle state compare-and-set', timeoutMs, async (signal) => {
+        if (options.signal) signal = AbortSignal.any([signal, options.signal]);
         const correlationId = `guardian-save-${randomUUID()}`;
         const response = await fetchImpl(stateUrl(credentials), {
           method: 'PUT',
@@ -565,11 +571,10 @@ async function messageFor(ctx: GuardianContext, feature: Feature): Promise<strin
     const result = await ctx.llm.complete(
       `Write a concise internal Slack check (3-5 sentences, no headers) for Relayfile feature ${feature.name}. ` +
       `Expected behavior: ${feature.description}. Tier: ${feature.tier}. ` +
-      `${sourceLine}. ${surfaceLine}. ${procedureLine}. Include every supplied source, surface, and procedure ` +
-      'verbatim, then end by asking for ✅, 🔧, or ❓.',
+      'Describe the expected behavior. The verifier appends the sources, surfaces, procedure, and reaction prompt.',
       { maxTokens: 300 },
     );
-    return result.trim() || fallback;
+    return result.trim() ? [result.trim(), sourceLine, surfaceLine, procedureLine, 'React ✅ if working, 🔧 if drifted, or ❓ if untested.'].join('\n') : fallback;
   } catch {
     return fallback;
   }
@@ -594,9 +599,12 @@ async function prepareSnapshot(
   ctx: GuardianContext,
   store: ProgressStore,
   features: Feature[],
+  signal: AbortSignal,
 ): Promise<ProgressSnapshot> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    signal.throwIfAborted();
     let snapshot = await store.load(features);
+    signal.throwIfAborted();
     try {
       if (!snapshot) return await store.save(initialState(features, contextNow(ctx)), null, features);
       snapshot = { state: parseProgressState(snapshot.state, features, { allowHistoricalIds: true }), revision: snapshot.revision };
@@ -612,12 +620,13 @@ async function prepareSnapshot(
         snapshot.state.knownIds.length !== currentIds.length ||
         snapshot.state.knownIds.some((id, index) => id !== currentIds[index])
       ) {
-        return await store.save({
+        snapshot = await store.save({
           ...snapshot.state,
           knownIds: currentIds,
           totalFeatures: features.length,
         }, snapshot, features);
       }
+      signal.throwIfAborted();
       const checked = new Set(snapshot.state.checkedIds);
       if (!pickNextFeature(features, checked)) {
         return await store.save(resetState(snapshot, features, contextNow(ctx)), snapshot, features);
@@ -634,6 +643,7 @@ async function prepareSnapshot(
 async function executeGuardian(
   ctx: GuardianContext,
   dependencies: GuardianDependencies,
+  transaction: AbortSignal,
 ): Promise<GuardianOutcome> {
   let features: Feature[];
   try {
@@ -653,13 +663,13 @@ async function executeGuardian(
   const slack = dependencies.slack ?? ctx.slack ?? runtimeSlackTransport(slackTimeoutMs);
   const exactCredentials = credentials(ctx);
   const store = dependencies.store ?? (exactCredentials
-    ? createHttpProgressStore(exactCredentials, { fetchImpl: dependencies.fetchImpl, timeoutMs: dependencies.stateTimeoutMs })
+    ? createHttpProgressStore(exactCredentials, { fetchImpl: dependencies.fetchImpl, timeoutMs: dependencies.stateTimeoutMs, signal: transaction })
     : null);
   if (!store) return { status: 'FAIL', reason: 'exact Relayfile credentials or an exact progress store are required' };
 
   let snapshot: ProgressSnapshot;
   try {
-    snapshot = await prepareSnapshot(ctx, store, features);
+    snapshot = await prepareSnapshot(ctx, store, features, transaction);
   } catch (error) {
     log(ctx, 'error', 'relayfile-feature-guardian.state-prepare-failed', { error: String(error) });
     return { status: 'FAIL', reason: String(error) };
@@ -667,11 +677,12 @@ async function executeGuardian(
   const feature = pickNextFeature(features, new Set(snapshot.state.checkedIds));
   if (!feature) return { status: 'FAIL', reason: 'cycle reset produced no feature' };
   const text = await messageFor(ctx, feature);
+  transaction.throwIfAborted();
   const idempotencyKey = featureIdempotencyKey(snapshot.state.cycleStartedAt, feature.id);
   let receipt: string;
   try {
     const result = await withDeadline('Slack provider receipt', slackTimeoutMs, (signal) =>
-      slack.post({ channelId: channel, text, idempotencyKey, signal }));
+      slack.post({ channelId: channel, text, idempotencyKey, signal: AbortSignal.any([transaction, signal]) }));
     receipt = confirmedSlackReceipt(result);
     if (!receipt) throw new Error('Slack response has no confirmed provider receipt');
   } catch (error) {
@@ -686,6 +697,7 @@ async function executeGuardian(
     lastPost: { featureId: feature.id, ts: receipt },
   };
   try {
+    transaction.throwIfAborted();
     const saved = await store.save(completed, snapshot, features);
     log(ctx, 'info', 'relayfile-feature-guardian.posted', {
       featureId: feature.id, receipt, revision: saved.revision,
@@ -713,7 +725,7 @@ export async function runGuardian(
     return await withDeadline(
       'guardian transaction',
       dependencies.transactionTimeoutMs ?? TRANSACTION_TIMEOUT_MS,
-      () => executeGuardian(ctx, dependencies),
+      (signal) => executeGuardian(ctx, dependencies, signal),
     );
   } catch (error) {
     log(ctx, 'error', 'relayfile-feature-guardian.transaction-failed', { error: String(error) });

@@ -113,7 +113,13 @@ describe('target-specific public surface enumeration', () => {
   it('enumerates every canonical CLI leaf and reviewed alias/default dispatch', () => {
     assert.equal(catalogSurfaceInventory.cliLeaves(root).length, 59);
     for (const leaf of catalogSurfaceInventory.cliLeaves(root)) assert.ok(surfaces.includes(`cli:relayfile ${leaf}`));
-    for (const alias of catalogSurfaceInventory.cliAliases) assert.ok(surfaces.includes(`cli-alias:${alias}`));
+    for (const alias of catalogSurfaceInventory.cliAliases(root)) assert.ok(surfaces.includes(`cli-alias:${alias}`));
+  });
+
+  it('rejects a TRACE operation without a catalog owner', () => {
+    const trace = 'http:data:TRACE /unowned';
+    const findings = validateManifestData(manifest, { root, proceduresText: procedures, publicSurfaces: [...surfaces, trace] });
+    assert.ok(findings.some((finding) => finding.includes('public surface omission: ' + trace)));
   });
 
   it('enumerates local, control-plane, hosted, and schema fields', () => {

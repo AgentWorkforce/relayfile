@@ -141,6 +141,8 @@ source scripts/feature-runbook-lib.sh
 vf_start integrations
 trap vf_cleanup EXIT
 go build -o "$VF_CASE_ROOT/relayfile" ./cmd/relayfile-cli
+export HOME="$VF_CASE_ROOT/home"
+mkdir -p "$HOME"
 export RELAYFILE_SOCK="$VF_CASE_ROOT/state/control.sock"
 ```
 
@@ -166,7 +168,7 @@ grep -Eqi 'pass|passed' "$VF_CASE_ROOT/client-test.log"
 
 ```bash
 if "$VF_CASE_ROOT/relayfile" integration connect unknown-provider >"$VF_CASE_ROOT/unknown.out" 2>&1; then exit 1; fi
-"$VF_CASE_ROOT/relayfile" integration disconnect github >"$VF_CASE_ROOT/fence.out" 2>&1
+printf 'n\n' | RELAYFILE_WORKSPACE=fixture-disconnect "$VF_CASE_ROOT/relayfile" integration disconnect github >"$VF_CASE_ROOT/fence.out" 2>&1
 grep -Eqi 'unknown|--yes|confirm' "$VF_CASE_ROOT/unknown.out" "$VF_CASE_ROOT/fence.out"
 grep -Eqi 'aborted|declined' "$VF_CASE_ROOT/fence.out"
 ```
@@ -509,7 +511,21 @@ Linux/macOS with FUSE installed, explicit mount permission, `RELAYFILE_LIVE_FUSE
 ```bash
 source scripts/feature-runbook-lib.sh
 vf_start fuse
-trap vf_cleanup EXIT
+vf_fuse_cleanup() {
+  if [[ -n "${VF_FUSE_PID:-}" ]]; then
+    [[ "$(cat "$VF_CASE_ROOT/state/fuse.pid")" == "$VF_FUSE_PID" ]] || return 1
+    if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then
+      if command -v fusermount3 >/dev/null; then fusermount3 -u "$VF_CASE_ROOT/mount" || return 1
+      elif command -v fusermount >/dev/null; then fusermount -u "$VF_CASE_ROOT/mount" || return 1
+      else umount "$VF_CASE_ROOT/mount" || return 1; fi
+    fi
+    if jobs -pr | grep -Fx "$VF_FUSE_PID" >/dev/null; then kill "$VF_FUSE_PID" || return 1; fi
+    wait "$VF_FUSE_PID" || [[ $? == 143 ]] || return 1
+    if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then return 1; fi
+  fi
+  vf_cleanup
+}
+trap 'vf_fuse_cleanup || { echo "FAIL teardown retained $VF_CASE_ROOT" >&2; exit 1; }' EXIT
 mkdir -p "$VF_CASE_ROOT/mount"
 ```
 
@@ -548,7 +564,7 @@ grep -Eqi 'read.?only|operation not permitted' "$VF_CASE_ROOT/readonly.err"
 
 ### Cleanup
 
-Verify `$VF_CASE_ROOT/state/fuse.pid` still names the child started by the command block. On Linux run `fusermount3 -u "$VF_CASE_ROOT/mount"` (or `fusermount -u` when that is the installed implementation); on macOS run `umount "$VF_CASE_ROOT/mount"`. Wait for `$VF_FUSE_PID`, confirm the exact mountpoint is absent from the platform mount table, then remove the marker-checked fixture. Failure to unmount or reap the recorded child is `FAIL`, not `SKIP`; automation must never signal an unverified PID.
+Exit the procedure shell to run the installed cleanup handler. It checks the recorded child, unmounts the exact fixture, reaps the child, and retains the fixture if teardown fails.
 
 ### Automation limits
 

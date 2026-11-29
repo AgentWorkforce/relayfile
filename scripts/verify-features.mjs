@@ -60,6 +60,7 @@ for (const tier of tierList) {
     command(2, 'local-conformance', 'npx', ['tsx', 'scripts/conformance.ts', '--ci'], cleanEnv);
     command(2, 'two-mount-e2e', 'npx', ['tsx', 'scripts/e2e.ts', '--ci'], { RELAYFILE_PORT: freePort() });
     if (!process.env.RELAYFILE_TEST_POSTGRES_DSN) record('SKIP', 2, 'postgres-backend', 'RELAYFILE_TEST_POSTGRES_DSN is absent');
+    else command(2, 'postgres-backend', 'go', ['test', './internal/relayfile', '-run', '^TestPostgresIntegration', '-count=1']);
   } else if (tier === 3) {
     if (process.env.RELAYFILE_LIVE_FUSE !== '1') record('SKIP', 3, 'fuse-live', 'RELAYFILE_LIVE_FUSE=1 is required');
     else {

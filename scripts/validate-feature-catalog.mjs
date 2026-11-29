@@ -168,7 +168,7 @@ export function validateManifestData(manifest, options = {}) {
         errors.push(`${label} must be a mapping`);
         continue;
       }
-      if (typeof feature.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(feature.id)) {
+      if (typeof feature.id !== 'string' || feature.id.length > 256 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(feature.id)) {
         errors.push(`${label} has an invalid stable id`);
       } else if (ids.has(feature.id)) {
         errors.push(`duplicate feature id ${feature.id}`);

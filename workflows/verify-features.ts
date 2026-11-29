@@ -22,7 +22,7 @@ async function main() {
     .step('deterministic-tiers', {
       type: 'deterministic',
       dependsOn: ['catalog-contract'],
-      command: 'npm run features:verify -- --tier deterministic',
+      command: 'npm run features:verify -- --tier deterministic && cp .workflow-artifacts/verify-features/latest.json .workflow-artifacts/verify-features/deterministic.json',
       captureOutput: true,
       failOnError: true,
     })

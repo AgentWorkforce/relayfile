@@ -514,6 +514,21 @@ describe('post-then-checkpoint guardian cycle', () => {
     assert.equal(store.snapshot?.state.lastPost?.ts, '1710000000.000001');
   });
 
+  it('ignores a model completion delivered after the transaction deadline', async () => {
+    let release!: (value: string) => void;
+    const text = new Promise<string>((resolve) => { release = resolve; });
+    const store = new MemoryStore(state([], { totalFeatures: allFeatures.length }));
+    const slack = new IdempotentSlack();
+    const outcome = await runGuardian(context({ llm: { complete: () => text } }), {}, {
+      store, slack, transactionTimeoutMs: 5,
+    });
+    assert.equal(outcome.status, 'FAIL');
+    release('Late model response');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(slack.calls, 0);
+    assert.equal(store.saves, 0);
+  });
+
   it('bounds the whole guardian transaction before any post', async () => {
     const store: ProgressStore = {
       load: async () => new Promise<ProgressSnapshot | null>(() => undefined),

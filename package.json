@@ -36,6 +36,7 @@
     "evals:provider": "npm run evals:compile && node scripts/evals/run-relayfile-evals.mjs --provider",
     "features:validate": "node scripts/validate-feature-catalog.mjs",
     "features:typecheck": "tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --types node --skipLibCheck .agentworkforce/agents/relayfile-feature-guardian/agent.ts workflows/verify-features.ts",
+    "prefeatures:test": "npm run build --workspace=packages/core && npm run build --workspace=packages/sdk/typescript",
     "features:test": "npm run features:typecheck && node --test scripts/verify-features.test.mjs && tsx --test .agentworkforce/agents/relayfile-feature-guardian/manifest-contract.test.ts .agentworkforce/agents/relayfile-feature-guardian/agent.test.ts && vitest run packages/agents/src/forward.test.ts packages/agents/src/tools/read-roots.test.ts",
     "features:pack-e2e": "node scripts/packed-feature-e2e.mjs",
     "features:verify": "node scripts/verify-features.mjs",

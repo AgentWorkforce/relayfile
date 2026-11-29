@@ -89,6 +89,9 @@ try {
   const mountBinary = join(consumer, 'node_modules', '@relayfile', `mount-${platform}`, 'bin', 'relayfile-mount');
   if (!existsSync(mountBinary)) throw new Error(`packed mount binary is absent: ${mountBinary}`);
 
+  const mountVersion = run(mountBinary, ['--version'], { cwd: consumer });
+  if (!mountVersion.stdout.trim()) throw new Error('packed mount returned no version');
+
   run('uv', ['build', 'packages/sdk/python', '--out-dir', packs]);
   const wheel = readdirSync(packs).find((name) => name.endsWith('.whl'));
   if (!wheel) throw new Error('Python wheel was not built');

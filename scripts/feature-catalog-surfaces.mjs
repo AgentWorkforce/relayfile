@@ -16,21 +16,16 @@ function cliLeaves(root) {
   return ['help', 'version', 'mount', ...leaves(commands)];
 }
 
-const CLI_ALIASES = [
-  '-h=>help',
-  '--help=>help',
-  '--version=>version',
-  '<no-args>=>setup',
-  'integration catalog=>integration available',
-  'integration providers=>integration available',
-  'start=>mount',
-  'on=>mount',
-  'supervisor remove=>supervisor uninstall',
-  'ls=>tree',
-  'cat=>read',
-  'off=>stop',
-  'watch=>listen',
-];
+function cliAliases(root) {
+  const spec = JSON.parse(readFileSync(join(root, 'packages/sdk/typescript/src/relay-cli/command-spec.json'), 'utf8'));
+  function walk(commands, prefix = '') {
+    return commands.flatMap(({ name, aliases = [], subcommands = [] }) => [
+      ...aliases.map((alias) => `${prefix}${alias}=>${prefix}${name}`),
+      ...walk(subcommands, prefix + name + ' '),
+    ]);
+  }
+  return ['-h=>help', '--help=>help', '--version=>version', '<no-args>=>setup', ...walk(spec)];
+}
 
 const HOSTED_HTTP = [
   'GET /v1/workspaces/{workspaceId}/fs/changes',
@@ -194,7 +189,7 @@ function add(set, prefix, values) {
 function openApiSurfaces(root, relPath, namespace, surfaces) {
   const document = parse(readFileSync(join(root, relPath), 'utf8'));
   for (const [path, pathItem] of Object.entries(document.paths ?? {})) {
-    for (const method of ['get', 'put', 'post', 'delete', 'patch', 'head', 'options']) {
+    for (const method of ['get', 'put', 'post', 'delete', 'patch', 'head', 'options', 'trace']) {
       if (pathItem?.[method]) surfaces.add(`http:${namespace}:${method.toUpperCase()} ${path}`);
     }
   }
@@ -288,7 +283,7 @@ function typescriptConfigSurfaces(root, surfaces) {
 export function collectPublicSurfaces(root) {
   const surfaces = new Set();
   add(surfaces, 'cli:relayfile ', cliLeaves(root));
-  add(surfaces, 'cli-alias:', CLI_ALIASES);
+  add(surfaces, 'cli-alias:', cliAliases(root));
   surfaces.add('executable:relayfile-server');
   surfaces.add('executable:relayfile-mount');
   openApiSurfaces(root, 'openapi/relayfile-v1.openapi.yaml', 'data', surfaces);
@@ -326,7 +321,7 @@ export function collectPublicSurfaces(root) {
 
 export const catalogSurfaceInventory = {
   cliLeaves,
-  cliAliases: CLI_ALIASES,
+  cliAliases,
   environment: ENVIRONMENT,
   configFields: CONFIG_FIELDS,
   releasePaths: RELEASE_PATHS,
