@@ -3548,12 +3548,18 @@ func (s *Store) AcknowledgeWriteback(workspaceID, itemID string, ack WritebackAc
 	}
 	if op.Status == "succeeded" {
 		// The first provider-confirmed receipt is immutable terminal evidence.
-		// Every later acknowledgment is a no-op, including a nominally successful
-		// replay carrying conflicting provider fields.
+		// A replay may repair storage, but cannot change the provider receipt.
 		response["replayed"] = true
 		response["success"] = true
 		if op.BookkeepingError != nil {
-			response["bookkeepingError"] = *op.BookkeepingError
+			op.BookkeepingError = nil
+			ws.Ops[itemID] = op
+			if err := s.saveLocked(); err != nil {
+				message := err.Error()
+				op.BookkeepingError = &message
+				ws.Ops[itemID] = op
+				response["bookkeepingError"] = message
+			}
 		}
 		return response, nil
 	}

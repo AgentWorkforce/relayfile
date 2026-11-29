@@ -339,11 +339,12 @@ func jsonContainsField(content, field string) bool {
 }
 
 type failNthSaveBackend struct {
-	mu       sync.Mutex
-	calls    int
-	failAt   int
-	loaded   bool
-	snapshot persistedState
+	mu          sync.Mutex
+	calls       int
+	failAt      int
+	failThrough int
+	loaded      bool
+	snapshot    persistedState
 }
 
 func (b *failNthSaveBackend) Load() (*persistedState, error) {
@@ -367,22 +368,24 @@ func (b *failNthSaveBackend) Save(state *persistedState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls++
-	if b.calls == b.failAt {
+	if b.calls >= b.failAt && b.calls <= b.failThrough {
 		return errors.New("receipt state persistence failed")
 	}
 	payload, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(payload, &b.snapshot); err != nil {
+	var snapshot persistedState
+	if err := json.Unmarshal(payload, &snapshot); err != nil {
 		return err
 	}
+	b.snapshot = snapshot
 	b.loaded = true
 	return nil
 }
 
 func TestSuccessfulReceiptKeepsDeliverySucceededWhenBookkeepingFails(t *testing.T) {
-	backend := &failNthSaveBackend{failAt: 2}
+	backend := &failNthSaveBackend{failAt: 2, failThrough: 2}
 	store := NewStoreWithOptions(StoreOptions{
 		ExternalWritebackMode: true,
 		StateBackend:          backend,
@@ -432,6 +435,32 @@ func TestSuccessfulReceiptKeepsDeliverySucceededWhenBookkeepingFails(t *testing.
 	persisted.mu.RUnlock()
 	if replayable {
 		t.Fatal("persisted terminal receipt retained provider write input")
+	}
+}
+
+func TestReceiptReplayPersistsRecoveredTerminalOperation(t *testing.T) {
+	backend := &failNthSaveBackend{failAt: 2, failThrough: 4}
+	opts := StoreOptions{ExternalWritebackMode: true, StateBackend: backend}
+	store := NewStoreWithOptions(opts)
+	t.Cleanup(store.Close)
+	const workspace = "ws_recovery"
+	write := writeDraft(t, store, workspace, "/slack/channels/CTEST/messages/messages "+draftUUIDA+".json", `{"text":"fixture"}`)
+	ack := WritebackAck{Success: true, ExternalID: "100.000001"}
+	for i := 0; i < 3; i++ {
+		resp, err := store.AcknowledgeWriteback(workspace, write.OpID, ack, "corr_recovery")
+		if err != nil || resp["success"] != true || (resp["bookkeepingError"] != nil) != (i < 2) {
+			t.Fatalf("ack %d = %v, %v", i, resp, err)
+		}
+		ack = WritebackAck{Success: false, Error: "late failure"}
+	}
+	restored := NewStoreWithOptions(opts)
+	t.Cleanup(restored.Close)
+	op, err := restored.GetOperation(workspace, write.OpID)
+	if err != nil || op.Status != "succeeded" || op.ProviderResult["externalId"] != "100.000001" || op.BookkeepingError != nil {
+		t.Fatalf("restored operation = %+v, %v", op, err)
+	}
+	if pending := restored.GetPendingWritebacks(workspace); len(pending) != 0 {
+		t.Fatalf("restored pending deliveries = %+v", pending)
 	}
 }
 
