@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const args = process.argv.slice(2);
 const valueAfter = (name) => {
@@ -81,7 +81,8 @@ for (const tier of tierList) {
 const totals = { PASS: 0, FAIL: 0, SKIP: 0, MANUAL: 0 };
 for (const result of results) totals[result.status] += 1;
 const report = { generatedAt: new Date().toISOString(), requested, requireLive, totals, results };
-mkdirSync(join('.workflow-artifacts', 'verify-features'), { recursive: true });
-writeFileSync(join('.workflow-artifacts', 'verify-features', 'latest.json'), `${JSON.stringify(report, null, 2)}\n`);
+const reportPath = valueAfter('--report') ?? join('.workflow-artifacts', 'verify-features', 'latest.json');
+mkdirSync(dirname(reportPath), { recursive: true });
+writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 console.log(JSON.stringify(report));
 if (totals.FAIL > 0 || (requireLive && (totals.SKIP > 0 || totals.MANUAL > 0))) process.exitCode = 1;

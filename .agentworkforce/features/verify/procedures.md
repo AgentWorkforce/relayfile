@@ -564,7 +564,7 @@ grep -Eqi 'read.?only|operation not permitted' "$VF_CASE_ROOT/readonly.err"
 
 ### Cleanup
 
-Exit the procedure shell to run the installed cleanup handler. It checks the recorded child, unmounts the exact fixture, reaps the child, and retains the fixture if teardown fails.
+Run the cleanup handler before recording the final result. It checks the recorded child, unmounts the exact fixture, reaps the child, and retains the fixture if teardown fails.
 
 ### Automation limits
 
@@ -573,6 +573,11 @@ Unsupported host, missing FUSE package, or missing opt-in is `SKIP`. Interactive
 ### Reporting
 
 ```bash
+trap - EXIT
+if ! vf_fuse_cleanup; then
+  vf_result FAIL fuse-virtual-artifacts-and-invalidation "teardown failed; retained $VF_CASE_ROOT"
+  exit 1
+fi
 vf_result PASS fuse-virtual-artifacts-and-invalidation 'FUSE read, invalidation, virtual artifact, readonly negative, and unmount passed'
 ```
 
