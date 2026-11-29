@@ -282,7 +282,8 @@ ${B}${CYAN}╔══════════════════════
   const agentADir = join(tmpBase, 'agent-a');
   const agentBDir = join(tmpBase, 'agent-b');
   const serverBinary = join(tmpBase, process.platform === 'win32' ? 'relayfile.exe' : 'relayfile');
-  const mountBinary = join(tmpBase, process.platform === 'win32' ? 'relayfile-mount.exe' : 'relayfile-mount');
+  const packedMount = readArg('--mount-binary');
+  const mountBinary = packedMount ?? join(tmpBase, process.platform === 'win32' ? 'relayfile-mount.exe' : 'relayfile-mount');
   mkdirSync(agentADir, { recursive: true });
   mkdirSync(agentBDir, { recursive: true });
 
@@ -311,7 +312,7 @@ ${B}${CYAN}╔══════════════════════
     // ------------------------------------------------------------------
     step('Building relayfile and relayfile-mount');
     execFileSync('go', ['build', '-o', serverBinary, './cmd/relayfile'], { cwd: process.cwd(), stdio: 'inherit' });
-    execFileSync('go', ['build', '-o', mountBinary, './cmd/relayfile-mount'], { cwd: process.cwd(), stdio: 'inherit' });
+    if (!packedMount) execFileSync('go', ['build', '-o', mountBinary, './cmd/relayfile-mount'], { cwd: process.cwd(), stdio: 'inherit' });
     ok('Build succeeded');
 
     // ------------------------------------------------------------------
@@ -319,7 +320,7 @@ ${B}${CYAN}╔══════════════════════
     // ------------------------------------------------------------------
     step('Starting relayfile server');
     const server = spawnTracked(serverBinary, [], {
-      RELAYFILE_ADDR: `:${PORT}`,
+      RELAYFILE_ADDR: `127.0.0.1:${PORT}`,
       RELAYFILE_BACKEND_PROFILE: 'memory',
       RELAYAUTH_JWKS_URL: rs256Auth.jwksUrl,
       [DISABLE_SHARED_SECRET_JWT_ENV]: 'false',

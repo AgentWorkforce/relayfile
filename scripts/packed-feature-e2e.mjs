@@ -2,6 +2,8 @@
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 
 const root = process.cwd();
@@ -89,8 +91,14 @@ try {
   const mountBinary = join(consumer, 'node_modules', '@relayfile', `mount-${platform}`, 'bin', 'relayfile-mount');
   if (!existsSync(mountBinary)) throw new Error(`packed mount binary is absent: ${mountBinary}`);
 
-  const mountVersion = run(mountBinary, ['--version'], { cwd: consumer });
-  if (!mountVersion.stdout.trim()) throw new Error('packed mount returned no version');
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const port = listener.address().port;
+  await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+  run('npx', ['tsx', 'scripts/e2e.ts', '--ci', '--mount-binary', mountBinary], {
+    env: { RELAYFILE_PORT: String(port), RELAYFILE_WEBHOOK_RECEIVER_URL: '' },
+  });
 
   run('uv', ['build', 'packages/sdk/python', '--out-dir', packs]);
   const wheel = readdirSync(packs).find((name) => name.endsWith('.whl'));
