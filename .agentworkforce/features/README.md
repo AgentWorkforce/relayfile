@@ -1,6 +1,6 @@
 # Relayfile feature catalog
 
-`manifest.yaml` is the authoritative implementation-derived catalog. Its checked summary is **18 categories and 122 features**: 82 critical, 35 hot, and 5 standard; tier counts are 55/27/1/9/19/11 for tiers 1–6.
+`manifest.yaml` is the authoritative implementation-derived catalog. Its checked summary is **18 categories and 122 features**: 82 critical, 35 hot, and 5 standard; tier counts are 55/28/1/9/18/11 for tiers 1–6.
 
 Run:
 
@@ -26,3 +26,5 @@ Tier meanings:
 Use `critical-paths.md` to select product flows and `verify/procedures.md` for exact setup, commands, positive/negative assertions, cleanup, limits, and result semantics. Do not add a prose list of feature IDs; update the manifest and machine surface inventory together.
 
 The hourly guardian under `.agentworkforce/agents/relayfile-feature-guardian/` reads only the cloned catalog paths. Slack is optional, input-gated, and write-only. Its exact revisioned state fails closed on malformed data, ambiguous manifest shrink, HTTP/auth/CAS ambiguity, and receiptless delivery.
+
+The OSS catalog covers the Go runtime, local control plane, CLI, and SDK callers. The hosted data-plane Worker and provider integrations live in the [relayfile-cloud repository](https://github.com/AgentWorkforce/relayfile-cloud). Catalog entries for hosted routes describe client contracts and require separate hosted verification.

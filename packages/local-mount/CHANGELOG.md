@@ -6,7 +6,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_No unreleased changes._
+- Bootstrap point reads are capped at four concurrent requests and reuse verified objects from `~/.relayfile/cache/objects/<sha256>`. The store holds raw bytes only (no paths or other workspace metadata) and is capped at 1 GiB with least-recently-used eviction. HTTP and WebSocket overload retries use full jitter without shortening `Retry-After`.
+
+### Fixed
+
+- Mount event pagination now fails closed with an actionable malformed-pagination error when the server repeats or cycles a non-empty `nextCursor`, instead of spinning until the reconcile timeout.
+- `relayfile-mount --once` now exits nonzero when the initial pull has not completed, preventing a timed-out large bootstrap from being reported as a successful mount.
+- Fixed a false-failure regression from the change above: `--once` against a mount whose bootstrap had already completed in a prior run no longer reports "initial bootstrap incomplete" when that invocation's cycle hits an unrelated transient error or is cancelled.
+- `--once` now resumes a persisted bootstrap checkpoint after a cycle yields on a non-traversal timeout (e.g. outbox or digest work) with the checkpoint still in progress, instead of reporting that cycle's swallowed deadline as a bootstrap failure.
+- `--local-layout=scoped --once` with multiple `--remote-path` values no longer cancels a healthy scope's still-in-progress bootstrap just because a sibling scope hit its own bounded resume-cycle ceiling or stall bound. Every scope now runs to its own bounded `--once` completion; the aggregate exit is still nonzero if any scope failed. This suppression is narrowly scoped to `--once` and to that one specific, bounded outcome — a generic initialization or runtime error, an operator-actionable terminal bootstrap error (e.g. a wedged checkpoint), and any error at all outside `--once` (daemon mode) all still cancel siblings immediately, unchanged.
+- Fixed a precedence bug where a terminal bootstrap error (e.g. a wedged checkpoint) racing a concurrent cancellation in the same `--once` resume cycle could be reported as a generic "context cancelled" failure instead of the specific, operator-actionable terminal error, breaking `errors.As` for callers inspecting the cause.
+- `--once --full-reconcile` against a mount whose bootstrap had already completed in an unrelated prior run no longer reports success when this invocation's forced full reconcile itself fails (e.g. a tree/provider request error). `--full-reconcile` is an explicit request for a real reconcile cycle to run and succeed on that invocation; only a plain `--once` (no `--full-reconcile`) still treats a prior completion as exempting that cycle from an unrelated transient failure, per the false-failure fix above.
+- A write-only mount changed to mirror or pull-only no longer reuses a stale public completion marker when its first backfill cycle fails before publishing bootstrap progress; `--once` now follows the authoritative private mode-transition state and exits nonzero.
+- An incomplete but resumable `--once` bootstrap now exits with `EX_TEMPFAIL` (75), and the TypeScript mount launcher retries only that typed foreground outcome on the same mount and private checkpoint until its existing readiness deadline; fatal exits remain non-retryable.
+
+## [0.10.56] - 2026-09-08
+
+_No user-visible changes in this release._
+
+## [0.10.55] - 2026-09-07
+
+### Fixed
+
+- Large initial mounts now use resumable tree pagination and bounded bulk reads instead of an atomic workspace export. Persisted tree cursors rejected after a server cursor-version change are cleared once and restarted without granting snapshot-delete authority.
+
+## [0.10.54] - 2026-09-06
+
+_No user-visible changes in this release._
+
+## [0.10.52] - 2026-09-01
+
+_No user-visible changes in this release._
+
+## [0.10.50] - 2026-08-25
+
+_No user-visible changes in this release._
+
+## [0.10.49] - 2026-08-24
+
+_No user-visible changes in this release._
+
+## [0.10.48] - 2026-08-23
+
+_No user-visible changes in this release._
+
+## [0.10.47] - 2026-08-23
+
+_No user-visible changes in this release._
+
+## [0.10.46] - 2026-08-22
+
+_No user-visible changes in this release._
+
+## [0.10.45] - 2026-08-18
+
+_No user-visible changes in this release._
+
+## [0.10.44] - 2026-08-16
+
+_No user-visible changes in this release._
+
+## [0.10.43] - 2026-08-15
+
+_No user-visible changes in this release._
+
+## [0.10.42] - 2026-08-14
+
+_No user-visible changes in this release._
+
+## [0.10.41] - 2026-08-13
+
+_No user-visible changes in this release._
+
+## [0.10.40] - 2026-08-08
+
+_No user-visible changes in this release._
+
+## [0.10.39] - 2026-07-31
+
+### Fixed
+
+- Auto-sync no longer writes through a hardlink or a symlink at the destination. A hardlink inside the mount pointing at a file outside it, or a target swapped for a symlink between the check and the copy, could overwrite a file outside the mount or project directory. Content is now copied into a temporary sibling and renamed over the target, which replaces the directory entry rather than writing through it. The write is also atomic — readers never see a partial or zero-length file — and reflink cloning is unchanged.
+- Creating a destination directory no longer creates directories outside the root before refusing. Path components are created one at a time and a symlinked component is refused rather than traversed.
+
+## [0.10.38] - 2026-07-30
+
+_No user-visible changes in this release._
+
+## [0.10.37] - 2026-07-26
+
+_No user-visible changes in this release._
+
+## [0.10.36] - 2026-07-22
+
+_No user-visible changes in this release._
+
+## [0.10.35] - 2026-07-21
+
+_No user-visible changes in this release._
 
 ## [0.10.34] - 2026-07-21
 
@@ -614,7 +711,27 @@ Initial release.
 - Directory-only ignore patterns (e.g. `cache/`) match directories without swallowing like-named files.
 - README documenting the mount lifecycle, dotfile semantics, and auto-sync behavior. ([#48])
 
-[Unreleased]: https://github.com/AgentWorkforce/relayfile/compare/v0.10.34...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relayfile/compare/v0.10.56...HEAD
+[0.10.56]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.56
+[0.10.55]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.55
+[0.10.54]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.54
+[0.10.52]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.52
+[0.10.50]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.50
+[0.10.49]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.49
+[0.10.48]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.48
+[0.10.47]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.47
+[0.10.46]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.46
+[0.10.45]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.45
+[0.10.44]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.44
+[0.10.43]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.43
+[0.10.42]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.42
+[0.10.41]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.41
+[0.10.40]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.40
+[0.10.39]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.39
+[0.10.38]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.38
+[0.10.37]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.37
+[0.10.36]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.36
+[0.10.35]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.35
 [0.10.34]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.34
 [0.10.33]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.33
 [0.10.32]: https://github.com/AgentWorkforce/relayfile/releases/tag/v0.10.32

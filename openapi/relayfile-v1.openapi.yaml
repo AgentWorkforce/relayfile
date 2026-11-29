@@ -8,7 +8,11 @@ info:
     concurrency, async write-back operations, and event feeds.
 
     Security model:
-    - Agent and service access uses Bearer JWT with workspace and scope claims.
+    - Agent and service access uses a Bearer credential bound to a workspace
+      and scopes. In `jwks` mode (default) it is a relayauth-issued JWT; in
+      `introspection` and `dual` modes it is an opaque relaycontrol token
+      (`sh_at_` user access or `sh_wk_` workspace API token) verified by
+      relaycontrol's introspection endpoint. See `BearerAuth`.
     - Internal relay-cloud -> relayfile ingress uses HMAC-signed requests.
     - Correlation IDs are required for traceability and audit.
 servers:
@@ -33,7 +37,12 @@ paths:
       tags: [Admin]
       operationId: healthCheck
       summary: Health check endpoint
-      description: Returns a simple status indicator for load balancers and monitoring.
+      description: >-
+        Returns a simple status indicator for load balancers and monitoring.
+        Returns 503 when the configured state backend failed to load at
+        startup (the server is running on empty in-memory state, which only
+        happens with RELAYFILE_DEV_MODE enabled). The 503 body never includes
+        the underlying backend error.
       security: []
       responses:
         '200':
@@ -48,6 +57,25 @@ paths:
                   status:
                     type: string
                     enum: [ok]
+                  features:
+                    type: array
+                    items:
+                      type: string
+        '503':
+          description: State backend failed to load; the service is not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, error]
+                properties:
+                  status:
+                    type: string
+                    enum: [degraded]
+                  error:
+                    type: string
+                    enum: ['state backend failed to load']
 
   /v1/workspaces/{workspaceId}/fs/tree:
     get:
@@ -96,6 +124,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TreeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -115,18 +145,26 @@ paths:
       description: |
         Opens a WebSocket connection that streams filesystem events for the
         workspace in real time. Authentication is via a `token` query parameter
-        containing a valid JWT (same format as the Bearer token).
+        containing the same credential accepted as the Bearer token (a JWT in
+        `jwks` mode, an opaque relaycontrol token in `introspection`/`dual`).
 
-        The server sends JSON messages with `type`, `path`, `revision`, and
-        `timestamp` fields. The client may send `{"type":"ping"}` to keep the
-        connection alive; the server responds with `{"type":"pong"}`.
+        The server sends JSON messages with `eventId`, `type`, `path`,
+        `revision`, `contentHash`, and `timestamp` fields. Current create/update
+        events up to 1 MiB also carry `inlineContent: true`, `contentType`,
+        `content`, and optional `encoding`, allowing a mount to materialize the
+        revision without a follow-up read. Clients must validate `contentHash`
+        against decoded bytes before advancing their cursor. The client may
+        send `{"type":"ping"}` to keep the connection alive; the server
+        responds with `{"type":"pong"}`.
 
         Updated clients should pass `from=now` for live-only subscriptions, or
         an exclusive `cursor` event id to catch up only events after that
         cursor. Repeated `path` query parameters restrict both catch-up and
         live delivery to exact path/glob filters. Legacy clients that omit
         `from`, `cursor`, and `path` keep the historical recent-event catch-up
-        behavior.
+        behavior. If a live subscriber cannot keep up, the server closes with
+        WebSocket status 1013 at the first buffer gap; cursor-aware clients
+        reconnect using their last successfully applied `eventId`.
       security:
         - BearerAuth: [fs:read]
       parameters:
@@ -134,7 +172,7 @@ paths:
         - name: token
           in: query
           required: true
-          description: JWT token for authentication (same as Bearer token value)
+          description: Bearer credential for authentication (same value as the Authorization bearer; JWT or opaque relaycontrol token depending on the server auth mode)
           schema:
             type: string
         - name: from
@@ -215,6 +253,127 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /v1/workspaces/{workspaceId}/fs/bulk-read:
+    post:
+      tags: [Filesystem]
+      operationId: bulkReadFiles
+      summary: Read a bounded batch of files
+      description: |
+        Reads between 1 and 32 unique file paths in request order. Each path is
+        independently permission-checked and may return a typed per-file error.
+        Each path is limited to 4096 UTF-8 bytes and the aggregate path set to
+        32 KiB. The marshaled JSON request body is limited to 64 KiB.
+        The server rejects requests whose decoded successful content exceeds
+        32 MiB or whose encoded JSON response exceeds 64 MiB. A client that
+        receives `413 bulk_read_response_too_large` may retry the request with
+        smaller batches; if a singleton still receives that response, it may
+        fall back to a bounded point read. Clients may also fall back to point
+        reads when a server explicitly returns `501 bulk_read_unsupported`.
+        Overloads, transport failures, and ordinary not-found responses are
+        not compatibility signals.
+      security:
+        - BearerAuth: [fs:read]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/ForkId'
+      requestBody:
+        required: true
+        description: The marshaled JSON request body must not exceed 64 KiB.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkReadRequest'
+      responses:
+        '200':
+          description: Ordered file results and per-path errors
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkReadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '501':
+          description: Explicit compatibility signal from a server without bulk reads
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/workspaces/{workspaceId}/fs/merge:
+    post:
+      tags: [Filesystem]
+      operationId: mergeFile
+      summary: Three-way merge a stale file
+      description: |
+        Attempts an all-or-nothing three-way merge of the caller's proposed
+        content against the current live file. The go-top-level-functions-v1
+        strategy is restricted to Go files and merges top-level functions;
+        three-way-lines-v1 is a language-agnostic diff3-style merge over raw
+        text lines. The caller-supplied base revision and content must match
+        server-recorded provenance. A successful merge writes the complete
+        result; conflicts and ineligible inputs write nothing.
+      security:
+        - BearerAuth: [fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: '^/.*'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeRequest'
+      responses:
+        '200':
+          description: Merge applied successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Merge conflict or unverifiable merge base
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/MergeConflictErrorResponse'
+                  - $ref: '#/components/schemas/MergeBaseUnavailableErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: The requested merge strategy cannot process this file or content
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeIneligibleErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /v1/workspaces/{workspaceId}/fs/export:
     get:
       tags: [Filesystem]
@@ -222,8 +381,14 @@ paths:
       summary: Export all visible files in a workspace
       description: |
         Exports all files visible to the caller under effective permission rules.
-        Supports multiple output formats: JSON (default), tar (gzipped tarball),
-        or patch (unified diff format).
+        Supports multiple output formats: JSON (default), tar (gzipped tarball by default),
+        or raw tar when `format=tar&gzip=0`,
+        or patch (unified diff format). With `decode=github-working-tree`,
+        `pathPrefix` and `headSha` select a complete-v1 GitHub snapshot; the tar
+        entry names are repository-relative and preserve symlink and mode metadata.
+        `sourceArchive=1` requests the retained immutable GitHub archive when
+        available; responses set `X-Relayfile-Tar-Strip-Components: 1` because
+        GitHub archives wrap the repository in one top-level directory.
       security:
         - BearerAuth: [fs:read]
       parameters:
@@ -245,9 +410,53 @@ paths:
             type: string
             default: /
             pattern: '^/.*'
+        - name: decode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [github-working-tree]
+        - name: pathPrefix
+          in: query
+          required: false
+          description: Required with decode=github-working-tree.
+          schema:
+            type: string
+            pattern: '^/.*'
+        - name: headSha
+          in: query
+          required: false
+          description: Required with decode=github-working-tree.
+          schema:
+            type: string
+        - name: sourceProfile
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: gzip
+          in: query
+          required: false
+          description: Set to 0, false, no, or off to return an uncompressed raw tar stream with content type application/x-tar. Omit or set to 1 for gzip-compressed tar.
+          schema:
+            type: string
+            enum: ["0", "1", "false", "no", "off"]
+        - name: sourceArchive
+          in: query
+          required: false
+          description: Set to 1 with decode=github-working-tree to prefer the retained headSha-bound GitHub source archive. The server falls back to a generated verified tar when unavailable.
+          schema:
+            type: string
+            enum: ["1"]
       responses:
         '200':
           description: Export data in requested format
+          headers:
+            X-Relayfile-Tar-Strip-Components:
+              description: Number of leading tar path components the client must remove. Present only for retained GitHub source archives.
+              schema:
+                type: integer
+                enum: [1]
           content:
             application/json:
               schema:
@@ -255,6 +464,10 @@ paths:
                 items:
                   $ref: '#/components/schemas/FileReadResponse'
             application/gzip:
+              schema:
+                type: string
+                format: binary
+            application/x-tar:
               schema:
                 type: string
                 format: binary
@@ -267,6 +480,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1039,6 +1256,54 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /v1/workspaces/{workspaceId}/forks/{forkId}/rebase:
+    post:
+      tags: [Forks]
+      operationId: rebaseFork
+      summary: Rebase staged fork changes against the current workspace
+      description: |
+        Re-pins the fork to the current workspace revision. Staged paths whose
+        recorded base still matches live state are counted as clean. Paths that
+        diverged are returned as structured conflicts and remain unchanged in
+        the fork until explicitly resolved by rewriting or deleting them with
+        the reported `liveRevision` as `If-Match`.
+      security:
+        - BearerAuth: [fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: forkId
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: Fork rebased; any genuine path conflicts are returned as data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RebaseResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          description: Fork has expired and can no longer be rebased
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /v1/workspaces/{workspaceId}/ops/{opId}:
     get:
       tags: [Operations]
@@ -1167,6 +1432,313 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals:
+    post:
+      tags: [Sync]
+      operationId: issueCheckpointSeal
+      summary: Atomically certify a caller digest against durable workspace state
+      description: >-
+        Computes the canonical digest, workspace revision, and event cursor on
+        the server under the workspace mutation lock. The caller digest is only
+        a convergence assertion and is never copied into the seal. Issuance
+        requires sync:trigger plus fs:read and fs:write authority for the full
+        requested root. Generations are monotonic per workspace/root/session.
+      security:
+        - BearerAuth: [sync:trigger, fs:read, fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealRequest'
+      responses:
+        '201':
+          description: One-use checkpoint seal issued from durable server state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSeal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Digest divergence, stale generation, or conflicting issuance retry identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals/consume:
+    post:
+      tags: [Sync]
+      operationId: consumeCheckpointSeal
+      summary: Verify and consume a one-use checkpoint seal
+      description: >-
+        Recomputes durable digest, workspace revision, and event cursor before
+        atomically marking the seal consumed. Expired, replayed, identity-
+        mismatched, or remotely stale seals fail closed. A first successful
+        consume is replayable with the exact same consumer idempotency key and
+        bound identity until handback; consumed+unreleased ownership records are
+        never time-purged. Response-loss retries return the same consumed result.
+        Reusing that key for another seal or identity conflicts, while a
+        different key cannot reuse an already-consumed seal.
+      security:
+        - BearerAuth: [sync:trigger, fs:read, fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealConsumeRequest'
+      responses:
+        '200':
+          description: Seal verified against current durable state and consumed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSeal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Seal expired, replayed, or stale against durable state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals/recover-consume:
+    post:
+      tags: [Sync]
+      operationId: recoverConsumedCheckpointSeal
+      summary: Recover a committed consume after response loss without the seal token
+      description: >-
+        Looks up the durable tokenless consume receipt by the exact stable
+        consumer idempotency key and bound workspace/root/session/generation.
+        The authenticated AgentName must equal the principal that performed the
+        consume; refreshed credentials for that same principal are accepted.
+        A 404 authoritatively means no matching consume committed.
+      security:
+        - BearerAuth: [sync:trigger, fs:read]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealConsumeRecoveryRequest'
+      responses:
+        '200':
+          description: Exact durable tokenless consumed receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSeal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Consumer identity or authenticated principal conflicts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals/verify:
+    post:
+      tags: [Sync]
+      operationId: verifyConsumedCheckpointSeal
+      summary: Re-attest a consumed checkpoint seal against current durable state
+      description: >-
+        Requires the exact consumed receipt identity and independently recomputes
+        the durable digest, workspace revision, and event cursor under the server
+        lock. The one-use sealToken is neither accepted nor returned. Destination
+        clients combine this durable re-attestation with Relayfile's local
+        canonical digest verification; callers must not reproduce the digest
+        algorithm outside Relayfile. The authenticated AgentName must equal the
+        principal that consumed the seal.
+      security:
+        - BearerAuth: [sync:trigger, fs:read]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealVerifyRequest'
+      responses:
+        '200':
+          description: Consumed seal identity and current durable state match exactly
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSeal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Receipt is unconsumed, stale, tampered, or no longer matches durable state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals/handback:
+    post:
+      tags: [Sync]
+      operationId: handbackCheckpointSeal
+      summary: Drain and release consumed destination ownership
+      description: >-
+        The original destination consumer first prepares ownership handback
+        with its exact consumer idempotency key plus a separately stable
+        handback key, then commits that same prepared state after a closing
+        local scan. Prepare does not release ownership. The authenticated
+        AgentName must equal the principal that consumed it. The server
+        independently recomputes the final digest, workspace revision, and
+        event cursor under the mutation lock in both phases.
+        Consumed+unreleased ownership records do not expire; only an explicit
+        commit permits source resume. The sealToken is neither accepted nor
+        returned.
+      security:
+        - BearerAuth: [sync:trigger, fs:read, fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealHandbackRequest'
+      responses:
+        '200':
+          description: Handback durably prepared or destination ownership released with authoritative final state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSealOwnership'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Consumer mismatch, divergent final state, or conflicting handback retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/workspaces/{workspaceId}/sync/checkpoint-seals/resume:
+    post:
+      tags: [Sync]
+      operationId: resumeCheckpointSealSource
+      summary: Return released checkpoint ownership to the stopped source
+      description: >-
+        The stopped source presents the original one-use sealToken and a stable
+        resume idempotency key. Unconsumed seals can be cancelled directly;
+        consumed seals require an explicit destination handback first. Exact
+        retries are idempotent and the response never returns the sealToken.
+      security:
+        - BearerAuth: [sync:trigger, fs:read, fs:write]
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealResumeRequest'
+      responses:
+        '200':
+          description: Source ownership resumed or unconsumed seal cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSealOwnership'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Destination has not handed back or resume retry identity conflicts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1701,6 +2273,93 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /v1/admin/checkpoint-seals:
+    get:
+      tags: [Admin]
+      operationId: getAdminCheckpointSealRetention
+      summary: Inspect fail-closed checkpoint seals awaiting source resume
+      description: >-
+        Returns a bearer-free per-workspace count and deterministic record list
+        for checkpoint seals whose source has not durably resumed. Records are
+        never removed merely because a lease or seal expired.
+      security:
+        - BearerAuth: [admin:read]
+        - BearerAuth: [admin:replay]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: workspaceId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Unresumed checkpoint ownership metrics and records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSealRetentionSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/admin/checkpoint-seals/{sealId}/reconcile-source:
+    post:
+      tags: [Admin]
+      operationId: reconcileAdminCheckpointSealSource
+      summary: Break-glass reconciliation after externally proving source readiness
+      description: >-
+        Requires admin:replay, an exact durable identity/status fence, a stable
+        idempotency key, and confirmSourceReady=true. Consumed and unreleased
+        destination ownership can never be overridden here. Eligible
+        unconsumed or destination-released records become bounded
+        source-resumed tombstones and their consumer-key binding is removed.
+      security:
+        - BearerAuth: [admin:replay]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: sealId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointSealAdminReconcileRequest'
+      responses:
+        '200':
+          description: Exact reconciled source-resumed tombstone
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointSealRetentionRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Identity/status conflict or destination ownership remains unreleased
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /v1/admin/replay/envelope/{envelopeId}:
     post:
       tags: [Admin]
@@ -2073,15 +2732,23 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: JWT or opaque relaycontrol token (mode-dependent)
       description: |
-        JWT must include workspace and agent claims.
-        Required claims:
-        - workspace_id
-        - agent_name
-        - scopes
-        - exp
-        - aud=relayfile
+        The accepted credential depends on the server's `RELAYFILE_AUTH_MODE`:
+
+        - `jwks` (default): an RS256 JWT verified against `RELAYAUTH_JWKS_URL`.
+          Required claims: workspace_id, agent_name, scopes, exp, aud=relayfile.
+        - `introspection`: an opaque relaycontrol token (`sh_at_` user access
+          token or `sh_wk_` workspace API token). relayfile verifies it with
+          `POST /internal/v1/auth/introspect` on relaycontrol and takes
+          workspace, principal and scopes from the introspection response.
+          JWTs are not accepted in this mode.
+        - `dual`: `sh_at_`/`sh_wk_` tokens go to introspection, JWT-shaped
+          tokens to JWKS; there is no cross-fallback.
+
+        In every mode the credential must be bound to the requested workspace
+        and carry the scope the endpoint requires. An unreachable introspection
+        endpoint answers 503 with error code `unavailable`.
     InternalHmacAuth:
       type: apiKey
       in: header
@@ -2217,7 +2884,14 @@ components:
           type: string
         type:
           type: string
-          enum: [file, dir]
+          enum: [file, dir, symlink]
+        target:
+          type: string
+          description: Relative symlink target when type is symlink.
+        mode:
+          type: integer
+          minimum: 0
+          description: POSIX permission bits when present.
         revision:
           type: string
         contentHash:
@@ -2288,6 +2962,10 @@ components:
         nextCursor:
           type: string
           nullable: true
+        totalFiles:
+          type: integer
+          minimum: 0
+          description: Total caller-visible files below path before pagination; omitted by older servers.
 
     FileReadResponse:
       type: object
@@ -2305,6 +2983,14 @@ components:
           type: string
         content:
           type: string
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
@@ -2317,6 +3003,61 @@ components:
           format: date-time
         semantics:
           $ref: '#/components/schemas/FileSemantics'
+
+    BulkReadRequest:
+      type: object
+      additionalProperties: false
+      required: [paths]
+      properties:
+        paths:
+          type: array
+          description: Unique file paths. Each path is at most 4096 UTF-8 bytes and the aggregate UTF-8 path bytes are at most 32 KiB.
+          minItems: 1
+          maxItems: 32
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 4096
+            pattern: '^/.*'
+
+    BulkReadFileError:
+      type: object
+      additionalProperties: false
+      required: [status, code, message]
+      properties:
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        code:
+          type: string
+        message:
+          type: string
+
+    BulkReadFileResult:
+      oneOf:
+        - $ref: '#/components/schemas/FileReadResponse'
+        - type: object
+          additionalProperties: false
+          required: [path, error]
+          properties:
+            path:
+              type: string
+            error:
+              $ref: '#/components/schemas/BulkReadFileError'
+
+    BulkReadResponse:
+      type: object
+      additionalProperties: false
+      required: [files]
+      properties:
+        files:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/BulkReadFileResult'
 
     FileWriteRequest:
       type: object
@@ -2331,8 +3072,123 @@ components:
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         semantics:
           $ref: '#/components/schemas/FileSemantics'
+
+    MergeRequest:
+      type: object
+      additionalProperties: false
+      required: [strategy, content, baseRevision, baseContent]
+      properties:
+        strategy:
+          type: string
+          enum: [go-top-level-functions-v1, three-way-lines-v1]
+        content:
+          type: string
+          description: The caller's proposed complete file content (mine).
+        baseRevision:
+          type: string
+          minLength: 1
+          description: Revision from which baseContent was read.
+        baseContent:
+          type: string
+          description: Complete file content read at baseRevision.
+        contentType:
+          type: string
+          default: text/plain
+        contentIdentity:
+          $ref: '#/components/schemas/ContentIdentity'
+
+    MergeResponse:
+      type: object
+      additionalProperties: false
+      required: [targetRevision, strategy, baseRevision, mergedAgainstRevision]
+      properties:
+        targetRevision:
+          type: string
+          description: Revision created by the successful merged write.
+        strategy:
+          type: string
+          enum: [go-top-level-functions-v1, three-way-lines-v1]
+        baseRevision:
+          type: string
+          description: Caller-supplied revision used as the verified merge base.
+        mergedAgainstRevision:
+          type: string
+          description: Live workspace revision against which the result was merged.
+
+    MergeConflictDetail:
+      type: object
+      additionalProperties: false
+      required: [unit, reason]
+      properties:
+        unit:
+          type: string
+          description: Conflicting Go function/method or line range.
+        reason:
+          type: string
+        base:
+          type: string
+        mine:
+          type: string
+        theirs:
+          type: string
+
+    MergeConflictErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, currentRevision, conflicts]
+      properties:
+        code:
+          type: string
+          enum: [merge_conflict]
+        message:
+          type: string
+        correlationId:
+          type: string
+        currentRevision:
+          type: string
+        conflicts:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/MergeConflictDetail'
+
+    MergeBaseUnavailableErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId]
+      properties:
+        code:
+          type: string
+          enum: [merge_base_unavailable]
+        message:
+          type: string
+        correlationId:
+          type: string
+
+    MergeIneligibleErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, reason]
+      properties:
+        code:
+          type: string
+          enum: [merge_ineligible]
+        message:
+          type: string
+        correlationId:
+          type: string
+        reason:
+          type: string
 
     FileQueryItem:
       type: object
@@ -2426,10 +3282,12 @@ components:
             - sync.ignored
             - sync.suppressed
             - sync.stale
+            - sync.reconcile
             - writeback.failed
             - writeback.succeeded
         path:
           type: string
+          description: Empty for pathless control events such as sync.reconcile; clients must not infer a file path.
         revision:
           type: string
         contentHash:
@@ -2445,6 +3303,21 @@ components:
         timestamp:
           type: string
           format: date-time
+        typeMetadata:
+          $ref: '#/components/schemas/FileTypeMetadata'
+
+    FileTypeMetadata:
+      type: object
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
 
     EventFeedResponse:
       type: object
@@ -3088,6 +3961,351 @@ components:
           type: string
           maxLength: 1000
 
+    CheckpointSealRetentionRecord:
+      type: object
+      additionalProperties: false
+      required: [sealId, workspaceId, root, sessionId, generation, ownershipStatus, issuedAt, expiresAt]
+      properties:
+        sealId:
+          type: string
+        workspaceId:
+          type: string
+        root:
+          type: string
+        sessionId:
+          type: string
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        ownershipStatus:
+          type: string
+          enum: [unconsumed, consumed, released, source-resumed]
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        consumedAt:
+          type: string
+          format: date-time
+        handbackReleasedAt:
+          type: string
+          format: date-time
+        sourceResumedAt:
+          type: string
+          format: date-time
+        adminReconciledAt:
+          type: string
+          format: date-time
+
+    CheckpointSealRetentionSummary:
+      type: object
+      additionalProperties: false
+      required: [generatedAt, unresumedTotal, unresumedByWorkspace, records]
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        unresumedTotal:
+          type: integer
+          minimum: 0
+        unresumedByWorkspace:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/CheckpointSealRetentionRecord'
+
+    CheckpointSealAdminReconcileRequest:
+      type: object
+      additionalProperties: false
+      required: [workspaceId, root, sessionId, generation, expectedOwnershipStatus, reconciliationIdempotencyKey, confirmSourceReady]
+      properties:
+        workspaceId:
+          type: string
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        expectedOwnershipStatus:
+          type: string
+          enum: [unconsumed, released]
+        reconciliationIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        confirmSourceReady:
+          type: boolean
+          const: true
+
+    CheckpointSealRequest:
+      type: object
+      additionalProperties: false
+      required: [root, sessionId, generation, expectedDigest, issuanceIdempotencyKey]
+      properties:
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        expectedDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: Local convergence assertion; the server independently computes and seals its own digest.
+        issuanceIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+          description: >-
+            Stable source-attempt identity persisted before issuance. If a
+            response is lost, an exact retry preserves the seal attestation,
+            atomically rotates its one-use bearer, and invalidates the lost
+            token. Reusing the key for another request or issuer conflicts.
+        ttlSeconds:
+          type: integer
+          minimum: 0
+          maximum: 300
+
+    CheckpointSealConsumeRequest:
+      type: object
+      additionalProperties: false
+      required: [sealToken, root, sessionId, generation, consumerIdempotencyKey]
+      properties:
+        sealToken:
+          type: string
+          minLength: 32
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        consumerIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+          description: Stable Cloud acquire-attempt id persisted before the first consume request.
+
+    CheckpointSealConsumeRecoveryRequest:
+      type: object
+      additionalProperties: false
+      required: [root, sessionId, generation, consumerIdempotencyKey]
+      properties:
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        consumerIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+
+    CheckpointSealVerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [sealId, root, sessionId, generation, digest, workspaceRevision, eventCursor, issuedAt, expiresAt, consumedAt]
+      properties:
+        sealId:
+          type: string
+          minLength: 1
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        workspaceRevision:
+          type: string
+          pattern: '^(0|rev_[0-9]+)$'
+        eventCursor:
+          type: string
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        consumedAt:
+          type: string
+          format: date-time
+
+    CheckpointSealHandbackRequest:
+      type: object
+      additionalProperties: false
+      required: [phase, sealId, root, sessionId, generation, consumedAt, consumerIdempotencyKey, handbackIdempotencyKey, expectedDigest]
+      properties:
+        phase:
+          type: string
+          enum: [prepare, commit]
+        sealId:
+          type: string
+          minLength: 1
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        consumedAt:
+          type: string
+          format: date-time
+        consumerIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        handbackIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        expectedDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+
+    CheckpointSealResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [sealToken, root, sessionId, generation, resumeIdempotencyKey]
+      properties:
+        sealToken:
+          type: string
+          minLength: 32
+        root:
+          type: string
+          pattern: '^/'
+        sessionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        resumeIdempotencyKey:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$'
+
+    CheckpointSealOwnership:
+      type: object
+      additionalProperties: false
+      required: [sealId, workspaceId, root, sessionId, generation, status, digest, workspaceRevision, eventCursor]
+      properties:
+        sealId:
+          type: string
+        workspaceId:
+          type: string
+        root:
+          type: string
+        sessionId:
+          type: string
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        status:
+          type: string
+          enum: [prepared, released, source-resumed]
+        digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        workspaceRevision:
+          type: string
+          pattern: '^(0|rev_[0-9]+)$'
+        eventCursor:
+          type: string
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
+        consumedAt:
+          type: string
+          format: date-time
+        preparedAt:
+          type: string
+          format: date-time
+        releasedAt:
+          type: string
+          format: date-time
+        sourceResumedAt:
+          type: string
+          format: date-time
+
+    CheckpointSeal:
+      type: object
+      additionalProperties: false
+      required: [sealId, workspaceId, root, sessionId, generation, digest, workspaceRevision, eventCursor, issuedAt, expiresAt]
+      properties:
+        sealId:
+          type: string
+        sealToken:
+          type: string
+          description: Opaque one-use bearer returned only at issuance; omitted after consume.
+        workspaceId:
+          type: string
+        root:
+          type: string
+        sessionId:
+          type: string
+        generation:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 18446744073709551615
+        digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        workspaceRevision:
+          type: string
+          pattern: '^(0|rev_[0-9]+)$'
+        eventCursor:
+          type: string
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        consumedAt:
+          type: string
+          format: date-time
+
     SyncStatusResponse:
       type: object
       additionalProperties: false
@@ -3553,12 +4771,32 @@ components:
         encoding:
           type: string
           description: Content encoding, e.g. "base64" for binary data
+        type:
+          type: string
+          enum: [file, symlink]
+        target:
+          type: string
+        mode:
+          type: integer
+          minimum: 0
         contentIdentity:
           $ref: '#/components/schemas/ContentIdentity'
         writebackIntent:
           type: string
           enum: [update]
           description: Explicit agent-authored writeback intent for canonical provider record updates.
+        ifMatch:
+          type: string
+          description: >-
+            Optional per-file optimistic-concurrency precondition, same
+            semantics as the single-file write's If-Match header: "0"
+            creates only if the path is absent, an exact revision requires
+            an unchanged base, and "*" forces. Omitted or empty means
+            no check (unconditional overwrite), preserving prior behavior
+            for callers that don't track revisions. Honored on both the
+            workspace bulk-write path and the fork bulk-write path (when
+            forkId is set) — for a fork write, the compared revision is the
+            path's current revision within the fork's merged view.
 
     ContentIdentity:
       type: object
@@ -3589,6 +4827,12 @@ components:
           type: string
         message:
           type: string
+        expectedRevision:
+          type: string
+          description: Present when code is "conflict" — the ifMatch value the caller sent.
+        currentRevision:
+          type: string
+          description: Present when code is "conflict" and the path exists — the file's actual current revision.
 
     BulkWriteWritebackResult:
       type: object
@@ -3786,28 +5030,77 @@ components:
           minimum: 0
           description: Number of files deleted from the workspace.
 
+    RebaseResponse:
+      type: object
+      additionalProperties: false
+      required: [parentRevision, cleanCount, conflicts]
+      properties:
+        parentRevision:
+          type: string
+          description: Current workspace revision to which the fork was re-pinned.
+        cleanCount:
+          type: integer
+          minimum: 0
+          description: Number of staged paths whose recorded base still matched live state.
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/RebaseConflict'
+
+    RebaseConflict:
+      type: object
+      additionalProperties: false
+      required: [path, forkType, liveExists, liveRevision]
+      properties:
+        path:
+          type: string
+        forkType:
+          type: string
+          enum: [write, delete]
+        liveExists:
+          type: boolean
+        liveRevision:
+          type: string
+        liveContentPreview:
+          type: string
+          maxLength: 4000
+
     ForkCommitConflictResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [currentRevision]
-          properties:
-            currentRevision:
-              type: string
-              description: Current revision of the moved parent directory.
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        currentRevision:
+          type: string
+          description: Current revision of the moved parent directory.
 
     ConflictErrorResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [expectedRevision, currentRevision]
-          properties:
-            expectedRevision:
-              type: string
-            currentRevision:
-              type: string
-            currentContentPreview:
-              type: string
-              maxLength: 4000
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, expectedRevision, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        expectedRevision:
+          type: string
+        currentRevision:
+          type: string
+        currentContentPreview:
+          type: string
+          maxLength: 4000

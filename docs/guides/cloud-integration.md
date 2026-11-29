@@ -4,17 +4,19 @@ Hosted Agent Relay is the managed cloud path for provider-backed files. Agent Re
 
 ## Hosted Agent Relay
 
-Use the `setting-up-relayfile` skill from [AgentWorkforce/skills#28](https://github.com/AgentWorkforce/skills/pull/28) when an agent needs provider-backed files from `agentrelay.com`.
+From the project where the agent will work, run the clean-machine quickstart:
 
 ```bash
-relayfile setup \
-  --provider notion \
-  --workspace my-agent \
-  --local-dir ./relayfile-mount \
-  --no-open
+npx relayfile@latest
 ```
 
-The skill covers the full hosted flow: cloud login, workspace creation, provider OAuth, initial sync, local mount verification, writeback checks, and recovery guidance. No relayfile server, relayauth service, Nango instance, adapter, or worker has to run on the user's machine.
+Relayfile owns the full hosted flow: Google sign-in, automatic account and workspace creation, GitHub OAuth, initial sync, and the local mount. No invite code, separate Agent Relay CLI, copied token, relayfile server, relayauth service, Nango instance, adapter, or worker has to run on the user's machine.
+
+Use the explicit form for a different provider or workspace:
+
+```bash
+npx relayfile@latest setup --provider notion --workspace my-agent --local-dir ./relayfile-mount
+```
 
 After setup, hand the agent the mount path:
 
@@ -23,6 +25,34 @@ export RELAYFILE_LOCAL_DIR="$PWD/relayfile-mount"
 ```
 
 The agent should read and write under `$RELAYFILE_LOCAL_DIR/<provider>/...` instead of calling provider APIs directly.
+
+### GitLab project and group tokens
+
+To create a workspace with a project token:
+
+```bash
+relayfile setup --provider gitlab-pat --backend nango --workspace my-agent --local-dir ./relayfile-mount
+```
+
+Alternatively, connect a group token to an existing workspace that has no
+GitLab connection:
+
+```bash
+relayfile integration connect gitlab-group-token --backend nango --workspace existing-workspace --wait-sync
+```
+
+Enter the token in the hosted Nango Connect page. Both variants use the logical
+provider `gitlab` and the same `/gitlab` filesystem tree as OAuth. The CLI keeps
+the selected auth config in saved connection metadata, polls GitLab status,
+and waits for GitLab sync without creating a separate token-provider directory.
+To change an existing OAuth connection to a token, disconnect it first; the
+CLI does not treat an OAuth connection as satisfying an explicit token request.
+
+Developer-scoped project tokens need a Maintainer to configure project hooks.
+Follow Cloud's [GitLab token setup guide](https://github.com/AgentWorkforce/cloud/blob/trunk/docs/flows/gitlab-token-connections.md)
+to select projects and configure externally managed hooks before validating a
+hosted listener. A successful connection alone does not verify webhook delivery
+or a listener run.
 
 ## Local OSS vs Hosted Cloud
 

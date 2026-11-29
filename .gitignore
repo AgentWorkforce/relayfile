@@ -60,6 +60,12 @@ bin/
 !packages/mount-*/bin/.gitkeep
 packages/mount-*/bin/relayfile-mount
 
+# CLI platform packages: same arrangement as the mount packages above.
+!packages/cli-*/bin/
+!packages/cli-*/bin/.gitkeep
+packages/cli-*/bin/relayfile-cli
+packages/cli-*/bin/relayfile-cli.exe
+
 # Agent tool configs
 .factory/
 .gemini/
@@ -68,9 +74,6 @@ opencode.json
 site/node_modules/
 site/dist/
 
-# observer
-.next/
-packages/file-observer/out/
 packages/agents/dist
 .scratch/
 .workflow-artifacts/
@@ -84,3 +87,6 @@ packages/agents/dist
 !.agentworkforce/agents/relayfile-feature-guardian/
 !.agentworkforce/agents/relayfile-feature-guardian/**
 packages/**/.claude/
+
+# Backend-neutral conformance evidence is uploaded by CI, never committed.
+artifacts/conformance/

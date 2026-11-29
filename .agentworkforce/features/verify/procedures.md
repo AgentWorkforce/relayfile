@@ -60,7 +60,7 @@ The EXIT trap calls `vf_cleanup`, which requires the fixture marker and a `relay
 
 ### Automation limits
 
-Report setup, supervisor mutation, observer browser launch, and destructive stop/restart against a real daemon as `MANUAL` unless a disposable service fixture is supplied. The raw Go version fallback may differ from release-injected builds; report the observed value rather than rewriting it.
+Report setup, supervisor mutation, and destructive stop/restart against a real daemon as `MANUAL` unless a disposable service fixture is supplied. The raw Go version fallback may differ from release-injected builds; report the observed value rather than rewriting it.
 
 ### Reporting
 
@@ -831,7 +831,7 @@ if [[ -n "${RELAYFILE_TEST_POSTGRES_DSN:-}" ]]; then vf_result PASS server-backe
 
 ### Prerequisites
 
-Local Go/Node for dashboard/admin tests; hosted observer/change/webhook checks need `RELAYFILE_LIVE=1` and disposable credentials.
+Local Go/Node for dashboard/admin tests; hosted change/webhook checks need `RELAYFILE_LIVE=1` and disposable credentials.
 
 ### Isolated setup
 
@@ -845,14 +845,12 @@ trap vf_cleanup EXIT
 
 ```bash
 go test ./internal/httpapi -run 'Test.*(Dashboard|Admin|Ingress|Sync|Backend)' -count=1 | tee "$VF_CASE_ROOT/go.log"
-npm run test --workspace=@relayfile/file-observer | tee "$VF_CASE_ROOT/ui.log"
 ```
 
 ### Positive assertions
 
 ```bash
 grep -q '^ok' "$VF_CASE_ROOT/go.log"
-grep -Eqi 'pass|passed' "$VF_CASE_ROOT/ui.log"
 ```
 
 ### Negative assertions
@@ -865,16 +863,16 @@ rg -q 'admin:read|alertsTruncated|nextCursor' internal/httpapi/*_test.go openapi
 
 ### Cleanup
 
-Stop the local observer/server fixture and delete only a hosted webhook subscription created by this run. Confirm deletion before removing local evidence.
+Stop the local server fixture and delete only a hosted webhook subscription created by this run. Confirm deletion before removing local evidence.
 
 ### Automation limits
 
-Local dashboard/admin/UI is deterministic. Hosted observer, retained changes, public receiver delivery, DLQ, and replay are `SKIP` without live inputs. Browser visual confirmation is `MANUAL`.
+Local dashboard/admin verification is deterministic. Hosted retained changes, public receiver delivery, DLQ, and replay are `SKIP` without live inputs. Browser visual confirmation is `MANUAL`.
 
 ### Reporting
 
 ```bash
-vf_result PASS cloud-observer-status-and-alerts 'local dashboard, admin status, alerts, scope negative, and observer tests passed; hosted surfaces reported separately'
+vf_result PASS cloud-observer-status-and-alerts 'local dashboard, admin status, alerts, and scope negative tests passed; hosted surfaces reported separately'
 ```
 
 ## packed-artifacts-and-release-smoke

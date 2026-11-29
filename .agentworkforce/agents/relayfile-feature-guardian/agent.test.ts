@@ -170,7 +170,7 @@ describe('manifest clone and selection', () => {
   it('uses the target validator and rejects malformed routes, locations, surfaces, and totals', () => {
     assert.throws(() => parseFeatures('version: 1.0\ncategories: {}'), /target validator.*version must be 1.1/);
     for (const mutate of [
-      (raw: string) => raw.replace("updated: '2026-07-21'", 'updated: no'),
+      (raw: string) => raw.replace(/^updated: .*$/m, 'updated: no'),
       (raw: string) => raw.replace('    cli: cli-discovery-and-lifecycle\n', ''),
       (raw: string) => raw.replace('        locations: [cmd/relayfile-cli/main.go]', '        locations: [../outside]'),
       (raw: string) => raw.replace("        covers: ['cli:relayfile help', 'cli-alias:-h=>help', 'cli-alias:--help=>help']", '        covers: []'),

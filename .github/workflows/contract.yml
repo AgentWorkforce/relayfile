@@ -6,6 +6,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   contract:
     runs-on: ubuntu-latest
@@ -40,3 +43,14 @@ jobs:
 
       - name: Validate contract surface
         run: ./scripts/check-contract-surface.sh
+
+      - name: Validate mount qualification producer contract
+        run: |
+          node --test scripts/validate-mount-qualification-workflow.test.mjs
+          node scripts/validate-mount-qualification-workflow.mjs
+
+      - name: Validate protected release workflows
+        run: |
+          ./scripts/check-publish-workflow.sh
+          ./scripts/check-publish-workflow.sh .github/workflows/publish-python.yml
+          ./scripts/test-check-publish-workflow.sh

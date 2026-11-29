@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	mathrand "math/rand/v2"
 	"mime"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -32,9 +34,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/agentworkforce/relayfile/internal/delegatedauth"
+	"github.com/agentworkforce/relayfile/internal/mountlease"
+	"github.com/agentworkforce/relayfile/internal/mountscope"
+	"github.com/agentworkforce/relayfile/internal/mountstate"
 	"github.com/agentworkforce/relayfile/internal/mountsync"
 	"github.com/agentworkforce/relayfile/internal/relayfile"
 	"github.com/agentworkforce/relayfile/internal/writeback"
@@ -48,22 +54,44 @@ const (
 	defaultServerURL                          = "https://file.agentrelay.com"
 	defaultCloudAPIURL                        = "https://agentrelay.com/cloud"
 	defaultRelaycastAPIURL                    = "https://gateway.relaycast.dev"
-	defaultObserverURL                        = "https://agentrelay.com/observer/file"
 	minAgentRelayCLIVersion                   = "8.7.0"
 	messagingOnlyRelayfileWorkspaceNameSuffix = " (Relayfile)"
 	configDirName                             = ".relayfile"
-	websocketReconcileEvery                   = 10
 	defaultMountMode                          = "poll"
 	defaultMountInterval                      = 30 * time.Second
+	defaultEventSilenceThreshold              = 24 * time.Hour
+	setupIntentPrintedEnv                     = "RELAYFILE_NPM_SETUP_INTENT_PRINTED"
+	defaultSetupLocalDir                      = "./relayfile-mount"
 	minMountPollInterval                      = 5 * time.Second
 	defaultMountTimeout                       = 15 * time.Second
 )
+
+const setupIntent = "Relayfile setup. This signs you in, connects an integration, and prepares a local VFS mount."
+
+// programNameEnv lets a host that mounts this binary say how users reach it.
+//
+// `agent-relay file <cmd>` runs this binary through @relayfile/sdk's Relay CLI
+// surface. Someone who arrived that way installed `agent-relay`, not
+// `relayfile`, so telling them to "run relayfile login" sends them to a binary
+// they do not have. The surface sets this; direct users leave it unset and see
+// the name they actually typed.
+const programNameEnv = "RELAYFILE_PROGRAM_NAME"
+
+// programName is how the user invokes this binary, for messages that instruct
+// them to run something. Defaults to the binary's own name.
+func programName() string {
+	if name := strings.TrimSpace(os.Getenv(programNameEnv)); name != "" {
+		return name
+	}
+	return "relayfile"
+}
 
 var relayfileVersion = relayfileDefaultVersion
 
 var relayIntegrationBindingsMu sync.Mutex
 
 var agentRelayWorkspaceKeyInResolverError = regexp.MustCompile(`(?:[?&]key=|/api/v1/workspaces/)(rk_live_[A-Za-z0-9_-]+)`)
+var usableAgentRelayWorkspaceKeyPattern = regexp.MustCompile(`^rk_live_[A-Za-z0-9_-]+$`)
 
 // defaultJoinScopes are the scopes minted for every delegated-credential
 // workspace join. ops:read is required for writeback op-status polling
@@ -84,15 +112,6 @@ type cloudCredentials struct {
 	AccessToken          string `json:"accessToken"`
 	AccessTokenExpiresAt string `json:"accessTokenExpiresAt,omitempty"`
 	UpdatedAt            string `json:"updatedAt,omitempty"`
-}
-
-type agentRelayCloudSession struct {
-	APIURL      string `json:"apiUrl"`
-	AccessToken string `json:"accessToken"`
-	Auth        struct {
-		APIURL      string `json:"apiUrl"`
-		AccessToken string `json:"accessToken"`
-	} `json:"auth"`
 }
 
 type agentRelayActiveWorkspace struct {
@@ -116,23 +135,24 @@ type agentRelayMessagingOnlyWorkspaceError struct {
 
 func (e *agentRelayMessagingOnlyWorkspaceError) Error() string {
 	name := strings.TrimSpace(e.Name)
-	setupCommand := "relayfile setup --workspace <name>"
+	setupCommand := programName() + " setup --workspace <name>"
 	workspaceLabel := "active Agent Relay workspace"
 	if name != "" {
-		setupCommand = "relayfile setup --workspace " + strconv.Quote(name)
+		setupCommand = programName() + " setup --workspace " + strconv.Quote(name)
 		workspaceLabel = "Agent Relay workspace " + strconv.Quote(name)
 	}
 	return fmt.Sprintf(
-		"%s is messaging-only (Relaycast-only) and is not Relayfile-backed. Run `%s` to create a separate Relayfile-backed workspace, or rerun `relayfile login --provision-messaging-only` to provision one automatically. The messaging workspace and its key will remain unchanged.",
+		"%s is messaging-only (Relaycast-only) and is not Relayfile-backed. Run `%s` to create a separate Relayfile-backed workspace, or rerun `%s login --provision-messaging-only` to provision one automatically. The messaging workspace and its key will remain unchanged.",
 		workspaceLabel,
 		setupCommand,
+		programName(),
 	)
 }
 
 type agentRelayInvalidWorkspaceKeyError struct{}
 
 func (*agentRelayInvalidWorkspaceKeyError) Error() string {
-	return "the active Agent Relay workspace key is invalid or unknown: Cloud could not resolve it and Relaycast rejected it. Run `agent-relay workspace list`, switch to a valid workspace with `agent-relay workspace switch <name>`, or create a Relayfile-backed workspace with `relayfile setup --workspace <name>`."
+	return fmt.Sprintf("the active Agent Relay workspace key is invalid or unknown: Cloud could not resolve it and Relaycast rejected it. Run `agent-relay workspace list`, switch to a valid workspace with `agent-relay workspace switch <name>`, or create a Relayfile-backed workspace with `%s setup --workspace <name>`.", programName())
 }
 
 type workspaceCatalog struct {
@@ -141,17 +161,34 @@ type workspaceCatalog struct {
 }
 
 type workspaceRecord struct {
-	Name             string   `json:"name"`
-	ID               string   `json:"id,omitempty"`
-	RelayWorkspaceID string   `json:"relayWorkspaceId,omitempty"`
-	CreatedAt        string   `json:"createdAt"`
-	LastUsedAt       string   `json:"lastUsedAt,omitempty"`
-	LocalDir         string   `json:"localDir,omitempty"`
-	Server           string   `json:"server,omitempty"`
-	CloudAPIURL      string   `json:"cloudApiUrl,omitempty"`
-	AgentName        string   `json:"agentName,omitempty"`
-	Scopes           []string `json:"scopes,omitempty"`
-	Timezone         string   `json:"timezone,omitempty"`
+	Name             string                `json:"name"`
+	ID               string                `json:"id,omitempty"`
+	RelayWorkspaceID string                `json:"relayWorkspaceId,omitempty"`
+	CreatedAt        string                `json:"createdAt"`
+	LastUsedAt       string                `json:"lastUsedAt,omitempty"`
+	LocalDir         string                `json:"localDir,omitempty"`
+	Server           string                `json:"server,omitempty"`
+	CloudAPIURL      string                `json:"cloudApiUrl,omitempty"`
+	AgentName        string                `json:"agentName,omitempty"`
+	Scopes           []string              `json:"scopes,omitempty"`
+	Timezone         string                `json:"timezone,omitempty"`
+	RemotePaths      []string              `json:"remotePaths,omitempty"`
+	LocalLayout      string                `json:"localLayout,omitempty"`
+	MountStateFile   string                `json:"mountStateFile,omitempty"`
+	MountStateDir    string                `json:"mountStateDir,omitempty"`
+	MountKind        string                `json:"mountKind,omitempty"`
+	Views            []workspaceViewRecord `json:"views,omitempty"`
+	mountStateSet    bool
+}
+
+// workspaceViewRecord is a local projection of a subtree from the one
+// canonical workspace mirror. A view is intentionally not another mirror:
+// its local directory is a symlink into LocalDir, so one daemon retains sole
+// ownership of the watcher, event cursor, private state, and durable outbox.
+type workspaceViewRecord struct {
+	RemotePath string `json:"remotePath"`
+	LocalDir   string `json:"localDir"`
+	CreatedAt  string `json:"createdAt,omitempty"`
 }
 
 type apiClient struct {
@@ -314,6 +351,22 @@ type cloudWorkspaceCreateResponse struct {
 	Name         string `json:"name,omitempty"`
 }
 
+type cloudWorkspaceResolveResponse struct {
+	CloudWorkspaceID     string `json:"cloudWorkspaceId"`
+	RelayfileWorkspaceID string `json:"relayfileWorkspaceId"`
+	Provisioned          bool   `json:"provisioned"`
+}
+
+type cloudWorkspaceSummary struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+type cloudWorkspaceListResponse struct {
+	Workspaces []cloudWorkspaceSummary `json:"workspaces"`
+}
+
 type cloudRelayfileDelegatedTokenRequest struct {
 	AgentName string   `json:"agentName,omitempty"`
 	Scopes    []string `json:"scopes,omitempty"`
@@ -325,18 +378,27 @@ type cloudConnectSessionRequest struct {
 }
 
 type cloudConnectSessionResponse struct {
-	Token        string `json:"token,omitempty"`
-	ExpiresAt    string `json:"expiresAt,omitempty"`
-	ConnectLink  string `json:"connectLink,omitempty"`
-	ConnectionID string `json:"connectionId,omitempty"`
-	Backend      string `json:"backend,omitempty"`
+	Token                string `json:"token,omitempty"`
+	ExpiresAt            string `json:"expiresAt,omitempty"`
+	ConnectLink          string `json:"connectLink,omitempty"`
+	ConnectionID         string `json:"connectionId,omitempty"`
+	Backend              string `json:"backend,omitempty"`
+	BackendIntegrationID string `json:"backendIntegrationId,omitempty"`
 }
 
 type cloudIntegrationReadyResponse struct {
-	Ready        bool   `json:"ready"`
-	Provider     string `json:"provider,omitempty"`
-	ConnectionID string `json:"connectionId,omitempty"`
-	State        string `json:"state,omitempty"`
+	Ready               bool   `json:"ready"`
+	Provider            string `json:"provider,omitempty"`
+	ConnectionID        string `json:"connectionId,omitempty"`
+	State               string `json:"state,omitempty"`
+	ConfigKey           string `json:"configKey,omitempty"`
+	CurrentConnectionID string `json:"currentConnectionId,omitempty"`
+	ConnectionMatched   *bool  `json:"connectionMatched,omitempty"`
+	OAuth               *struct {
+		Connected   bool   `json:"connected"`
+		ConnectedAt string `json:"connectedAt,omitempty"`
+		LastAuthAt  string `json:"lastAuthAt,omitempty"`
+	} `json:"oauth,omitempty"`
 }
 
 type cloudIntegrationCatalogResponse struct {
@@ -356,6 +418,12 @@ type integrationCatalogEntry struct {
 	AuthMode    string   `json:"authMode,omitempty"`
 	Categories  []string `json:"categories,omitempty"`
 	Docs        string   `json:"docs,omitempty"`
+	// Events is published by the cloud catalog; absent on older catalogs and
+	// on fallbackIntegrationCatalog, which stays metadata-only.
+	Events        []integrationCatalogEvent `json:"events,omitempty"`
+	EventsSource  string                    `json:"eventsSource,omitempty"`
+	EventsVersion string                    `json:"eventsVersion,omitempty"`
+	EventsBackend string                    `json:"eventsBackend,omitempty"`
 }
 
 type cloudIntegrationListEntry struct {
@@ -394,15 +462,35 @@ type syncStateFile struct {
 	// .relay/state.json so `relayfile status` can show progress instead of
 	// a misleading stall. Additive/omitempty; nil when not bootstrapping.
 	Bootstrap *syncStateBootstrap `json:"bootstrap,omitempty"`
+	// EventListener is intentionally separate from LastEventAt: a quiet
+	// workspace can be listened to successfully, while a disconnected listener
+	// must not be reported as merely having no events.
+	EventListener *syncStateEventListener `json:"eventListener,omitempty"`
+}
+
+type syncStateEventListener struct {
+	Mode            string `json:"mode"`
+	Status          string `json:"status"`
+	HeartbeatAt     string `json:"heartbeatAt,omitempty"`
+	LastConnectedAt string `json:"lastConnectedAt,omitempty"`
+	LastAttemptAt   string `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt   string `json:"nextAttemptAt,omitempty"`
 }
 
 // syncStateBootstrap is the CLI-surface mirror of mountsync's public
 // bootstrap status block.
 type syncStateBootstrap struct {
-	Phase       string `json:"phase"`
-	FilesSynced int    `json:"filesSynced"`
-	FilesTotal  int    `json:"filesTotal,omitempty"`
-	StartedAt   string `json:"startedAt,omitempty"`
+	Phase                 string `json:"phase"`
+	FilesSynced           int    `json:"filesSynced"`
+	FilesTotal            int    `json:"filesTotal,omitempty"`
+	StartedAt             string `json:"startedAt,omitempty"`
+	CurrentPath           string `json:"currentPath,omitempty"`
+	PageOffset            int    `json:"pageOffset,omitempty"`
+	DirectoriesPending    int    `json:"directoriesPending,omitempty"`
+	DirectoriesDiscovered int    `json:"directoriesDiscovered,omitempty"`
+	StallCycles           int    `json:"stallCycles,omitempty"`
+	StallLimit            int    `json:"stallLimit,omitempty"`
+	Reason                string `json:"reason,omitempty"`
 }
 
 // syncStateGuards mirrors mountsync.telemetryCounters and the circuit
@@ -441,12 +529,14 @@ type syncStateGuardCirc struct {
 }
 
 type syncStateProvider struct {
-	Provider        string `json:"provider"`
-	Status          string `json:"status"`
-	LagSeconds      int    `json:"lagSeconds"`
-	DeadLetteredOps int    `json:"deadLetteredOps"`
-	LastError       string `json:"lastError,omitempty"`
-	LastEventAt     string `json:"lastEventAt,omitempty"`
+	Provider         string `json:"provider"`
+	Status           string `json:"status"`
+	LagSeconds       int    `json:"lagSeconds"`
+	DeadLetteredOps  int    `json:"deadLetteredOps"`
+	LastError        string `json:"lastError,omitempty"`
+	LastEventAt      string `json:"lastEventAt,omitempty"`
+	EventStatus      string `json:"eventStatus"`
+	EventIdleSeconds int64  `json:"eventIdleSeconds"`
 }
 
 type syncStateDaemon struct {
@@ -456,11 +546,12 @@ type syncStateDaemon struct {
 }
 
 type integrationConnectionState struct {
-	Provider     string `json:"provider"`
-	ConnectionID string `json:"connectionId,omitempty"`
-	Backend      string `json:"backend,omitempty"`
-	ConnectedAt  string `json:"connectedAt,omitempty"`
-	UpdatedAt    string `json:"updatedAt,omitempty"`
+	Provider          string `json:"provider"`
+	ProviderConfigKey string `json:"providerConfigKey,omitempty"`
+	ConnectionID      string `json:"connectionId,omitempty"`
+	Backend           string `json:"backend,omitempty"`
+	ConnectedAt       string `json:"connectedAt,omitempty"`
+	UpdatedAt         string `json:"updatedAt,omitempty"`
 }
 
 type relayIntegrationBinding struct {
@@ -482,6 +573,7 @@ type relayIntegrationBindingStore struct {
 
 type daemonPIDState struct {
 	PID         int    `json:"pid"`
+	Registered  bool   `json:"registered,omitempty"`
 	WorkspaceID string `json:"workspaceId"`
 	LocalDir    string `json:"localDir"`
 	LogFile     string `json:"logFile"`
@@ -490,6 +582,10 @@ type daemonPIDState struct {
 	// stop/restart confirm a recorded PID still belongs to a relayfile
 	// daemon before signaling it, guarding against PID reuse.
 	Executable string `json:"executable,omitempty"`
+	// CheckpointConfig is the complete non-secret restart contract for this
+	// daemon. It is copied into a private resume record before live migration;
+	// bearer tokens are never persisted in argv or this catalog.
+	CheckpointConfig *checkpointMountConfig `json:"checkpointConfig,omitempty"`
 }
 
 type mountDaemonProcess struct {
@@ -502,8 +598,6 @@ type processCommandSnapshot struct {
 	PID     int
 	Command string
 }
-
-var failedWritebacksStateMu sync.Mutex
 
 var listProcessCommands = defaultListProcessCommands
 
@@ -552,7 +646,12 @@ func main() {
 	log.SetFlags(0)
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		exitCode := 1
+		var coded interface{ ExitCode() int }
+		if errors.As(err, &coded) {
+			exitCode = coded.ExitCode()
+		}
+		os.Exit(exitCode)
 	}
 }
 
@@ -566,67 +665,44 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return nil
 	}
 	if len(args) == 0 {
-		return runSetup(nil, stdin, stdout)
+		return runSetupWithOptions(
+			quickStartSetupArgs(),
+			stdin,
+			stdout,
+			setupRunOptions{preserveExistingLocalDir: true},
+		)
 	}
 
-	switch args[0] {
-	case "setup":
-		return runSetup(args[1:], stdin, stdout)
-	case "login":
-		return runLogin(args[1:], stdin, stdout)
-	case "logout":
-		return runLogout(args[1:], stdout)
-	case "workspace":
-		return runWorkspace(args[1:], stdin, stdout)
-	case "integration":
-		return runIntegration(args[1:], stdin, stdout)
-	case "ops":
-		return runOps(args[1:], stdin, stdout)
-	case "writeback":
-		return runWriteback(args[1:], stdout)
-	case "digest":
-		return runDigest(args[1:], stdout)
-	case "pull":
-		return runPull(args[1:], stdout)
-	case "mount", "start", "on":
-		// `start` and `on` are friendlier aliases for `mount`. Same flags,
-		// same foreground/background behavior; pass --background to detach.
-		// `on` migrates the agent-relay `relay on` mount UX into relayfile.
-		return runMount(args[1:])
-	case "restart":
-		return runRestart(args[1:], stdout)
-	case "supervisor":
-		return runSupervisor(args[1:], stdout)
-	case "tree", "ls":
-		return runTree(args[1:], stdout)
-	case "read", "cat":
-		return runRead(args[1:], stdout)
-	case "seed":
-		return runSeed(args[1:], stdout)
-	case "export":
-		return runExport(args[1:], stdout)
-	case "status":
-		return runStatus(args[1:], stdout)
-	case "stop", "off":
-		// `off` is the friendlier alias for `stop`, migrating the
-		// agent-relay `relay off` unmount UX into relayfile.
-		return runStop(args[1:], stdout)
-	case "logs":
-		return runLogs(args[1:], stdout)
-	case "observer":
-		return runObserver(args[1:], stdout)
-	case "listen", "watch":
-		return runListen(args[1:], stdout)
-	case "control-plane":
-		return runControlPlane(args[1:], stdout)
-	case "dev":
-		return runDev(args[1:], nil, stdout)
-	case "help", "-h", "--help":
-		printUsage(stdout)
-		return nil
-	default:
-		printUsage(stderr)
-		return fmt.Errorf("unknown subcommand %q", args[0])
+	// Dispatch through the declared command table in commandspec.go so the
+	// tree relayfile advertises (and that @relayfile/sdk/relay-cli snapshots
+	// for `agent-relay file`) cannot drift from the tree it actually routes.
+	if command, ok := lookupCommand(args[0]); ok {
+		return command.dispatch(cliInvocation{
+			args:   args[1:],
+			stdin:  stdin,
+			stdout: stdout,
+			stderr: stderr,
+		})
+	}
+
+	printUsage(stderr)
+	return fmt.Errorf("unknown subcommand %q", args[0])
+}
+
+func quickStartSetupArgs() []string {
+	workingDir, _ := os.Getwd()
+	return quickStartSetupArgsForDir(workingDir, time.Now())
+}
+
+func quickStartSetupArgsForDir(workingDir string, now time.Time) []string {
+	workspaceName := "relayfile-" + now.UTC().Format("20060102-150405")
+	if base := strings.TrimSpace(filepath.Base(workingDir)); base != "" && base != "." && base != string(filepath.Separator) {
+		workspaceName = base
+	}
+	return []string{
+		"--provider", "github",
+		"--workspace", workspaceName,
+		"--local-dir", defaultSetupLocalDir,
 	}
 }
 
@@ -660,11 +736,11 @@ func printHelpForArgs(args []string, stdout io.Writer) {
 
 	switch command {
 	case "setup":
-		fmt.Fprintln(stdout, "Usage: relayfile setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]")
+		fmt.Fprintf(stdout, "Usage: %s setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]\n", programName())
 	case "login":
-		fmt.Fprintln(stdout, "Usage: relayfile login [--no-open] [--provision-messaging-only] [--api-key] [--server URL] [--token TOKEN]")
+		fmt.Fprintf(stdout, "Usage: %s login [--no-open] [--provision-messaging-only] [--api-key] [--server URL] [--token TOKEN]\n", programName())
 	case "logout":
-		fmt.Fprintln(stdout, "Usage: relayfile logout")
+		fmt.Fprintf(stdout, "Usage: %s logout\n", programName())
 	case "workspace":
 		printWorkspaceUsage(stdout, subcommand)
 	case "integration":
@@ -676,35 +752,43 @@ func printHelpForArgs(args []string, stdout io.Writer) {
 	case "digest":
 		printDigestUsage(stdout, subcommand)
 	case "pull":
-		fmt.Fprintln(stdout, "Usage: relayfile pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]")
+		fmt.Fprintf(stdout, "Usage: %s pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]\n", programName())
 	case "mount", "start", "on":
-		printMountHelp(stdout)
+		if subcommand == "checkpoint-seal" {
+			fmt.Fprintf(stdout, "Usage: %s mount checkpoint-seal --root ABS_LOCAL_ROOT --lifecycle-id STABLE_ID --session ID --generation N [--timeout 30s] [--ttl 60s] --json\n", programName())
+		} else if subcommand == "resume-seal" {
+			fmt.Fprintf(stdout, "Usage: printf '{\"resumeId\":\"...\"}' | %s mount resume-seal --root ABS_LOCAL_ROOT [--timeout 60s] --json\n", programName())
+		} else if subcommand == "verify-seal" {
+			fmt.Fprintf(stdout, "Usage: printf '{\"verificationId\":\"...\",\"receipt\":{...}}' | %s mount verify-seal --root ABS_LOCAL_ROOT [--timeout 60s] --json\n", programName())
+		} else if subcommand == "handback-seal" {
+			fmt.Fprintf(stdout, "Usage: printf '{\"handbackId\":\"...\",\"consumerIdempotencyKey\":\"...\",\"receipt\":{...}}' | %s mount handback-seal --root ABS_LOCAL_ROOT [--timeout 60s] --json\n", programName())
+		} else {
+			printMountHelp(stdout)
+		}
 	case "restart":
-		fmt.Fprintln(stdout, "Usage: relayfile restart [WORKSPACE] [--foreground]")
+		fmt.Fprintf(stdout, "Usage: %s restart [WORKSPACE] [--foreground]\n", programName())
 	case "tree", "ls":
-		fmt.Fprintln(stdout, "Usage: relayfile tree [WORKSPACE] [PATH] [--depth N] [--json]")
+		fmt.Fprintf(stdout, "Usage: %s tree [WORKSPACE] [PATH] [--depth N] [--json] [--no-retry]\n", programName())
 	case "read", "cat":
-		fmt.Fprintln(stdout, "Usage: relayfile read [WORKSPACE] PATH [--output FILE] [--json]")
+		fmt.Fprintf(stdout, "Usage: %s read [WORKSPACE] PATH [--output FILE] [--json] [--no-retry]\n", programName())
 	case "seed":
-		fmt.Fprintln(stdout, "Usage: relayfile seed [WORKSPACE] [DIR]")
+		fmt.Fprintf(stdout, "Usage: %s seed [WORKSPACE] [DIR]\n", programName())
 	case "export":
-		fmt.Fprintln(stdout, "Usage: relayfile export [WORKSPACE] --format FORMAT [--output FILE]")
+		fmt.Fprintf(stdout, "Usage: %s export [WORKSPACE] --format FORMAT [--output FILE]\n", programName())
 	case "status":
-		fmt.Fprintln(stdout, "Usage: relayfile status [WORKSPACE] [--json]")
+		fmt.Fprintf(stdout, "Usage: %s status [WORKSPACE] [--json] [--no-retry]\n", programName())
 	case "stop", "off":
-		fmt.Fprintln(stdout, "Usage: relayfile stop [WORKSPACE]")
+		fmt.Fprintf(stdout, "Usage: %s stop [WORKSPACE]\n", programName())
 	case "supervisor":
-		fmt.Fprintln(stdout, "Usage: relayfile supervisor <install|uninstall|status> [WORKSPACE] [--interval 30s]")
+		fmt.Fprintf(stdout, "Usage: %s supervisor <install|uninstall|status> [WORKSPACE] [LISTEN_FILTERS...]\n", programName())
 	case "logs":
-		fmt.Fprintln(stdout, "Usage: relayfile logs [WORKSPACE] [--lines N]")
-	case "observer":
-		fmt.Fprintln(stdout, "Usage: relayfile observer [WORKSPACE] [--no-open]")
+		fmt.Fprintf(stdout, "Usage: %s logs [WORKSPACE] [--lines N]\n", programName())
 	case "listen", "watch":
-		fmt.Fprintln(stdout, "Usage: relayfile listen [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD] [--format text|json] [--background]")
+		fmt.Fprintf(stdout, "Usage: %s listen [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD] [--format text|json] [--background]\n", programName())
 	case "control-plane":
-		fmt.Fprintln(stdout, "Usage: relayfile control-plane serve [--sock PATH]")
+		fmt.Fprintf(stdout, "Usage: %s control-plane serve [--sock PATH]\n", programName())
 	case "dev":
-		fmt.Fprintln(stdout, "Usage: relayfile dev [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD]")
+		fmt.Fprintf(stdout, "Usage: %s dev [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD]\n", programName())
 	case "help":
 		printUsage(stdout)
 	default:
@@ -715,79 +799,91 @@ func printHelpForArgs(args []string, stdout io.Writer) {
 func printWorkspaceUsage(w io.Writer, subcommand string) {
 	switch subcommand {
 	case "create":
-		fmt.Fprintln(w, "Usage: relayfile workspace create NAME")
+		fmt.Fprintf(w, "Usage: %s workspace create NAME\n", programName())
 	case "join":
-		fmt.Fprintln(w, "Usage: relayfile workspace join WORKSPACE_ID [--name NAME] [--write]")
+		fmt.Fprintf(w, "Usage: %s workspace join WORKSPACE_ID [--name NAME] [--write]\n", programName())
 	case "use":
-		fmt.Fprintln(w, "Usage: relayfile workspace use NAME")
+		fmt.Fprintf(w, "Usage: %s workspace use NAME\n", programName())
 	case "list":
-		fmt.Fprintln(w, "Usage: relayfile workspace list [--names-only]")
+		fmt.Fprintf(w, "Usage: %s workspace list [--names-only]\n", programName())
 	case "current":
-		fmt.Fprintln(w, "Usage: relayfile workspace current [--verbose]")
+		fmt.Fprintf(w, "Usage: %s workspace current [--verbose]\n", programName())
+	case "view":
+		fmt.Fprintf(w, "Usage: %s workspace view <add|list|remove> ...\n", programName())
 	case "status":
-		fmt.Fprintln(w, "Usage: relayfile workspace status [--workspace NAME] [--json]")
+		fmt.Fprintf(w, "Usage: %s workspace status [--workspace NAME] [--json]\n", programName())
 	case "delete":
-		fmt.Fprintln(w, "Usage: relayfile workspace delete NAME [--yes]")
+		fmt.Fprintf(w, "Usage: %s workspace delete NAME [--yes]\n", programName())
 	default:
-		fmt.Fprintln(w, `Usage:
-  relayfile workspace create NAME
-  relayfile workspace join WORKSPACE_ID [--name NAME] [--write]
-  relayfile workspace use NAME
-  relayfile workspace list [--names-only]
-  relayfile workspace current [--verbose]
-  relayfile workspace status [--workspace NAME] [--json]
-  relayfile workspace delete NAME [--yes]`)
+		fmt.Fprintf(w, `Usage:
+  %[1]s workspace create NAME
+  %[1]s workspace join WORKSPACE_ID [--name NAME] [--write]
+  %[1]s workspace use NAME
+  %[1]s workspace list [--names-only]
+  %[1]s workspace current [--verbose]
+  %[1]s workspace view <add|list|remove> ...
+  %[1]s workspace status [--workspace NAME] [--json]
+  %[1]s workspace delete NAME [--yes]
+`, programName())
 	}
 }
 
 func printIntegrationUsage(w io.Writer, subcommand string) {
 	switch subcommand {
 	case "connect":
-		fmt.Fprintln(w, "Usage: relayfile integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--no-open] [--timeout 5m] [--wait-sync]")
+		fmt.Fprintf(w, "Usage: %s integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--no-open] [--timeout 5m] [--wait-sync]\n", programName())
 	case "available", "catalog", "providers":
-		fmt.Fprintln(w, "Usage: relayfile integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]")
+		fmt.Fprintf(w, "Usage: %s integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]\n", programName())
 	case "search":
-		fmt.Fprintln(w, "Usage: relayfile integration search QUERY [--backend BACKEND] [--json] [--refresh]")
+		fmt.Fprintf(w, "Usage: %s integration search QUERY [--backend BACKEND] [--json] [--refresh]\n", programName())
+	case "events":
+		fmt.Fprintf(w, "Usage: %s integration events PROVIDER [--subscribable] [--json] [--refresh]\n", programName())
+	case "describe":
+		fmt.Fprintf(w, "Usage: %s integration describe PROVIDER [--event EVENT] [--subscribable] [--json] [--refresh]\n", programName())
 	case "list":
-		fmt.Fprintln(w, "Usage: relayfile integration list [--workspace NAME] [--json]")
+		fmt.Fprintf(w, "Usage: %s integration list [--workspace NAME] [--json]\n", programName())
 	case "disconnect":
-		fmt.Fprintln(w, "Usage: relayfile integration disconnect PROVIDER [--workspace NAME] [--yes]")
+		fmt.Fprintf(w, "Usage: %s integration disconnect PROVIDER [--workspace NAME] [--yes]\n", programName())
 	case "adopt":
-		fmt.Fprintln(w, "Usage: relayfile integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]")
+		fmt.Fprintf(w, "Usage: %s integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]\n", programName())
 	case "set-metadata":
-		fmt.Fprintln(w, "Usage: relayfile integration set-metadata PROVIDER KEY=VALUE [KEY=VALUE...] [--workspace NAME] [--yes]")
+		fmt.Fprintf(w, "Usage: %s integration set-metadata PROVIDER (KEY=VALUE... | --metadata-file FILE) [--workspace NAME] [--yes]\n", programName())
 	case "bind":
-		fmt.Fprintln(w, "Usage: relayfile integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN")
+		fmt.Fprintf(w, "Usage: %s integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN\n", programName())
 	case "resolve-path":
-		fmt.Fprintln(w, "Usage: relayfile integration resolve-path PROVIDER RESOURCE [--json]")
+		fmt.Fprintf(w, "Usage: %s integration resolve-path PROVIDER RESOURCE [--json]\n", programName())
 	case "unbind":
-		fmt.Fprintln(w, "Usage: relayfile integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]")
+		fmt.Fprintf(w, "Usage: %s integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]\n", programName())
 	default:
-		fmt.Fprintln(w, `Usage:
-  relayfile integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--wait-sync]
-  relayfile integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]
-  relayfile integration search QUERY [--backend BACKEND] [--json] [--refresh]
-  relayfile integration list [--workspace NAME] [--json]
-  relayfile integration disconnect PROVIDER [--workspace NAME] [--yes]
-  relayfile integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]
-  relayfile integration set-metadata PROVIDER KEY=VALUE [KEY=VALUE...] [--workspace NAME] [--yes]
-  relayfile integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN
-  relayfile integration resolve-path PROVIDER RESOURCE [--json]
-  relayfile integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]
-  relayfile integration writeback-secret --channel CHANNEL [--workspace WS] [--json]`)
+		fmt.Fprintf(w, `Usage:
+  %[1]s integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--wait-sync]
+  %[1]s integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]
+  %[1]s integration search QUERY [--backend BACKEND] [--json] [--refresh]
+  %[1]s integration events PROVIDER [--subscribable] [--json] [--refresh]
+  %[1]s integration describe PROVIDER [--event EVENT] [--subscribable] [--json] [--refresh]
+  %[1]s integration list [--workspace NAME] [--json]
+  %[1]s integration disconnect PROVIDER [--workspace NAME] [--yes]
+  %[1]s integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]
+  %[1]s integration set-metadata PROVIDER (KEY=VALUE... | --metadata-file FILE) [--workspace NAME] [--yes]
+  %[1]s integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN
+  %[1]s integration resolve-path PROVIDER RESOURCE [--json]
+  %[1]s integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]
+  %[1]s integration writeback-secret --channel CHANNEL [--workspace WS] [--json]
+`, programName())
 	}
 }
 
 func printOpsUsage(w io.Writer, subcommand string) {
 	switch subcommand {
 	case "list":
-		fmt.Fprintln(w, "Usage: relayfile ops list [--workspace NAME] [--json] [--no-refresh]")
+		fmt.Fprintf(w, "Usage: %s ops list [--workspace NAME] [--json] [--no-refresh]\n", programName())
 	case "replay":
-		fmt.Fprintln(w, "Usage: relayfile ops replay OPID [--workspace NAME]")
+		fmt.Fprintf(w, "Usage: %s ops replay OPID [--workspace NAME]\n", programName())
 	default:
-		fmt.Fprintln(w, `Usage:
-  relayfile ops list [--workspace NAME] [--json]
-  relayfile ops replay OPID [--workspace NAME]`)
+		fmt.Fprintf(w, `Usage:
+  %[1]s ops list [--workspace NAME] [--json]
+  %[1]s ops replay OPID [--workspace NAME]
+`, programName())
 	}
 }
 
@@ -796,29 +892,30 @@ func printWritebackUsage(w io.Writer, subcommand string) {
 	case "list":
 		fmt.Fprintln(w, writebackListUsage)
 	case "status":
-		fmt.Fprintln(w, "Usage: relayfile writeback status [WORKSPACE] [--json]")
+		fmt.Fprintf(w, "Usage: %s writeback status [WORKSPACE] [--json]\n", programName())
 	case "push":
-		fmt.Fprintln(w, "Usage: relayfile writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]")
+		fmt.Fprintf(w, "Usage: %s writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]\n", programName())
 	case "update":
-		fmt.Fprintln(w, "Usage: relayfile writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]")
+		fmt.Fprintf(w, "Usage: %s writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]\n", programName())
 	case "delete":
-		fmt.Fprintln(w, "Usage: relayfile writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]")
+		fmt.Fprintf(w, "Usage: %s writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]\n", programName())
 	case "retry":
-		fmt.Fprintln(w, "Usage: relayfile writeback retry --opId OP [WORKSPACE]")
+		fmt.Fprintf(w, "Usage: %s writeback retry --op-id OP [WORKSPACE]\n", programName())
 	case "skip-stuck":
-		fmt.Fprintln(w, "Usage: relayfile writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]")
+		fmt.Fprintf(w, "Usage: %s writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]\n", programName())
 	case "sweep-drafts":
 		fmt.Fprintln(w, writebackSweepUsage)
 	default:
-		fmt.Fprintln(w, `Usage:
-  relayfile writeback list --state pending|dead [--workspace WS] [--json]
-  relayfile writeback status [WORKSPACE] [--json]
-  relayfile writeback retry --opId OP [WORKSPACE]
-  relayfile writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]
-  relayfile writeback sweep-drafts [WORKSPACE] [--path-prefix PREFIX] [--pattern GLOB ...] [--apply] [--json]`)
+		fmt.Fprintf(w, `Usage:
+  %[1]s writeback list --state pending|dead [--workspace WS] [--json]
+  %[1]s writeback status [WORKSPACE] [--json]
+  %[1]s writeback retry --op-id OP [WORKSPACE]
+  %[1]s writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]
+  %[1]s writeback sweep-drafts [WORKSPACE] [--path-prefix PREFIX] [--pattern GLOB ...] [--apply] [--json]
+`, programName())
 	}
 }
 
@@ -827,65 +924,67 @@ func printDigestUsage(w io.Writer, subcommand string) {
 	case "rebuild":
 		fmt.Fprintln(w, digestRebuildUsage)
 	default:
-		fmt.Fprintln(w, `Usage:
-  relayfile digest rebuild --window today|yesterday|YYYY-MM-DD|this-week|last-week [--workspace NAME] [--json]`)
+		fmt.Fprintf(w, `Usage:
+  %[1]s digest rebuild --window today|yesterday|YYYY-MM-DD|this-week|last-week [--workspace NAME] [--json]
+`, programName())
 	}
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `relayfile is the RelayFile CLI.
+	fmt.Fprintf(w, `%[1]s is the RelayFile CLI.
 
 Usage:
-  relayfile
-  relayfile setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]
-  relayfile login [--no-open] [--provision-messaging-only] [--api-key] [--server URL] [--token TOKEN]
-  relayfile logout
-  relayfile workspace create NAME
-  relayfile workspace join WORKSPACE_ID [--name NAME] [--write]
-  relayfile workspace use NAME
-  relayfile workspace list [--names-only]
-  relayfile workspace current [--verbose]
-  relayfile workspace status [--workspace NAME] [--json]
-  relayfile workspace delete NAME [--yes]
-  relayfile integration connect PROVIDER [--backend BACKEND] [--workspace NAME]
+  %[1]s                                             (hosted GitHub quickstart for the current project)
+  %[1]s setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]
+  %[1]s login [--no-open] [--provision-messaging-only] [--api-key] [--server URL] [--token TOKEN]
+  %[1]s logout
+  %[1]s workspace create NAME
+  %[1]s workspace join WORKSPACE_ID [--name NAME] [--write]
+  %[1]s workspace use NAME
+  %[1]s workspace list [--names-only]
+  %[1]s workspace current [--verbose]
+  %[1]s workspace status [--workspace NAME] [--json]
+  %[1]s workspace delete NAME [--yes]
+  %[1]s integration connect PROVIDER [--backend BACKEND] [--workspace NAME]
     (for jira/confluence: prompts for the Atlassian site to bind after OAuth completes)
-  relayfile integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]
-  relayfile integration search QUERY [--backend BACKEND] [--json] [--refresh]
-  relayfile integration list [--workspace NAME] [--json]
-  relayfile integration disconnect PROVIDER [--workspace NAME] [--yes]
-  relayfile integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]
-  relayfile integration set-metadata PROVIDER KEY=VALUE [KEY=VALUE...] [--workspace NAME] [--yes]
-  relayfile integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN
-  relayfile integration resolve-path PROVIDER RESOURCE [--json]
-  relayfile integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]
-  relayfile ops list [--workspace NAME] [--json]
-  relayfile ops replay OPID [--workspace NAME]
-  relayfile writeback list --state pending|dead [--workspace WS] [--json]
-  relayfile writeback status [WORKSPACE] [--json]
-  relayfile writeback retry --opId OP [WORKSPACE]
-  relayfile writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
-  relayfile writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]
-  relayfile digest rebuild --window today|yesterday|YYYY-MM-DD|this-week|last-week [--workspace NAME] [--json]
-  relayfile pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]
-  relayfile mount [WORKSPACE] [LOCAL_DIR]
-  relayfile start [WORKSPACE] [LOCAL_DIR]            (alias for mount; pass --background to detach)
-  relayfile on [WORKSPACE] [LOCAL_DIR]              (alias for mount; pass --background to detach)
-  relayfile stop [WORKSPACE]
-  relayfile off [WORKSPACE]                         (alias for stop)
-  relayfile restart [WORKSPACE] [--foreground]
-  relayfile supervisor install [WORKSPACE] [--interval 30s]
-  relayfile supervisor uninstall [WORKSPACE]
-  relayfile supervisor status [WORKSPACE]
-  relayfile tree [WORKSPACE] [PATH] [--depth N]
-  relayfile read [WORKSPACE] PATH
-  relayfile seed [WORKSPACE] [DIR]
-  relayfile export [WORKSPACE] --format FORMAT [--output FILE]
-  relayfile status [WORKSPACE]
-  relayfile logs [WORKSPACE]
-  relayfile observer [WORKSPACE] [--no-open]
-  relayfile control-plane serve [--sock PATH]
+  %[1]s integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]
+  %[1]s integration search QUERY [--backend BACKEND] [--json] [--refresh]
+  %[1]s integration events PROVIDER [--subscribable] [--json] [--refresh]
+  %[1]s integration describe PROVIDER [--event EVENT] [--subscribable] [--json] [--refresh]
+  %[1]s integration list [--workspace NAME] [--json]
+  %[1]s integration disconnect PROVIDER [--workspace NAME] [--yes]
+  %[1]s integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]
+  %[1]s integration set-metadata PROVIDER (KEY=VALUE... | --metadata-file FILE) [--workspace NAME] [--yes]
+  %[1]s integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN
+  %[1]s integration resolve-path PROVIDER RESOURCE [--json]
+  %[1]s integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]
+  %[1]s ops list [--workspace NAME] [--json]
+  %[1]s ops replay OPID [--workspace NAME]
+  %[1]s writeback list --state pending|dead [--workspace WS] [--json]
+  %[1]s writeback status [WORKSPACE] [--json]
+  %[1]s writeback retry --op-id OP [WORKSPACE]
+  %[1]s writeback push LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback update LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback delete LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]
+  %[1]s writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]
+  %[1]s digest rebuild --window today|yesterday|YYYY-MM-DD|this-week|last-week [--workspace NAME] [--json]
+  %[1]s pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]
+  %[1]s mount [WORKSPACE] [LOCAL_DIR]
+  %[1]s start [WORKSPACE] [LOCAL_DIR]            (alias for mount; pass --background to detach)
+  %[1]s on [WORKSPACE] [LOCAL_DIR]              (alias for mount; pass --background to detach)
+  %[1]s stop [WORKSPACE]
+  %[1]s off [WORKSPACE]                         (alias for stop)
+  %[1]s restart [WORKSPACE] [--foreground]
+  %[1]s supervisor install [WORKSPACE] [LISTEN_FILTERS...]
+  %[1]s supervisor uninstall [WORKSPACE]
+  %[1]s supervisor status [WORKSPACE]
+  %[1]s tree [WORKSPACE] [PATH] [--depth N]
+  %[1]s read [WORKSPACE] PATH
+  %[1]s seed [WORKSPACE] [DIR]
+  %[1]s export [WORKSPACE] --format FORMAT [--output FILE]
+  %[1]s status [WORKSPACE]
+  %[1]s logs [WORKSPACE]
+  %[1]s control-plane serve [--sock PATH]
 
 Subcommands:
   setup       Sign in, connect an integration, and mount the workspace
@@ -920,10 +1019,18 @@ Subcommands:
   export      Export a workspace as json, tar, or patch
   status      Show sync status and local mirror state for a workspace
   logs        Print the background mount log
-  observer    Open the hosted file observer for a workspace`)
+`, programName())
+}
+
+type setupRunOptions struct {
+	preserveExistingLocalDir bool
 }
 
 func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
+	return runSetupWithOptions(args, stdin, stdout, setupRunOptions{})
+}
+
+func runSetupWithOptions(args []string, stdin io.Reader, stdout io.Writer, options setupRunOptions) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cloudAPIURL := fs.String("cloud-api-url", envOrDefault("RELAYFILE_CLOUD_API_URL", defaultCloudAPIURL), "Relayfile Cloud API URL")
@@ -953,7 +1060,7 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return errors.New("usage: relayfile setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]")
+		return fmt.Errorf("usage: %s setup [--provider PROVIDER] [--backend BACKEND] [--workspace NAME] [--local-dir DIR]", programName())
 	}
 
 	cloudAPI := strings.TrimRight(strings.TrimSpace(*cloudAPIURL), "/")
@@ -961,7 +1068,7 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 		cloudAPI = defaultCloudAPIURL
 	}
 
-	fmt.Fprintln(stdout, "Relayfile setup. This signs you in, connects an integration, and prepares a local VFS mount.")
+	printSetupIntent(stdout)
 
 	tokenSet, err := ensureCloudCredentials(cloudAPI, strings.TrimSpace(*cloudToken), *loginTimeout, !*noOpen, stdout)
 	if err != nil {
@@ -993,6 +1100,7 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 			selectedProvider = "github"
 		}
 	}
+	connectProvider := requestedIntegrationProviderID(selectedProvider)
 	selectedProvider = normalizeProviderID(selectedProvider)
 	requestedBackend, err := normalizeIntegrationBackend(*backend)
 	if err != nil {
@@ -1001,21 +1109,38 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	localDir := strings.TrimSpace(*localDirFlag)
 	if localDir == "" {
-		prompted, err := promptLine(stdin, stdout, "Local mount directory [./relayfile-mount]: ")
-		if err != nil {
-			return err
-		}
-		localDir = strings.TrimSpace(prompted)
-		if localDir == "" {
-			localDir = "./relayfile-mount"
+		// --skip-mount is the headless contract: setup finishes without ever
+		// starting the mount process, so a run under --no-open has no terminal
+		// to answer a prompt and blocked on this read forever. The directory
+		// still matters (the mirror layout is created there and the printed
+		// `relayfile mount` hint names it), so take the same value the prompt's
+		// default would have produced instead of asking.
+		if *skipMount {
+			localDir = defaultSetupLocalDir
+		} else {
+			prompted, err := promptLine(stdin, stdout, fmt.Sprintf("Local mount directory [%s]: ", defaultSetupLocalDir))
+			if err != nil {
+				return err
+			}
+			localDir = strings.TrimSpace(prompted)
+			if localDir == "" {
+				localDir = defaultSetupLocalDir
+			}
 		}
 	}
+	name, localDir = resolveSetupTarget(name, localDir, options.preserveExistingLocalDir)
 	absLocalDir, err := filepath.Abs(localDir)
 	if err != nil {
 		return err
 	}
-	if err := ensureMirrorLayout(absLocalDir); err != nil {
+	releaseMountStartLock, err := acquireMountStartLock(absLocalDir)
+	if err != nil {
 		return err
+	}
+	layoutErr := ensureMirrorLayoutForTopology(absLocalDir, setupMirrorLayout(name))
+	releaseMountStartLock()
+	if layoutErr != nil {
+		return layoutErr
 	}
 
 	record, createdWorkspace, err := ensureWorkspaceForSetup(tokenSet, name, absLocalDir)
@@ -1024,7 +1149,8 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	controlToken := tokenSet.AccessToken
-	delegated, err := delegatedRelayfileTokenViaCloud(tokenSet, record.ID, record.AgentName, record.Scopes)
+	relayWorkspaceID := firstNonEmpty(record.RelayWorkspaceID, record.ID)
+	delegated, err := delegatedRelayfileTokenViaCloud(tokenSet, relayWorkspaceID, record.AgentName, record.Scopes)
 	if err != nil {
 		return err
 	}
@@ -1046,13 +1172,13 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 	if selectedProvider != "" && selectedProvider != "none" && selectedProvider != "skip" {
 		createdConnection := false
 		if createdWorkspace {
-			if err := connectCloudIntegration(tokenSet.APIURL, record.ID, controlToken, selectedProvider, requestedBackend, absLocalDir, *connectTimeout, !*noOpen, stdout); err != nil {
+			if err := connectCloudIntegration(tokenSet.APIURL, record.ID, controlToken, connectProvider, requestedBackend, absLocalDir, *connectTimeout, !*noOpen, stdout); err != nil {
 				return err
 			}
 			createdConnection = true
 		} else {
 			var err error
-			createdConnection, err = ensureCloudIntegration(tokenSet.APIURL, record.ID, controlToken, selectedProvider, requestedBackend, absLocalDir, *connectTimeout, !*noOpen, stdout)
+			createdConnection, err = ensureCloudIntegration(tokenSet.APIURL, record.ID, controlToken, connectProvider, requestedBackend, absLocalDir, *connectTimeout, !*noOpen, stdout)
 			if err != nil {
 				return err
 			}
@@ -1080,12 +1206,74 @@ func runSetup(args []string, stdin io.Reader, stdout io.Writer) error {
 		mountArgs = append(mountArgs, "--once")
 	}
 	if *skipMount {
-		fmt.Fprintf(stdout, "Setup complete. Start the VFS mount with:\n  relayfile mount %s %s\n", record.ID, localDir)
+		fmt.Fprintf(stdout, "Setup complete. Start the VFS mount with:\n  %s mount %s %s\n", programName(), record.ID, localDir)
 		return nil
 	}
 
-	fmt.Fprintf(stdout, "Starting VFS mount at %s\n", localDir)
+	fmt.Fprintf(stdout, "Starting VFS mount at %s\n", absLocalDir)
+	fmt.Fprintln(stdout, "Keep this terminal open while Relayfile syncs. In another terminal, start your agent and give it this prompt:")
+	if selectedProvider != "" && selectedProvider != "none" && selectedProvider != "skip" {
+		fmt.Fprintf(stdout, "  Use %s as the source of truth. Read LAYOUT.md first, then show me what needs attention.\n", setupAgentPromptPath(absLocalDir, selectedProvider))
+	} else {
+		fmt.Fprintf(stdout, "  Use %s as our shared workspace. Read LAYOUT.md first.\n", absLocalDir)
+	}
 	return runMount(mountArgs)
+}
+
+func printSetupIntent(stdout io.Writer) {
+	if strings.TrimSpace(os.Getenv(setupIntentPrintedEnv)) == "1" {
+		return
+	}
+	fmt.Fprintln(stdout, setupIntent)
+}
+
+func resolveSetupTarget(workspaceName, requestedLocalDir string, preserveExisting bool) (string, string) {
+	if !preserveExisting {
+		return workspaceName, requestedLocalDir
+	}
+
+	requestedIdentity := setupTargetPathIdentity(requestedLocalDir)
+	existing, ok := workspaceRecordByName(workspaceName)
+	if !ok {
+		return workspaceName, requestedLocalDir
+	}
+	if existingIdentity := setupTargetPathIdentity(existing.LocalDir); existingIdentity != "" && existingIdentity == requestedIdentity {
+		return workspaceName, existing.LocalDir
+	}
+
+	// Quickstart names normally stay human-readable (the project basename).
+	// If another local project already claimed that name, add a stable path
+	// discriminator so we never mount or connect the other project's workspace.
+	digest := sha256.Sum256([]byte(filepath.Clean(requestedIdentity)))
+	digestHex := hex.EncodeToString(digest[:])
+	for width := 8; width <= len(digestHex); width += 4 {
+		candidate := workspaceName + "-" + digestHex[:width]
+		candidateRecord, exists := workspaceRecordByName(candidate)
+		if !exists {
+			return candidate, requestedLocalDir
+		}
+		if candidateIdentity := setupTargetPathIdentity(candidateRecord.LocalDir); candidateIdentity != "" && candidateIdentity == requestedIdentity {
+			return candidate, candidateRecord.LocalDir
+		}
+	}
+
+	return workspaceName + "-" + digestHex, requestedLocalDir
+}
+
+func setupTargetPathIdentity(value string) string {
+	absolute := absolutePathIfSet(value)
+	if absolute == "" {
+		return ""
+	}
+	canonical, err := canonicalMountStartLockRoot(absolute)
+	if err != nil {
+		return filepath.Clean(absolute)
+	}
+	return canonical
+}
+
+func setupAgentPromptPath(absLocalDir, provider string) string {
+	return filepath.Join(absLocalDir, mountscope.ProviderRoot(provider))
 }
 
 func ensureCloudCredentials(cloudAPIURL, explicitToken string, timeout time.Duration, shouldOpenBrowser bool, stdout io.Writer) (cloudCredentials, error) {
@@ -1110,42 +1298,80 @@ func ensureCloudCredentials(cloudAPIURL, explicitToken string, timeout time.Dura
 	return creds, nil
 }
 
-func agentRelayBinary() string {
-	if value := strings.TrimSpace(os.Getenv("AGENT_RELAY_BIN")); value != "" {
-		return value
+// agentRelayCLIOverrideEnv is relayfile's own override for the agent-relay
+// Node CLI. It is deliberately not AGENT_RELAY_BIN: relay uses that variable
+// for the *broker* binary (see relay packages/cli/src/cli/lib/client-factory.ts),
+// and every relay-spawned agent exports it as agent-relay-broker. Reading it
+// here made relayfile exec the broker, which has no `workspace` or `cloud`
+// subcommand, and then report the failure as an agent-relay CLI version
+// problem. Cloud session auth no longer shells out at all (see cloudauth.go);
+// what remains is workspace resolution, and it resolves its binary here.
+const agentRelayCLIOverrideEnv = "RELAYFILE_AGENT_RELAY_BIN"
+
+// agentRelayBinary returns the agent-relay CLI to exec and a human-readable
+// description of how it was chosen, so failures can name their own cause.
+func agentRelayBinary() (bin string, origin string) {
+	if value := strings.TrimSpace(os.Getenv(agentRelayCLIOverrideEnv)); value != "" {
+		return value, agentRelayCLIOverrideEnv
 	}
-	return "agent-relay"
+	return "agent-relay", "PATH"
 }
 
+func agentRelayCLIProbeError(bin, origin string, args []string, detail string) error {
+	probed := strings.Join(append([]string{"agent-relay"}, args...), " ")
+	hint := fmt.Sprintf("Run `npm install -g agent-relay@%s`, or point %s at the agent-relay CLI.", minAgentRelayCLIVersion, agentRelayCLIOverrideEnv)
+	if origin == agentRelayCLIOverrideEnv {
+		hint = fmt.Sprintf("%s is set to %q — point it at the agent-relay CLI, not the relay broker (agent-relay-broker), or unset it to use PATH.", agentRelayCLIOverrideEnv, bin)
+	}
+	return fmt.Errorf(
+		"agent-relay CLI probe failed: ran `%s` using %q (resolved from %s) and it failed with: %s. relayfile needs `%s` for workspace resolution. %s",
+		probed, bin, origin, detail, probed, hint,
+	)
+}
+
+// agentRelayCLIProbeTimeout bounds each compatibility probe. Every workspace
+// call funnels through ensureAgentRelayCLICompatible, so an unbounded probe
+// against a wedged binary would stall relayfile with no diagnostic at all.
+const agentRelayCLIProbeTimeout = 15 * time.Second
+
 func ensureAgentRelayCLICompatible() error {
-	bin := agentRelayBinary()
-	versionOutput, err := exec.Command(bin, "--version").CombinedOutput()
+	bin, origin := agentRelayBinary()
+	ctx, cancel := context.WithTimeout(context.Background(), agentRelayCLIProbeTimeout)
+	defer cancel()
+	versionOutput, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(versionOutput))
 		if detail == "" {
 			detail = err.Error()
 		}
-		return fmt.Errorf("agent-relay CLI >= %s required; run `npm install -g agent-relay@%s` or set AGENT_RELAY_BIN to a compatible binary (%s)", minAgentRelayCLIVersion, minAgentRelayCLIVersion, detail)
+		return agentRelayCLIProbeError(bin, origin, []string{"--version"}, detail)
 	}
 	version := firstSemver(string(versionOutput))
 	if version == "" || compareSemver(version, minAgentRelayCLIVersion) < 0 {
 		if version == "" {
 			version = strings.TrimSpace(string(versionOutput))
 		}
-		return fmt.Errorf("agent-relay CLI >= %s required; found %q. Run `npm install -g agent-relay@%s` or update the sandbox image", minAgentRelayCLIVersion, version, minAgentRelayCLIVersion)
+		return fmt.Errorf(
+			"agent-relay CLI >= %s required for workspace resolution; %q (resolved from %s) reported %q. Run `npm install -g agent-relay@%s` or update the sandbox image",
+			minAgentRelayCLIVersion, bin, origin, version, minAgentRelayCLIVersion,
+		)
 	}
+	// Only the workspace subcommands are probed. Cloud session auth is read
+	// straight from the canonical credential file (cloudauth.go), so a CLI
+	// without `cloud` is no longer a reason to fail.
 	for _, args := range [][]string{
-		{"cloud", "session", "--help"},
 		{"workspace", "active", "--help"},
 		{"workspace", "switch", "--help"},
 	} {
-		output, err := exec.Command(bin, args...).CombinedOutput()
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), agentRelayCLIProbeTimeout)
+		output, err := exec.CommandContext(probeCtx, bin, args...).CombinedOutput()
+		probeCancel()
 		if err != nil {
 			detail := strings.TrimSpace(string(output))
 			if detail == "" {
 				detail = err.Error()
 			}
-			return fmt.Errorf("agent-relay CLI >= %s required with `%s`; run `npm install -g agent-relay@%s` or update the sandbox image (%s)", minAgentRelayCLIVersion, strings.Join(append([]string{"agent-relay"}, args...), " "), minAgentRelayCLIVersion, detail)
+			return agentRelayCLIProbeError(bin, origin, args, detail)
 		}
 	}
 	return nil
@@ -1211,7 +1437,8 @@ func runAgentRelayJSON(args []string, out any) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, agentRelayBinary(), args...)
+	bin, _ := agentRelayBinary()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		return fmt.Errorf("agent-relay %s timed out; run 'agent-relay cloud login' and try again", strings.Join(args, " "))
@@ -1235,9 +1462,15 @@ func runAgentRelayLogin(stdin io.Reader, stdout io.Writer, noOpen bool) error {
 	}
 	args := []string{"cloud", "login"}
 	if noOpen {
-		args = append(args, "--no-open")
+		// `agent-relay cloud login` has no --no-open; its --device flow prints
+		// a URL and code instead of opening a browser, matching what setup's
+		// cloud preflight does for --no-open.
+		args = append(args, "--device")
 	}
-	cmd := exec.Command(agentRelayBinary(), args...)
+	bin, _ := agentRelayBinary()
+	// No deadline: this is the interactive browser login, and the user may
+	// legitimately take minutes at the consent screen.
+	cmd := exec.CommandContext(context.Background(), bin, args...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
@@ -1247,36 +1480,39 @@ func runAgentRelayLogin(stdin io.Reader, stdout io.Writer, noOpen bool) error {
 	return nil
 }
 
+// cloudCredentialsFromAgentRelay resolves the Agent Relay cloud session from
+// the canonical credential file (or the CLOUD_API_* environment), refreshing
+// the access token in place when it is inside its expiry window. It no longer
+// shells out to `agent-relay cloud session`; see cloudauth.go for why.
 func cloudCredentialsFromAgentRelay() (cloudCredentials, error) {
-	var session agentRelayCloudSession
-	if err := runAgentRelayJSON([]string{"cloud", "session", "--json"}, &session); err != nil {
+	auth, _, err := ensureAgentRelayCloudSession(context.Background())
+	if err != nil {
 		return cloudCredentials{}, err
 	}
-	apiURL := strings.TrimRight(strings.TrimSpace(session.APIURL), "/")
-	accessToken := strings.TrimSpace(session.AccessToken)
-	if apiURL == "" {
-		apiURL = strings.TrimRight(strings.TrimSpace(session.Auth.APIURL), "/")
-	}
-	if accessToken == "" {
-		accessToken = strings.TrimSpace(session.Auth.AccessToken)
-	}
+	apiURL := strings.TrimRight(strings.TrimSpace(auth.APIURL), "/")
 	if apiURL == "" {
 		apiURL = defaultCloudAPIURL
 	}
-	if accessToken == "" {
-		return cloudCredentials{}, errors.New("agent-relay cloud session --json did not include an accessToken")
-	}
 	return cloudCredentials{
-		APIURL:      apiURL,
-		AccessToken: accessToken,
-		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		APIURL:               apiURL,
+		AccessToken:          strings.TrimSpace(auth.AccessToken),
+		AccessTokenExpiresAt: strings.TrimSpace(auth.AccessTokenExpiresAt),
+		UpdatedAt:            time.Now().UTC().Format(time.RFC3339),
 	}, nil
 }
 
 func activeWorkspaceFromAgentRelay() (agentRelayActiveWorkspace, error) {
 	var workspace agentRelayActiveWorkspace
-	if err := runAgentRelayJSON([]string{"workspace", "active", "--json"}, &workspace); err != nil {
-		return agentRelayActiveWorkspace{}, classifyAgentRelayActiveWorkspaceError(err)
+	// agent-relay masks workspace keys in `workspace active --json` unless
+	// --reveal-secrets is passed; CLIs predating the flag reject it as an
+	// unknown option. Ask for raw keys first, fall back for older CLIs.
+	if err := runAgentRelayJSON([]string{"workspace", "active", "--json", "--reveal-secrets"}, &workspace); err != nil {
+		if !strings.Contains(err.Error(), "unknown option") {
+			return agentRelayActiveWorkspace{}, classifyAgentRelayActiveWorkspaceError(err)
+		}
+		if err := runAgentRelayJSON([]string{"workspace", "active", "--json"}, &workspace); err != nil {
+			return agentRelayActiveWorkspace{}, classifyAgentRelayActiveWorkspaceError(err)
+		}
 	}
 	if strings.TrimSpace(workspace.RelayfileWorkspaceID) == "" {
 		return agentRelayActiveWorkspace{}, errors.New("agent-relay workspace active --json did not include relayfileWorkspaceId")
@@ -1300,12 +1536,19 @@ func classifyAgentRelayActiveWorkspaceError(err error) error {
 		!strings.Contains(normalized, "404") {
 		return err
 	}
-	match := agentRelayWorkspaceKeyInResolverError.FindStringSubmatch(detail)
-	if len(match) != 2 {
-		return err
+	workspaceKey := ""
+	if match := agentRelayWorkspaceKeyInResolverError.FindStringSubmatch(detail); len(match) == 2 {
+		if unescaped, unescapeErr := url.QueryUnescape(match[1]); unescapeErr == nil {
+			workspaceKey = usableAgentRelayWorkspaceKey(unescaped)
+		}
 	}
-	workspaceKey, unescapeErr := url.QueryUnescape(match[1])
-	if unescapeErr != nil || !strings.HasPrefix(workspaceKey, "rk_live_") {
+	if workspaceKey == "" {
+		// agent-relay redacts credentials in its error output, so the key can
+		// no longer be read out of the message; fall back to the environment
+		// and the shared workspace store.
+		workspaceKey = activeWorkspaceKeyFromAgentRelayStore()
+	}
+	if workspaceKey == "" {
 		return err
 	}
 
@@ -1325,10 +1568,58 @@ func classifyAgentRelayActiveWorkspaceError(err error) error {
 		return &agentRelayInvalidWorkspaceKeyError{}
 	default:
 		return fmt.Errorf(
-			"the active Agent Relay workspace could not be resolved through Cloud, and Relaycast verification returned HTTP %d. Try again or run `relayfile setup --workspace <name>` to create a Relayfile-backed workspace",
+			"the active Agent Relay workspace could not be resolved through Cloud, and Relaycast verification returned HTTP %d. Try again or run `%s setup --workspace <name>` to create a Relayfile-backed workspace",
 			statusCode,
+			programName(),
 		)
 	}
+}
+
+// usableAgentRelayWorkspaceKey converts external key-shaped input into either a
+// validated workspace key or the empty sentinel. Agent Relay intentionally
+// keeps masked values recognizable by retaining the rk_live_ prefix, so
+// relayfile must enforce usability at its own trust boundary instead of trying
+// to change or outguess Relay's display contract.
+func usableAgentRelayWorkspaceKey(value string) string {
+	value = strings.TrimSpace(value)
+	if !usableAgentRelayWorkspaceKeyPattern.MatchString(value) {
+		return ""
+	}
+	return value
+}
+
+// activeWorkspaceKeyFromAgentRelayStore resolves the active workspace key the
+// way agent-relay itself does: canonical env vars first, then the shared
+// workspace store at $AGENT_RELAY_HOME (default ~/.agentworkforce/relay)
+// /workspaces.json. Returns "" when no key can be resolved.
+func activeWorkspaceKeyFromAgentRelayStore() string {
+	for _, name := range []string{"AGENT_RELAY_WORKSPACE_KEY", "RELAY_WORKSPACE_KEY", "RELAY_API_KEY"} {
+		if value := usableAgentRelayWorkspaceKey(os.Getenv(name)); value != "" {
+			return value
+		}
+	}
+	dir := strings.TrimSpace(os.Getenv("AGENT_RELAY_HOME"))
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".agentworkforce", "relay")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "workspaces.json"))
+	if err != nil {
+		return ""
+	}
+	var store struct {
+		Active     string `json:"active"`
+		Workspaces map[string]struct {
+			Key string `json:"key"`
+		} `json:"workspaces"`
+	}
+	if json.Unmarshal(data, &store) != nil || store.Active == "" {
+		return ""
+	}
+	return usableAgentRelayWorkspaceKey(store.Workspaces[store.Active].Key)
 }
 
 func validateRelaycastWorkspaceKey(ctx context.Context, workspaceKey string) (string, int, error) {
@@ -1454,13 +1745,13 @@ func loadLegacyCloudCredentials() (cloudCredentials, error) {
 	return creds, nil
 }
 
-// ErrCloudRefreshExpired indicates the cloud refresh token cannot mint new
-// access tokens. The mount loop uses this to enter the read-only degraded
-// state described in the productized cloud-mount contract acceptance test
-// A9 ("Cloud refresh token expired").
-var ErrCloudRefreshExpired = errors.New("cloud session expired. Run 'agent-relay cloud login' to sign in again.")
+// ErrCloudRefreshExpired indicates that the canonical Cloud session is absent,
+// incomplete, or can no longer refresh, so automatic delegated-credential
+// recovery requires a new sign-in. The historical name is retained because
+// callers already use it as the needs-human sentinel for this condition.
+var ErrCloudRefreshExpired = errors.New("Agent Relay cloud session requires a new sign-in; run 'agent-relay cloud login'")
 
-var ErrDelegatedRelayfileCredentialsExpired = errors.New("delegated relayfile credentials expired or revoked. Re-bootstrap relayfile credentials with agent-relay cloud login.")
+var ErrDelegatedRelayfileCredentialsExpired = errors.New("delegated relayfile credentials expired or revoked; automatic Cloud re-mint did not succeed")
 
 // ErrDelegatedScopeInsufficient is returned when the cloud delegated-token
 // mint rejects the requested scopes. This requires human/admin intervention
@@ -1474,6 +1765,68 @@ var ErrDelegatedScopeInsufficient = errors.New("delegated relayfile credentials 
 // permanent client error that must surface to a human (correct the scope shape)
 // rather than drive an endless retry loop.
 var ErrDelegatedScopeInvalid = errors.New("delegated relayfile credentials requested invalid scopes — scopes must be valid relayfile path scopes; retrying will not succeed, re-mint with corrected scopes")
+
+type degradedStallClass uint8
+
+const (
+	degradedStallUnknown degradedStallClass = iota
+	degradedStallRetryable
+	degradedStallRequiresSignIn
+	degradedStallRequiresScopeCorrection
+)
+
+// degradedStallClassFor returns the stable recovery class used both for the
+// operator-facing message and for degraded-notice throttling. Error text may
+// contain a different request ID or retry detail on every attempt; those
+// details must not make an unchanged recovery class look like a state change.
+func degradedStallClassFor(err error) degradedStallClass {
+	if err == nil {
+		return degradedStallUnknown
+	}
+	switch {
+	case errors.Is(err, ErrCloudRefreshExpired):
+		return degradedStallRequiresSignIn
+	case errors.Is(err, ErrDelegatedScopeInsufficient), errors.Is(err, ErrDelegatedScopeInvalid):
+		return degradedStallRequiresScopeCorrection
+	default:
+		return degradedStallRetryable
+	}
+}
+
+// degradedStallReasonFor renders the read-only mount's stall reason from the
+// error that caused it, and is deliberately not a single fixed sentence.
+//
+// Both blanket forms are wrong in opposite directions. "Re-authenticate"
+// blamed a healthy Cloud session for what is usually a transient re-mint
+// failure, and sent operators to run `agent-relay cloud login` for nothing. A
+// blanket "relayfile will retry" is the mirror image: for a fully expired
+// Cloud session or scopes Cloud refuses to mint, no amount of retrying can
+// restore the credential, so promising self-healing leaves the mount read-only
+// indefinitely while `relayfile status` claims it is recovering. Name the
+// actual cause, and say only of the recoverable case that it will be retried.
+func degradedStallReasonFor(err error) string {
+	switch degradedStallClassFor(err) {
+	case degradedStallUnknown:
+		return "delegated relayfile credentials unusable; cause not recorded"
+	case degradedStallRequiresSignIn:
+		return fmt.Sprintf("delegated relayfile credential recovery requires human action: %v — automatic Cloud re-mint cannot recover this without a new sign-in", err)
+	case degradedStallRequiresScopeCorrection:
+		return fmt.Sprintf("delegated relayfile credential recovery requires human action: %v — automatic Cloud re-mint cannot recover this; the scopes must be corrected before re-minting", err)
+	case degradedStallRetryable:
+		return fmt.Sprintf("delegated relayfile credential recovery is retryable: %v — relayfile will retry", err)
+	default:
+		panic("unknown degraded credential recovery class")
+	}
+}
+
+// degradedStallUpdateFor returns the newly rendered detail together with the
+// stable class transition that controls whether the notice throttle resets.
+// The rendered reason is always refreshed, but volatile detail alone is not a
+// class transition and must not trigger another immediate log line.
+func degradedStallUpdateFor(previousClass degradedStallClass, err error) (reason string, nextClass degradedStallClass, resetNotice bool) {
+	nextClass = degradedStallClassFor(err)
+	return degradedStallReasonFor(err), nextClass, previousClass != nextClass
+}
 
 func isMountCredentialExpired(err error) bool {
 	return errors.Is(err, ErrCloudRefreshExpired) ||
@@ -1495,8 +1848,13 @@ func mapDelegatedTokenCloudError(err error) error {
 		return fmt.Errorf("mint delegated relayfile credentials: %w", err)
 	}
 	switch ae.Code {
+	case "workspace_not_found":
+		return fmt.Errorf(
+			"mint delegated relayfile credentials: the workspace is not provisioned for Relayfile; complete the workspace create and resolve steps before minting: %w",
+			err,
+		)
 	case "needs_reauth":
-		return fmt.Errorf("%w: %s", ErrDelegatedRelayfileCredentialsExpired, ae.Message)
+		return fmt.Errorf("%w: %s", ErrCloudRefreshExpired, ae.Message)
 	case "scope_insufficient":
 		return fmt.Errorf("%w: %s", ErrDelegatedScopeInsufficient, ae.Message)
 	case "invalid_scope":
@@ -1531,13 +1889,16 @@ func providerPromptText(entries []integrationCatalogEntry) string {
 }
 
 func normalizeProviderID(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	switch value {
-	case "slack", "slack-sage":
-		return "slack"
-	default:
-		return value
+	return mountscope.NormalizeProviderID(value)
+}
+
+// GitLab auth config keys select credentials, while the logical provider and
+// filesystem root stay gitlab. Preserve the auth selection only for setup.
+func requestedIntegrationProviderID(value string) string {
+	if normalizeProviderID(value) == "gitlab" {
+		return strings.ToLower(strings.TrimSpace(value))
 	}
+	return normalizeProviderID(value)
 }
 
 func validateLocalProviderID(provider string) error {
@@ -1575,7 +1936,15 @@ func normalizeIntegrationBackend(value string) (string, error) {
 // authoritative without revalidation per contract §6 / verdict §A12.
 const integrationCatalogTTL = time.Hour
 
+// integrationCatalogCacheFormat versions the on-disk catalog cache. Older
+// CLIs cached the same dynamic catalog response before provider events were
+// decoded, so a cache written without this marker is treated as stale and
+// refetched instead of making `integration events` report that no event
+// catalog is published.
+const integrationCatalogCacheFormat = 1
+
 type integrationCatalogCacheEntry struct {
+	Format    int                       `json:"format,omitempty"`
 	APIURL    string                    `json:"apiUrl"`
 	FetchedAt string                    `json:"fetchedAt"`
 	Version   string                    `json:"version,omitempty"`
@@ -1605,6 +1974,7 @@ func writeIntegrationCatalogCache(entry integrationCatalogCacheEntry) error {
 	if err := ensureConfigDir(); err != nil {
 		return err
 	}
+	entry.Format = integrationCatalogCacheFormat
 	payload, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
 		return err
@@ -1618,7 +1988,7 @@ func invalidateIntegrationCatalogCache() {
 }
 
 func cachedCatalogIsFresh(entry integrationCatalogCacheEntry, apiURL string) bool {
-	if entry.APIURL != apiURL || len(entry.Providers) == 0 {
+	if entry.Format != integrationCatalogCacheFormat || entry.APIURL != apiURL || len(entry.Providers) == 0 {
 		return false
 	}
 	fetched, err := time.Parse(time.RFC3339, entry.FetchedAt)
@@ -1654,13 +2024,29 @@ func fetchIntegrationCatalog(cloudAPIURL, accessToken string) ([]integrationCata
 }
 
 func fetchIntegrationCatalogPath(cloudAPIURL, accessToken string, dynamic bool, cacheKey string) ([]integrationCatalogEntry, error) {
+	providers, err := fetchIntegrationCatalogStrict(cloudAPIURL, accessToken, dynamic, cacheKey)
+	if err != nil {
+		// Availability and connect flows keep the metadata-only local catalog
+		// as their fallback. Event discovery must not use this wrapper: it
+		// calls fetchIntegrationCatalogStrict so a failed request is reported
+		// as a failure instead of as missing catalog data.
+		return fallbackIntegrationCatalog(), nil
+	}
+	return providers, nil
+}
+
+// fetchIntegrationCatalogStrict fetches the cloud catalog and returns every
+// failure (invalid URL, transport error, non-2xx status, malformed or empty
+// body) as an error; it never substitutes fallbackIntegrationCatalog. A
+// successful response is cached under cacheKey.
+func fetchIntegrationCatalogStrict(cloudAPIURL, accessToken string, dynamic bool, cacheKey string) ([]integrationCatalogEntry, error) {
 	cloudAPIURL = strings.TrimRight(strings.TrimSpace(cloudAPIURL), "/")
 	if cloudAPIURL == "" {
 		cloudAPIURL = defaultCloudAPIURL
 	}
 	catalogURL, err := url.Parse(cloudAPIURL + "/api/v1/integrations/catalog")
 	if err != nil {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog URL for %s is invalid: %w", cloudAPIURL, err)
 	}
 	if dynamic {
 		query := catalogURL.Query()
@@ -1669,7 +2055,7 @@ func fetchIntegrationCatalogPath(cloudAPIURL, accessToken string, dynamic bool, 
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, catalogURL.String(), nil)
 	if err != nil {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog request to %s could not be built: %w", catalogURL, err)
 	}
 	if strings.TrimSpace(accessToken) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
@@ -1677,21 +2063,21 @@ func fetchIntegrationCatalogPath(cloudAPIURL, accessToken string, dynamic bool, 
 	var payload cloudIntegrationCatalogResponse
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog request to %s failed: %w", catalogURL, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog response from %s could not be read: %w", catalogURL, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog request to %s returned HTTP %d", catalogURL, resp.StatusCode)
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog response from %s is not valid JSON: %w", catalogURL, err)
 	}
 	if len(payload.Providers) == 0 {
-		return fallbackIntegrationCatalog(), nil
+		return nil, fmt.Errorf("integration catalog response from %s lists no providers", catalogURL)
 	}
 	_ = writeIntegrationCatalogCache(integrationCatalogCacheEntry{
 		APIURL:    cacheKey,
@@ -1710,14 +2096,18 @@ func isAPIConflict(err error) bool {
 }
 
 func fallbackIntegrationCatalog() []integrationCatalogEntry {
-	return []integrationCatalogEntry{
-		{ID: "github", DisplayName: "GitHub", VFSRoot: "/github"},
-		{ID: "notion", DisplayName: "Notion", VFSRoot: "/notion"},
-		{ID: "linear", DisplayName: "Linear", VFSRoot: "/linear"},
-		{ID: "slack", DisplayName: "Slack", VFSRoot: "/slack"},
-		{ID: "slack-my-senior-dev", DisplayName: "Slack (MSD)", VFSRoot: "/slack-msd"},
-		{ID: "slack-nightcto", DisplayName: "Slack (NightCTO)", VFSRoot: "/slack-nightcto"},
+	entries := []integrationCatalogEntry{
+		{ID: "github", DisplayName: "GitHub"},
+		{ID: "notion", DisplayName: "Notion"},
+		{ID: "linear", DisplayName: "Linear"},
+		{ID: "slack", DisplayName: "Slack"},
+		{ID: "slack-my-senior-dev", DisplayName: "Slack (MSD)"},
+		{ID: "slack-nightcto", DisplayName: "Slack (NightCTO)"},
 	}
+	for i := range entries {
+		entries[i].VFSRoot = "/" + mountscope.ProviderRoot(entries[i].ID)
+	}
+	return entries
 }
 
 // preflightMountRootInvariant enforces the recovery-mode contract before
@@ -1780,6 +2170,38 @@ func preflightMountRootInvariant(absLocalDir string, ack bool) error {
 	return nil
 }
 
+// preflightScopedMountRootInvariant inspects every existing path component
+// between the common root and a scoped child. Missing components are a valid
+// first-mount state; an existing non-directory component is a clobber and is
+// never reset piecemeal.
+func preflightScopedMountRootInvariant(localRoot, scopedLocalDir string) error {
+	root := filepath.Clean(localRoot)
+	child := filepath.Clean(scopedLocalDir)
+	relative, err := filepath.Rel(root, child)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("scoped local dir %s is outside mount root %s", child, root)
+	}
+	current := root
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, statErr := os.Lstat(current)
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		if statErr != nil {
+			return fmt.Errorf("inspect scoped mount root %s: %w", current, statErr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf(
+				"scoped mount path %s is %s; move it aside or choose a new LOCAL_DIR (pass --rehome only when changing the registered mirror) rather than resetting one child in place",
+				current,
+				info.Mode().String(),
+			)
+		}
+	}
+	return nil
+}
+
 // classifyMountRootKind reports the kind string used in incident reports.
 func classifyMountRootKind(info os.FileInfo) string {
 	switch {
@@ -1796,13 +2218,13 @@ func ensureMirrorLayout(localDir string) error {
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, "digests"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(localDir, mountscope.DigestsTopLevel), 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, ".skills"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(localDir, mountscope.SkillsTopLevel), 0o755); err != nil {
 		return err
 	}
-	skillPath := filepath.Join(localDir, ".skills", "activity-summary.md")
+	skillPath := filepath.Join(localDir, mountscope.SkillsTopLevel, "activity-summary.md")
 	skillContent := []byte(activitySummarySkillMarkdown)
 	if current, err := os.ReadFile(skillPath); err == nil {
 		if !bytes.Equal(current, skillContent) {
@@ -1817,16 +2239,174 @@ func ensureMirrorLayout(localDir string) error {
 	} else {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, ".relay"), 0o755); err != nil {
+	return ensureMountRuntimeLayout(localDir)
+}
+
+func ensureMirrorLayoutForTopology(localDir, layout string) error {
+	if strings.TrimSpace(layout) == mountscope.LayoutScoped {
+		// A workspace digest is global: it can name provider events outside a
+		// scoped mount's allowlist. Creating the directory and activity skill
+		// here would promise a current digest that no scoped child can safely
+		// pull. Honest absence preserves the allowlist until filtered digests
+		// have their own explicit contract.
+		if err := prepareScopedCatalogRoot(localDir); err != nil {
+			return err
+		}
+		return ensureMountRuntimeLayout(localDir)
+	}
+	return ensureMirrorLayout(localDir)
+}
+
+func setupMirrorLayout(workspaceName string) string {
+	if existing, ok := workspaceRecordByName(workspaceName); ok &&
+		strings.TrimSpace(existing.LocalLayout) == mountscope.LayoutScoped {
+		return mountscope.LayoutScoped
+	}
+	return mountscope.LayoutExact
+}
+
+// prepareScopedCatalogRoot removes only artifacts Relayfile can prove it
+// generated. Unknown content under either catalog-only tree refuses without
+// mutation so switching to scoped layout cannot silently discard user data.
+func prepareScopedCatalogRoot(localDir string) error {
+	type removableArtifact struct {
+		dir       string
+		knownFile string
+		content   []byte
+	}
+	artifacts := []removableArtifact{
+		{dir: filepath.Join(localDir, mountscope.DigestsTopLevel)},
+		{
+			dir:       filepath.Join(localDir, mountscope.SkillsTopLevel),
+			knownFile: "activity-summary.md",
+			content:   []byte(activitySummarySkillMarkdown),
+		},
+	}
+
+	for _, artifact := range artifacts {
+		info, statErr := os.Lstat(artifact.dir)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return fmt.Errorf("inspect scoped catalog artifact %s: %w", artifact.dir, statErr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf(
+				"scoped mount root %s contains non-directory catalog artifact %s; move that content or choose a new LOCAL_DIR (pass --rehome only when changing the registered mirror)",
+				localDir,
+				artifact.dir,
+			)
+		}
+		entries, err := os.ReadDir(artifact.dir)
+		if err != nil {
+			return fmt.Errorf("inspect scoped catalog artifact %s: %w", artifact.dir, err)
+		}
+		for _, entry := range entries {
+			if artifact.knownFile == "" || entry.Name() != artifact.knownFile || entry.IsDir() {
+				return fmt.Errorf(
+					"scoped mount root %s contains catalog-only content at %s; move that content or choose a new LOCAL_DIR (pass --rehome only when changing the registered mirror) rather than hiding or deleting it",
+					localDir,
+					filepath.Join(artifact.dir, entry.Name()),
+				)
+			}
+			payload, err := os.ReadFile(filepath.Join(artifact.dir, entry.Name()))
+			if err != nil {
+				return fmt.Errorf("inspect generated scoped catalog artifact %s: %w", filepath.Join(artifact.dir, entry.Name()), err)
+			}
+			if !bytes.Equal(payload, artifact.content) {
+				return fmt.Errorf(
+					"scoped mount root %s contains modified catalog-only content at %s; move that content or choose a new LOCAL_DIR (pass --rehome only when changing the registered mirror) rather than deleting it",
+					localDir,
+					filepath.Join(artifact.dir, entry.Name()),
+				)
+			}
+		}
+	}
+
+	for _, artifact := range artifacts {
+		if artifact.knownFile != "" {
+			if err := removeGeneratedScopedCatalogArtifact(
+				filepath.Join(artifact.dir, artifact.knownFile),
+				artifact.content,
+			); err != nil {
+				return fmt.Errorf("remove generated scoped catalog artifact: %w", err)
+			}
+		}
+		if err := os.Remove(artifact.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove empty scoped catalog directory %s: %w", artifact.dir, err)
+		}
+	}
+	return nil
+}
+
+func removeGeneratedScopedCatalogArtifact(path string, expected []byte) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, ".relay", "integrations"), 0o755); err != nil {
+	quarantine, err := os.CreateTemp(filepath.Dir(path), ".relayfile-scoped-transition-*")
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, ".relay", "disconnected"), 0o755); err != nil {
+	quarantinePath := quarantine.Name()
+	if err := quarantine.Close(); err != nil {
+		_ = os.Remove(quarantinePath)
 		return err
 	}
-	return os.MkdirAll(filepath.Join(localDir, ".relay", "conflicts"), 0o755)
+	if err := os.Remove(quarantinePath); err != nil {
+		return err
+	}
+	if err := os.Rename(path, quarantinePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	payload, err := os.ReadFile(quarantinePath)
+	if err != nil {
+		return fmt.Errorf("inspect quarantined generated artifact %s: %w", quarantinePath, err)
+	}
+	if !bytes.Equal(payload, expected) {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			if restoreErr := os.Rename(quarantinePath, path); restoreErr != nil {
+				return fmt.Errorf(
+					"generated artifact %s changed during scoped transition and is preserved at %s (restore failed: %v)",
+					path,
+					quarantinePath,
+					restoreErr,
+				)
+			}
+			return fmt.Errorf("generated artifact %s changed during scoped transition and was restored", path)
+		}
+		return fmt.Errorf(
+			"generated artifact %s changed during scoped transition and is preserved at %s",
+			path,
+			quarantinePath,
+		)
+	}
+	if err := os.Remove(quarantinePath); err != nil {
+		return fmt.Errorf("remove quarantined generated artifact %s: %w", quarantinePath, err)
+	}
+	return nil
+}
+
+// ensureMountRuntimeLayout creates only the per-Syncer runtime directories.
+// Scoped children must not receive mirror-root artifacts such as digests or
+// skills because those paths would become remote content inside the subtree.
+func ensureMountRuntimeLayout(localDir string) error {
+	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "integrations"), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "disconnected"), 0o755); err != nil {
+		return err
+	}
+	return os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "conflicts"), 0o755)
 }
 
 const activitySummarySkillMarkdown = `# activity-summary
@@ -1840,16 +2420,9 @@ Start activity questions from the digest surface before walking provider trees.
 `
 
 func ensureWorkspaceForSetup(cloud cloudCredentials, name, localDir string) (workspaceRecord, bool, error) {
-	if record, ok := workspaceRecordByName(name); ok {
-		if record.ID == "" {
-			record.ID = record.Name
-		}
-		if record.AgentName == "" {
-			record.AgentName = "relayfile-cli"
-		}
-		if len(record.Scopes) == 0 {
-			record.Scopes = append([]string(nil), defaultJoinScopes...)
-		}
+	if record, ok, err := currentCloudWorkspaceRecordForSetup(cloud, name); err != nil {
+		return workspaceRecord{}, false, err
+	} else if ok {
 		return record, false, nil
 	}
 	client, err := newAPIClient(cloud.APIURL, cloud.AccessToken)
@@ -1877,7 +2450,135 @@ func ensureWorkspaceForSetup(cloud cloudCredentials, name, localDir string) (wor
 	if record.ID == "" {
 		return workspaceRecord{}, false, errors.New("cloud workspace response missing workspaceId")
 	}
+	resolved, err := resolveCloudWorkspaceForRelayfile(cloud, record.ID)
+	if err != nil {
+		return workspaceRecord{}, false, err
+	}
+	record.ID = resolved.CloudWorkspaceID
+	record.RelayWorkspaceID = resolved.RelayfileWorkspaceID
 	return record, true, nil
+}
+
+// currentCloudWorkspaceRecordForSetup only reuses a local record after the
+// current Cloud session confirms its exact Cloud workspace ID. The workspace
+// catalog is shared with self-hosted mode, so a display-name match alone is not
+// provenance: it may be a legitimate self-hosted row or a stale hosted binding
+// from another account. When there is no locally bound candidate, setup goes
+// straight to create and does not consult Cloud by the untrusted local ID.
+func currentCloudWorkspaceRecordForSetup(cloud cloudCredentials, name string) (workspaceRecord, bool, error) {
+	name = strings.TrimSpace(name)
+	catalog, err := loadWorkspaceCatalog()
+	if err != nil {
+		return workspaceRecord{}, false, err
+	}
+	candidates := make([]workspaceRecord, 0, 1)
+	for _, record := range catalog.Workspaces {
+		if record.Name != name && record.ID != name && record.RelayWorkspaceID != name {
+			continue
+		}
+		if strings.TrimSpace(record.ID) == "" || strings.TrimSpace(record.RelayWorkspaceID) == "" {
+			continue
+		}
+		candidates = append(candidates, record)
+	}
+	if len(candidates) == 0 {
+		return workspaceRecord{}, false, nil
+	}
+
+	workspaces, err := listCloudWorkspaces(cloud)
+	if err != nil {
+		return workspaceRecord{}, false, fmt.Errorf("verify the existing workspace against the current Cloud session: %w", err)
+	}
+	for _, record := range candidates {
+		for _, workspace := range workspaces {
+			if strings.TrimSpace(record.ID) != workspace.ID {
+				continue
+			}
+			resolved, err := resolveCloudWorkspaceForRelayfile(cloud, workspace.ID)
+			if err != nil {
+				return workspaceRecord{}, false, err
+			}
+			record.ID = resolved.CloudWorkspaceID
+			record.RelayWorkspaceID = resolved.RelayfileWorkspaceID
+			record.CloudAPIURL = strings.TrimRight(strings.TrimSpace(cloud.APIURL), "/")
+			if record.AgentName == "" {
+				record.AgentName = "relayfile-cli"
+			}
+			if len(record.Scopes) == 0 {
+				record.Scopes = append([]string(nil), defaultJoinScopes...)
+			}
+			return record, true, nil
+		}
+	}
+	return workspaceRecord{}, false, nil
+}
+
+func resolveCloudWorkspaceForRelayfile(cloud cloudCredentials, workspaceID string) (cloudWorkspaceResolveResponse, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return cloudWorkspaceResolveResponse{}, errors.New("resolve cloud workspace for Relayfile: workspace id is required after the create step")
+	}
+	client, err := newAPIClient(cloud.APIURL, cloud.AccessToken)
+	if err != nil {
+		return cloudWorkspaceResolveResponse{}, err
+	}
+	var resolved cloudWorkspaceResolveResponse
+	if err := client.getJSON(context.Background(), fmt.Sprintf("/api/v1/workspaces/%s/resolve", url.PathEscape(workspaceID)), &resolved); err != nil {
+		return cloudWorkspaceResolveResponse{}, fmt.Errorf(
+			"resolve the workspace after the create step: Cloud did not provision a Relayfile workspace for %s: %w",
+			workspaceID,
+			err,
+		)
+	}
+	resolved.CloudWorkspaceID = strings.TrimSpace(resolved.CloudWorkspaceID)
+	resolved.RelayfileWorkspaceID = strings.TrimSpace(resolved.RelayfileWorkspaceID)
+	if resolved.RelayfileWorkspaceID == "" {
+		return cloudWorkspaceResolveResponse{}, errors.New("resolve the workspace after the create step: Cloud did not return relayfileWorkspaceId; workspace provisioning did not complete")
+	}
+	if resolved.CloudWorkspaceID == "" {
+		// The Relayfile workspace exists — provisioning DID complete — but
+		// Cloud reports no Cloud workspace bound to it. Every id the rest of
+		// setup needs (delegated-token, integrations, mount) is authorized
+		// through that binding, so continuing here only trades this error for
+		// an opaque `404 workspace_not_found` on the delegated-token call.
+		// Fail at the step that can actually name the cause.
+		return cloudWorkspaceResolveResponse{}, fmt.Errorf(
+			"resolve the workspace after the create step: Cloud resolved Relayfile workspace %s but returned cloudWorkspaceId: null, so the new workspace is not bound to a Cloud workspace and cannot mint delegated credentials; this binding has to be established by Cloud at create time (relayfile cannot create it), so run setup against a Cloud workspace that is already bound",
+			resolved.RelayfileWorkspaceID,
+		)
+	}
+	return resolved, nil
+}
+
+func listCloudWorkspaces(cloud cloudCredentials) ([]cloudWorkspaceSummary, error) {
+	client, err := newAPIClient(cloud.APIURL, cloud.AccessToken)
+	if err != nil {
+		return nil, err
+	}
+	var response cloudWorkspaceListResponse
+	if err := client.getJSON(context.Background(), "/api/v1/workspaces", &response); err != nil {
+		return nil, fmt.Errorf("list Cloud workspaces: %w", err)
+	}
+	workspaces := make([]cloudWorkspaceSummary, 0, len(response.Workspaces))
+	for _, workspace := range response.Workspaces {
+		workspace.ID = strings.TrimSpace(workspace.ID)
+		workspace.Slug = strings.TrimSpace(workspace.Slug)
+		workspace.Name = strings.TrimSpace(workspace.Name)
+		if workspace.ID == "" {
+			continue
+		}
+		if workspace.Slug == "" {
+			workspace.Slug = workspace.ID
+		}
+		if workspace.Name == "" {
+			workspace.Name = workspace.Slug
+		}
+		workspaces = append(workspaces, workspace)
+	}
+	sort.Slice(workspaces, func(i, j int) bool {
+		return strings.ToLower(workspaces[i].Name) < strings.ToLower(workspaces[j].Name)
+	})
+	return workspaces, nil
 }
 
 func delegatedRelayfileTokenViaCloud(cloud cloudCredentials, workspaceID, agentName string, scopes []string) (delegatedauth.Bundle, error) {
@@ -1982,7 +2683,7 @@ func bootstrapDelegatedCredentialsFromAgentRelayWithOptions(workspaceValue strin
 func provisionRelayfileWorkspaceForMessagingOnly(cloud cloudCredentials, name string, scopes []string) (workspaceRecord, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return workspaceRecord{}, "", errors.New("the messaging-only workspace did not include a name; run `relayfile setup --workspace <name>` to create a separate Relayfile-backed workspace")
+		return workspaceRecord{}, "", fmt.Errorf("the messaging-only workspace did not include a name; run `%s setup --workspace <name>` to create a separate Relayfile-backed workspace", programName())
 	}
 	// Keep the Relayfile-backed workspace visually distinct from the original
 	// Relaycast-only workspace. ensureWorkspaceForSetup deduplicates this name
@@ -2032,19 +2733,30 @@ func delegatedWorkspaceCatalogScopes(cloudWorkspaceID string, workspace agentRel
 }
 
 func loadOrBootstrapDelegatedCredentials(workspaceValue string, scopes []string) (delegatedauth.Bundle, string, error) {
+	bundle, path, _, err := loadOrBootstrapDelegatedCredentialsWithCovering(workspaceValue, scopes)
+	return bundle, path, err
+}
+
+func loadOrBootstrapDelegatedCredentialsWithCovering(workspaceValue string, scopes []string) (delegatedauth.Bundle, string, bool, error) {
 	bundle, path, err := loadDelegatedCredentialsForRequest("", workspaceValue, scopes)
 	if err == nil {
-		return bundle, path, nil
+		return bundle, path, false, nil
 	}
 	if !errors.Is(err, delegatedauth.ErrMissingCredentials) {
-		return delegatedauth.Bundle{}, path, err
+		return delegatedauth.Bundle{}, path, false, err
+	}
+	if covering, coveringPath, found, coveringErr := loadCatalogCoveringCredentials(workspaceValue, scopes); coveringErr != nil {
+		return delegatedauth.Bundle{}, path, true, coveringErr
+	} else if found {
+		return covering, coveringPath, true, nil
 	}
 	if _, bootstrappedPath, bootstrapErr := bootstrapDelegatedCredentialsFromAgentRelay(workspaceValue, scopes); bootstrapErr != nil {
-		return delegatedauth.Bundle{}, path, bootstrapErr
+		return delegatedauth.Bundle{}, path, false, bootstrapErr
 	} else if strings.TrimSpace(bootstrappedPath) != "" {
 		path = bootstrappedPath
 	}
-	return loadDelegatedCredentials(path)
+	bundle, path, err = loadDelegatedCredentials(path)
+	return bundle, path, false, err
 }
 
 func persistDelegatedWorkspace(record workspaceRecord, bundle delegatedauth.Bundle, localDir string, setDefault bool) (workspaceRecord, error) {
@@ -2058,7 +2770,6 @@ func persistDelegatedWorkspace(record workspaceRecord, bundle delegatedauth.Bund
 	}
 	record.Server = strings.TrimRight(bundle.ServerURL(), "/")
 	record.LocalDir = localDir
-	record.CloudAPIURL = ""
 	record.LastUsedAt = time.Now().UTC().Format(time.RFC3339)
 	if record.AgentName == "" {
 		record.AgentName = "relayfile-cli"
@@ -2070,12 +2781,21 @@ func persistDelegatedWorkspace(record workspaceRecord, bundle delegatedauth.Bund
 }
 
 func ensureCloudIntegration(cloudAPIURL, workspaceID, workspaceToken, provider, requestedBackend, localDir string, timeout time.Duration, shouldOpenBrowser bool, stdout io.Writer) (bool, error) {
-	savedConnection := loadSavedConnection(localDir, provider)
+	provider = requestedIntegrationProviderID(provider)
+	logicalProvider := normalizeProviderID(provider)
+	savedConnection := loadSavedConnection(localDir, logicalProvider)
 	connectionID := strings.TrimSpace(savedConnection.ConnectionID)
 	savedBackend := strings.TrimSpace(savedConnection.Backend)
-	if connectionID != "" && (requestedBackend == "" || requestedBackend == savedBackend) {
-		if ready, err := cloudIntegrationReady(cloudAPIURL, workspaceID, workspaceToken, provider, connectionID); err == nil && ready {
-			fmt.Fprintf(stdout, "%s already connected\n", provider)
+	configMatches := provider == logicalProvider
+	if logicalProvider == "gitlab" {
+		requestedConfigKey := gitlabAuthConfigKey(provider)
+		configMatches = savedConnection.ProviderConfigKey == requestedConfigKey ||
+			// Before auth variants, saved GitLab state carried no config key.
+			(savedConnection.ProviderConfigKey == "" && requestedConfigKey == "gitlab-relay")
+	}
+	if connectionID != "" && configMatches && (requestedBackend == "" || requestedBackend == savedBackend) {
+		if status, err := cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, logicalProvider, connectionID); err == nil && cloudIntegrationConnectedForConfig(status, gitlabAuthConfigKey(provider)) {
+			fmt.Fprintf(stdout, "%s already connected\n", logicalProvider)
 			return false, nil
 		}
 	}
@@ -2086,26 +2806,37 @@ func ensureCloudIntegration(cloudAPIURL, workspaceID, workspaceToken, provider, 
 }
 
 func connectCloudIntegration(cloudAPIURL, workspaceID, workspaceToken, provider, requestedBackend, localDir string, timeout time.Duration, shouldOpenBrowser bool, stdout io.Writer) error {
+	requestedProvider := requestedIntegrationProviderID(provider)
+	expectedGitLabConfig := gitlabAuthConfigKey(requestedProvider)
+	provider = normalizeProviderID(provider)
 	client, err := newAPIClient(cloudAPIURL, workspaceToken)
 	if err != nil {
 		return err
 	}
+	// Snapshot the workspace-keyed status BEFORE minting. Cloud answers a
+	// workspace-keyed status poll from whatever row already exists for the
+	// provider, so a stale ready row would otherwise satisfy this connect the
+	// moment polling starts. The baseline is what a later ready status must
+	// differ from before it can count as the result of this attempt.
+	baseline := newConnectIdentityBaseline(cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, provider, ""))
 	var session cloudConnectSessionResponse
 	if err := client.postJSON(context.Background(), fmt.Sprintf("/api/v1/workspaces/%s/integrations/connect-session", url.PathEscape(workspaceID)), cloudConnectSessionRequest{
-		AllowedIntegrations: []string{provider},
+		AllowedIntegrations: []string{requestedProvider},
 		RequestedBackend:    requestedBackend,
 	}, &session); err != nil {
-		// Per contract verdict §A12, a 409 from connect-session means the
-		// requested provider is no longer in the catalog. Drop the cached
-		// catalog so the next invocation pulls fresh provider ids before
-		// surfacing the error to the user.
-		if isAPIConflict(err) {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == 400 || apiErr.StatusCode == 409) && apiErr.Code == "unknown_provider" {
 			invalidateIntegrationCatalogCache()
 		}
-		return fmt.Errorf("create %s connect session: %w", provider, err)
+		return fmt.Errorf("create %s connect session: %w", requestedProvider, integrationConnectError(err))
 	}
 
-	connectionID := strings.TrimSpace(session.ConnectionID)
+	// Nango connect sessions carry no connection id until OAuth completes, so
+	// the mint usually returns none; polling then uses the workspace key and
+	// Cloud matches any row for the provider. mintedConnectionID keeps the
+	// real identity (or "") so the poll below knows which case it is in.
+	mintedConnectionID := strings.TrimSpace(session.ConnectionID)
+	connectionID := mintedConnectionID
 	if connectionID == "" {
 		connectionID = workspaceID
 	}
@@ -2113,12 +2844,17 @@ func connectCloudIntegration(cloudAPIURL, workspaceID, workspaceToken, provider,
 	if backend == "" {
 		backend = requestedBackend
 	}
+	configKey := strings.TrimSpace(session.BackendIntegrationID)
+	if configKey == "" {
+		configKey = expectedGitLabConfig
+	}
 	_ = saveIntegrationConnection(localDir, integrationConnectionState{
-		Provider:     provider,
-		ConnectionID: connectionID,
-		Backend:      backend,
-		ConnectedAt:  time.Now().UTC().Format(time.RFC3339),
-		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Provider:          provider,
+		ProviderConfigKey: configKey,
+		ConnectionID:      connectionID,
+		Backend:           backend,
+		ConnectedAt:       time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
 	})
 
 	if connectLink := strings.TrimSpace(session.ConnectLink); connectLink != "" {
@@ -2138,41 +2874,79 @@ func connectCloudIntegration(cloudAPIURL, workspaceID, workspaceToken, provider,
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	deadline := time.Now().Add(timeout)
-	var pollErr error
-	pollErr = politePoll(ctx, func(pollCtx context.Context) pollResult {
+	var statusErr error
+	var stale *cloudIntegrationReadyResponse
+	// connected records that the poll accepted a row. The status request
+	// itself is not bound to ctx, so it can finish (connected) after the
+	// deadline has passed; that is a success, not a timeout.
+	var connected bool
+	// polledWithMintedID is true for the primary poll when the mint returned
+	// an id; the workspace-keyed fallback below passes false so that Cloud's
+	// "matched" on an arbitrary workspace row is not read as the minted one.
+	accept := func(status cloudIntegrationReadyResponse, polledWithMintedID bool) bool {
+		if !cloudIntegrationConnectedForConfig(status, expectedGitLabConfig) {
+			return false
+		}
+		if connectStatusBindsMintedIdentity(status, mintedConnectionID, polledWithMintedID) || baseline.evidencesNewConnection(status) {
+			return true
+		}
+		// Connected, but only the row that existed before this attempt.
+		// Remember it for the timeout message; never adopt it.
+		copied := status
+		stale = &copied
+		return false
+	}
+	pollErr := politePoll(ctx, func(pollCtx context.Context) pollResult {
 		status, err := cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, provider, connectionID)
 		if err != nil {
-			pollErr = err
+			statusErr = integrationConnectError(err)
 			return pollResult{err: err, httpStatus: httpStatusFromErr(err), retryAfter: retryAfterFromErr(err), done: true}
 		}
-		if !cloudIntegrationConnected(status) && connectionID != "" {
+		accepted := accept(status, mintedConnectionID != "")
+		if !accepted && mintedConnectionID != "" {
+			// Some backends (GitLab token connects) bind the finished
+			// connection under an id that differs from the minted one, so a
+			// workspace-keyed status is consulted too. It is held to the same
+			// standard: it must evidence a connection created or re-authed
+			// after the mint, not merely any ready row for the provider.
 			fallbackStatus, fallbackErr := cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, provider, "")
-			if fallbackErr == nil && cloudIntegrationConnected(fallbackStatus) {
+			if fallbackErr == nil && accept(fallbackStatus, false) {
 				status = fallbackStatus
+				accepted = true
 			}
 		}
-		if cloudIntegrationConnected(status) {
-			if resolvedConnectionID := strings.TrimSpace(status.ConnectionID); resolvedConnectionID != "" && resolvedConnectionID != connectionID {
+		if accepted {
+			if resolvedConnectionID := strings.TrimSpace(firstNonEmpty(status.CurrentConnectionID, status.ConnectionID)); resolvedConnectionID != "" && resolvedConnectionID != connectionID {
 				connectionID = resolvedConnectionID
 				_ = saveIntegrationConnection(localDir, integrationConnectionState{
-					Provider:     provider,
-					ConnectionID: connectionID,
-					Backend:      backend,
-					ConnectedAt:  time.Now().UTC().Format(time.RFC3339),
-					UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+					Provider:          provider,
+					ProviderConfigKey: configKey,
+					ConnectionID:      connectionID,
+					Backend:           backend,
+					ConnectedAt:       time.Now().UTC().Format(time.RFC3339),
+					UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
 				})
 			}
 			fmt.Fprintf(stdout, "%s connected. Files will appear under %s/%s as Relayfile syncs in the background.\n", provider, localDir, providerRootDir(provider))
-			pollErr = nil
+			connected = true
 			return pollResult{done: true}
 		}
 		return pollResult{}
-	}, politeOpts{})
-	if pollErr != nil {
-		return pollErr
+	}, integrationConnectPollOpts)
+	if statusErr != nil {
+		return statusErr
+	}
+	if connected {
+		return nil
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || time.Now().After(deadline) {
+		if stale != nil {
+			return fmt.Errorf("timed out waiting for %s connection after %s: Cloud only reports the %s connection that existed before this attempt%s; finish the connect in the browser and run the command again", provider, timeout, provider, describeStaleConnectStatus(*stale))
+		}
 		return fmt.Errorf("timed out waiting for %s connection after %s", provider, timeout)
+	}
+	if pollErr != nil {
+		return pollErr
 	}
 	return nil
 }
@@ -2186,6 +2960,7 @@ func cloudIntegrationReady(cloudAPIURL, workspaceID, workspaceToken, provider, c
 }
 
 func cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, provider, connectionID string) (cloudIntegrationReadyResponse, error) {
+	provider = normalizeProviderID(provider)
 	client, err := newAPIClient(cloudAPIURL, workspaceToken)
 	if err != nil {
 		return cloudIntegrationReadyResponse{}, err
@@ -2202,6 +2977,12 @@ func cloudIntegrationStatus(cloudAPIURL, workspaceID, workspaceToken, provider, 
 }
 
 func cloudIntegrationConnected(status cloudIntegrationReadyResponse) bool {
+	if status.ConnectionMatched != nil && !*status.ConnectionMatched {
+		return false
+	}
+	if status.OAuth != nil && status.OAuth.Connected {
+		return true
+	}
 	if status.Ready {
 		return true
 	}
@@ -2349,7 +3130,7 @@ func runLogin(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	if (strings.TrimSpace(*cloudAPIURL) != "" && strings.TrimRight(strings.TrimSpace(*cloudAPIURL), "/") != defaultCloudAPIURL) ||
 		strings.TrimSpace(*cloudToken) != "" || *loginTimeout != 5*time.Minute || *skipWorkspace || strings.TrimSpace(*workspaceFlag) != "" {
-		fmt.Fprintln(stdout, "warning: relayfile login delegates cloud sign-in to agent-relay; relayfile cloud flags are deprecated")
+		fmt.Fprintf(stdout, "warning: %s login delegates cloud sign-in to agent-relay; its cloud flags are deprecated\n", programName())
 	}
 	if err := runAgentRelayLogin(stdin, stdout, *noOpen); err != nil {
 		return err
@@ -2369,9 +3150,6 @@ func runLogin(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("bootstrap delegated relayfile credentials: %w", err)
 	}
-	if err := removeCredentialFile(credentialsPath()); err != nil {
-		fmt.Fprintf(stdout, "warning: could not clear stale relayfile credentials: %v\n", err)
-	}
 	if usedSeparateWorkspace {
 		fmt.Fprintf(stdout, "Relayfile now uses separate Relayfile-backed workspace %s (id: %s). The active messaging-only Agent Relay workspace and its key were left unchanged.\n", record.Name, record.ID)
 	} else {
@@ -2382,19 +3160,28 @@ func runLogin(args []string, stdin io.Reader, stdout io.Writer) error {
 
 func runLogout(args []string, stdout io.Writer) error {
 	if len(args) > 0 {
-		return errors.New("usage: relayfile logout")
+		return fmt.Errorf("usage: %s logout", programName())
+	}
+	cloudRemoved, err := revokeAndClearAgentRelayCloudSession(context.Background())
+	if err != nil {
+		return err
 	}
 	removed, err := clearAuthCredentials()
 	if err != nil {
 		return err
 	}
+	if cloudRemoved {
+		removed++
+	}
 	if removed == 0 {
 		fmt.Fprintln(stdout, "Relayfile is already logged out.")
-		fmt.Fprintln(stdout, "Agent Relay cloud session left intact; run `agent-relay cloud logout` to fully sign out.")
 		return nil
 	}
-	fmt.Fprintln(stdout, "Logged out of Relayfile on this machine.")
-	fmt.Fprintln(stdout, "Agent Relay cloud session left intact; run `agent-relay cloud logout` to fully sign out.")
+	if cloudRemoved {
+		fmt.Fprintln(stdout, "Logged out of Relayfile on this machine. Agent Relay Cloud session revoked.")
+	} else {
+		fmt.Fprintln(stdout, "Logged out of Relayfile on this machine.")
+	}
 	return nil
 }
 
@@ -2435,7 +3222,7 @@ func loginWithAPIKey(serverValue, tokenValue string, stdout io.Writer) error {
 
 func runWorkspace(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("workspace subcommand is required: create, join, use, list, current, status, or delete")
+		return errors.New("workspace subcommand is required: create, join, use, list, current, view, status, or delete")
 	}
 	switch args[0] {
 	case "create":
@@ -2448,6 +3235,8 @@ func runWorkspace(args []string, stdin io.Reader, stdout io.Writer) error {
 		return runWorkspaceList(args[1:], stdout)
 	case "current":
 		return runWorkspaceCurrent(args[1:], stdout)
+	case "view":
+		return runWorkspaceView(args[1:], stdout)
 	case "status":
 		return runWorkspaceStatus(args[1:], stdout)
 	case "delete":
@@ -2459,7 +3248,7 @@ func runWorkspace(args []string, stdin io.Reader, stdout io.Writer) error {
 
 func runIntegration(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("integration subcommand is required: connect, available, search, list, disconnect, adopt, set-metadata, bind, or unbind")
+		return errors.New("integration subcommand is required: connect, available, search, events, describe, list, disconnect, adopt, set-metadata, bind, or unbind")
 	}
 	switch args[0] {
 	case "connect":
@@ -2468,6 +3257,10 @@ func runIntegration(args []string, stdin io.Reader, stdout io.Writer) error {
 		return runIntegrationAvailable(args[1:], stdout)
 	case "search":
 		return runIntegrationSearch(args[1:], stdout)
+	case "events":
+		return runIntegrationEvents(args[1:], stdout)
+	case "describe":
+		return runIntegrationDescribe(args[1:], stdout)
 	case "list":
 		return runIntegrationList(args[1:], stdout)
 	case "disconnect":
@@ -2607,7 +3400,7 @@ func runIntegrationBind(args []string, stdout io.Writer) error {
 	}
 	if *list {
 		if fs.NArg() != 0 {
-			return errors.New("usage: relayfile integration bind --list")
+			return fmt.Errorf("usage: %s integration bind --list", programName())
 		}
 		bindings, err := listRelayIntegrationBindings()
 		if err != nil {
@@ -2616,7 +3409,7 @@ func runIntegrationBind(args []string, stdout io.Writer) error {
 		return writeJSON(stdout, bindings)
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: relayfile integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN [--subscription ID] [--webhook-subscription ID --webhook-subscription-workspace WS]")
+		return fmt.Errorf("usage: %s integration bind PROVIDER RESOURCE_OR_PATH_GLOB --channel CHANNEL --webhook ID --webhook-token TOKEN [--subscription ID] [--webhook-subscription ID --webhook-subscription-workspace WS]", programName())
 	}
 	binding, replaced, warning, err := bindRelayIntegration(relayIntegrationBindInput{
 		Provider:                       fs.Arg(0),
@@ -2652,7 +3445,7 @@ func runIntegrationResolvePath(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: relayfile integration resolve-path PROVIDER RESOURCE [--json]")
+		return fmt.Errorf("usage: %s integration resolve-path PROVIDER RESOURCE [--json]", programName())
 	}
 	provider := normalizeProviderID(fs.Arg(0))
 	if err := validateLocalProviderID(provider); err != nil {
@@ -2752,7 +3545,7 @@ func runIntegrationUnbind(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: relayfile integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]")
+		return fmt.Errorf("usage: %s integration unbind PROVIDER [RESOURCE_OR_PATH_GLOB|--resource RESOURCE_OR_PATH_GLOB]", programName())
 	}
 	pathGlob := strings.TrimSpace(*resource)
 	if fs.NArg() == 2 {
@@ -2805,7 +3598,7 @@ func runIntegrationWritebackSecret(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: relayfile integration writeback-secret --channel CHANNEL [--workspace WS] [--json]")
+		return fmt.Errorf("usage: %s integration writeback-secret --channel CHANNEL [--workspace WS] [--json]", programName())
 	}
 	channelValue := strings.TrimSpace(*channel)
 	if channelValue == "" {
@@ -2871,9 +3664,10 @@ func runIntegrationConnect(args []string, stdin io.Reader, stdout io.Writer) err
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--no-open] [--timeout 5m] [--wait-sync]")
+		return fmt.Errorf("usage: %s integration connect PROVIDER [--backend BACKEND] [--workspace NAME] [--no-open] [--timeout 5m] [--wait-sync]", programName())
 	}
 	provider := normalizeProviderID(fs.Arg(0))
+	connectProvider := requestedIntegrationProviderID(fs.Arg(0))
 	requestedBackend, err := normalizeIntegrationBackend(*backend)
 	if err != nil {
 		return err
@@ -2897,7 +3691,7 @@ func runIntegrationConnect(args []string, stdin io.Reader, stdout io.Writer) err
 	if err != nil {
 		return err
 	}
-	createdConnection, err := ensureCloudIntegration(cloudCreds.APIURL, record.ID, cloudCreds.AccessToken, provider, requestedBackend, record.LocalDir, *timeout, !*noOpen, stdout)
+	createdConnection, err := ensureCloudIntegration(cloudCreds.APIURL, record.ID, cloudCreds.AccessToken, connectProvider, requestedBackend, record.LocalDir, *timeout, !*noOpen, stdout)
 	if err != nil {
 		return err
 	}
@@ -2921,9 +3715,9 @@ func runIntegrationConnect(args []string, stdin io.Reader, stdout io.Writer) err
 		return waitForInitialSync(delegated.ServerURL(), delegated.BearerToken(), relayWorkspaceID, provider, record.LocalDir, *timeout, stdout)
 	}
 	if record.LocalDir != "" {
-		fmt.Fprintf(stdout, "Run `relayfile mount %s %s` to mirror files locally, or rerun with --wait-sync to block until initial data is ready.\n", record.ID, record.LocalDir)
+		fmt.Fprintf(stdout, "Run `%s mount %s %s` to mirror files locally, or rerun with --wait-sync to block until initial data is ready.\n", programName(), record.ID, record.LocalDir)
 	} else {
-		fmt.Fprintln(stdout, "Run `relayfile mount` to mirror files locally, or rerun with --wait-sync to block until initial data is ready.")
+		fmt.Fprintf(stdout, "Run `%s mount` to mirror files locally, or rerun with --wait-sync to block until initial data is ready.\n", programName())
 	}
 	return nil
 }
@@ -3093,7 +3887,7 @@ func runIntegrationSearch(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile integration search QUERY [--backend BACKEND] [--json] [--refresh]")
+		return fmt.Errorf("usage: %s integration search QUERY [--backend BACKEND] [--json] [--refresh]", programName())
 	}
 	availableArgs := []string{
 		"--cloud-api-url", *cloudAPIURL,
@@ -3116,7 +3910,7 @@ func runIntegrationAvailable(args []string, stdout io.Writer) error {
 	fs.SetOutput(io.Discard)
 	cloudAPIURL := fs.String("cloud-api-url", envOrDefault("RELAYFILE_CLOUD_API_URL", defaultCloudAPIURL), "Relayfile Cloud API URL")
 	backend := fs.String("backend", "", "filter by backend (nango or composio)")
-	search := fs.String("search", "", "search provider id, display name, category, or backend")
+	search := fs.String("search", "", "search provider id, display name, category, backend, or event name")
 	jsonOutput := fs.Bool("json", false, "emit JSON")
 	refresh := fs.Bool("refresh", false, "refresh the cached provider catalog")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
@@ -3129,7 +3923,7 @@ func runIntegrationAvailable(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return errors.New("usage: relayfile integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]")
+		return fmt.Errorf("usage: %s integration available [--search QUERY] [--backend BACKEND] [--json] [--refresh]", programName())
 	}
 	requestedBackend, err := normalizeIntegrationBackend(*backend)
 	if err != nil {
@@ -3214,6 +4008,10 @@ func catalogEntryMatchesQuery(entry integrationCatalogEntry, query string) bool 
 	values = append(values, entry.Backends...)
 	values = append(values, entry.Sources...)
 	values = append(values, entry.Categories...)
+	for _, event := range entry.Events {
+		values = append(values, event.Name)
+		values = append(values, event.Native...)
+	}
 	for _, value := range values {
 		if strings.Contains(strings.ToLower(value), query) {
 			return true
@@ -3240,21 +4038,28 @@ func runIntegrationList(args []string, stdout io.Writer) error {
 	workspaceName := fs.String("workspace", "", "workspace name or id")
 	jsonOutput := fs.Bool("json", false, "emit JSON")
 	cloudAPIURL := fs.String("cloud-api-url", envOrDefault("RELAYFILE_CLOUD_API_URL", defaultCloudAPIURL), "Relayfile Cloud API URL")
+	inheritedCloudToken := strings.TrimSpace(os.Getenv("RELAYFILE_CLOUD_TOKEN"))
+	cloudToken := fs.String("cloud-token", inheritedCloudToken, "Relayfile Cloud access token")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
 		"workspace":     true,
 		"json":          false,
 		"cloud-api-url": true,
+		"cloud-token":   true,
 	})); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return errors.New("usage: relayfile integration list [--workspace NAME] [--json]")
+		return fmt.Errorf("usage: %s integration list [--workspace NAME] [--json] [--cloud-token TOKEN]", programName())
 	}
+	cloudTokenPassedExplicitly := false
+	fs.Visit(func(item *flag.Flag) {
+		cloudTokenPassedExplicitly = cloudTokenPassedExplicitly || item.Name == "cloud-token"
+	})
 	record, err := resolveWorkspaceRecord(strings.TrimSpace(*workspaceName))
 	if err != nil {
 		return err
 	}
-	cloudCreds, err := ensureCloudCredentials(strings.TrimSpace(*cloudAPIURL), "", 5*time.Minute, false, io.Discard)
+	cloudCreds, err := ensureCloudCredentials(strings.TrimSpace(*cloudAPIURL), strings.TrimSpace(*cloudToken), 5*time.Minute, false, io.Discard)
 	if err != nil {
 		return err
 	}
@@ -3263,7 +4068,28 @@ func runIntegrationList(args []string, stdout io.Writer) error {
 		return err
 	}
 	var entries []cloudIntegrationListEntry
-	if err := client.getJSON(context.Background(), fmt.Sprintf("/api/v1/workspaces/%s/integrations", url.PathEscape(record.ID)), &entries); err != nil {
+	integrationsPath := fmt.Sprintf("/api/v1/workspaces/%s/integrations", url.PathEscape(record.ID))
+	err = client.getJSON(context.Background(), integrationsPath, &entries)
+	if err != nil && inheritedCloudToken != "" && !cloudTokenPassedExplicitly && isAPIAuthError(err) {
+		// A detached control-plane daemon inherits its environment once, while
+		// Cloud access tokens rotate. On an authentication failure, refresh from
+		// the canonical Agent Relay session and retry once. An explicit CLI flag
+		// remains authoritative and is never silently replaced. Preserve the
+		// caller-selected endpoint: the refreshed session supplies only the new
+		// token and may belong to a different default Cloud deployment.
+		refreshAPIURL := client.baseURL
+		cloudCreds, refreshErr := ensureCloudCredentials(strings.TrimSpace(*cloudAPIURL), "", 5*time.Minute, false, io.Discard)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		client, refreshErr = newAPIClient(refreshAPIURL, cloudCreds.AccessToken)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		entries = nil
+		err = client.getJSON(context.Background(), integrationsPath, &entries)
+	}
+	if err != nil {
 		return err
 	}
 	entries = overlayIntegrationListRuntimeStatus(entries, record)
@@ -3327,7 +4153,13 @@ func runtimeSyncStatusForIntegrationList(record workspaceRecord) (syncStatusResp
 	if runtimeWorkspaceID == "" {
 		runtimeWorkspaceID = workspaceID
 	}
-	status, err := fetchWorkspaceSyncStatus(client, runtimeWorkspaceID)
+	// Runtime status only enriches the authoritative Cloud integration list.
+	// Keep that optional overlay well inside the control-plane client's deadline
+	// so an unhealthy data plane cannot make provider-status time out.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var status syncStatusResponse
+	err = client.getJSON(ctx, fmt.Sprintf("/v1/workspaces/%s/sync/status", url.PathEscape(runtimeWorkspaceID)), &status)
 	if err != nil {
 		return syncStatusResponse{}, false
 	}
@@ -3371,7 +4203,7 @@ func runIntegrationDisconnect(args []string, stdin io.Reader, stdout io.Writer) 
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile integration disconnect PROVIDER [--workspace NAME] [--yes]")
+		return fmt.Errorf("usage: %s integration disconnect PROVIDER [--workspace NAME] [--yes]", programName())
 	}
 	provider := normalizeProviderID(fs.Arg(0))
 	record, err := resolveWorkspaceRecord(strings.TrimSpace(*workspaceName))
@@ -3400,7 +4232,7 @@ func runIntegrationDisconnect(args []string, stdin io.Reader, stdout io.Writer) 
 	if _, _, err := client.do(context.Background(), http.MethodDelete, fmt.Sprintf("/api/v1/workspaces/%s/integrations/%s/status", url.PathEscape(record.ID), url.PathEscape(provider)), nil); err != nil {
 		return err
 	}
-	if err := markProviderDisconnected(record.LocalDir, provider); err != nil {
+	if err := markProviderDisconnected(record.LocalDir, provider, record.LocalLayout); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "%s disconnected from workspace %s\n", provider, record.Name)
@@ -3436,7 +4268,7 @@ func runIntegrationAdopt(args []string, stdin io.Reader, stdout io.Writer) error
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]")
+		return fmt.Errorf("usage: %s integration adopt PROVIDER --connection-id ID [--workspace NAME] [--provider-config-key KEY] [--yes]", programName())
 	}
 	provider := normalizeProviderID(fs.Arg(0))
 	if err := validateLocalProviderID(provider); err != nil {
@@ -3447,6 +4279,9 @@ func runIntegrationAdopt(args []string, stdin io.Reader, stdout io.Writer) error
 		return errors.New("--connection-id is required")
 	}
 	trimmedProviderConfigKey := strings.TrimSpace(*providerConfigKey)
+	if requested := requestedIntegrationProviderID(fs.Arg(0)); trimmedProviderConfigKey == "" && requested != provider {
+		trimmedProviderConfigKey = requested
+	}
 	record, err := resolveWorkspaceRecord(strings.TrimSpace(*workspaceName))
 	if err != nil {
 		return err
@@ -3506,11 +4341,12 @@ func runIntegrationAdopt(args []string, stdin io.Reader, stdout io.Writer) error
 	// state, which is what the operator wants — a failed adopt is a no-op
 	// for the workspace's local view.
 	if err := saveIntegrationConnection(record.LocalDir, integrationConnectionState{
-		Provider:     provider,
-		ConnectionID: boundConnectionID,
-		Backend:      "nango",
-		ConnectedAt:  time.Now().UTC().Format(time.RFC3339),
-		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Provider:          provider,
+		ProviderConfigKey: trimmedProviderConfigKey,
+		ConnectionID:      boundConnectionID,
+		Backend:           "nango",
+		ConnectedAt:       time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		return err
 	}
@@ -3528,106 +4364,6 @@ func runIntegrationAdopt(args []string, stdin io.Reader, stdout io.Writer) error
 	} else {
 		fmt.Fprintf(stdout, "%s adopted into workspace %s (connectionId=%s)\n", provider, record.Name, boundConnectionID)
 	}
-	return nil
-}
-
-// runIntegrationSetMetadata is a general-purpose verb for writing operator-
-// controlled connection metadata. Today the Atlassian post-OAuth picker
-// (`integration connect jira`) uses the same endpoint to set `cloudId` and
-// `baseUrl` automatically. This verb exists for the cases the auto-picker
-// doesn't cover: changing metadata post-connect, setting non-Atlassian
-// connection-level config (e.g. linear `team_id`, a custom API host), or
-// scripting metadata writes from CI.
-//
-// Cloud forwards the payload to `nango.setMetadata` (full replacement, not
-// merge). v1 accepts flat KEY=VALUE pairs only; nested keys are documented
-// as a future enhancement so the prompt and confirmation stay legible.
-func runIntegrationSetMetadata(args []string, stdin io.Reader, stdout io.Writer) error {
-	fs := flag.NewFlagSet("integration set-metadata", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	workspaceName := fs.String("workspace", "", "workspace name or id")
-	cloudAPIURL := fs.String("cloud-api-url", envOrDefault("RELAYFILE_CLOUD_API_URL", defaultCloudAPIURL), "Relayfile Cloud API URL")
-	yes := fs.Bool("yes", false, "skip confirmation")
-	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"workspace":     true,
-		"cloud-api-url": true,
-		"yes":           false,
-	})); err != nil {
-		return err
-	}
-	rest := fs.Args()
-	if len(rest) < 2 {
-		return errors.New("usage: relayfile integration set-metadata PROVIDER KEY=VALUE [KEY=VALUE...] [--workspace NAME] [--yes]\n\n" +
-			"  v1 accepts flat KEY=VALUE pairs only; nested keys are not yet supported.\n" +
-			"  Example: relayfile integration set-metadata jira cloudId=abc-123 baseUrl=https://foo.atlassian.net")
-	}
-	provider := normalizeProviderID(rest[0])
-	if err := validateLocalProviderID(provider); err != nil {
-		return err
-	}
-	metadata := map[string]any{}
-	for _, raw := range rest[1:] {
-		key, value, ok := strings.Cut(raw, "=")
-		if !ok {
-			return fmt.Errorf("metadata argument %q is not in KEY=VALUE form", raw)
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" {
-			return fmt.Errorf("metadata argument %q has an empty key", raw)
-		}
-		if strings.ContainsAny(key, ".[]") {
-			return fmt.Errorf("metadata key %q must be flat; nested keys are not supported yet", key)
-		}
-		metadata[key] = value
-	}
-	record, err := resolveWorkspaceRecord(strings.TrimSpace(*workspaceName))
-	if err != nil {
-		return err
-	}
-	if !*yes {
-		fmt.Fprintf(stdout, "About to set %s metadata in workspace %q:\n", provider, record.Name)
-		// Print keys in alphabetical order so the confirmation is stable
-		// across runs and easy to eyeball.
-		keys := make([]string, 0, len(metadata))
-		for k := range metadata {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(stdout, "  %s = %v\n", k, metadata[k])
-		}
-		answer, err := promptLine(stdin, stdout, "Continue? [y/N]: ")
-		if err != nil {
-			return err
-		}
-		answer = strings.ToLower(strings.TrimSpace(answer))
-		if answer != "y" && answer != "yes" {
-			fmt.Fprintln(stdout, "Aborted")
-			return nil
-		}
-	}
-	cloudCreds, err := ensureCloudCredentials(strings.TrimSpace(*cloudAPIURL), "", 5*time.Minute, false, io.Discard)
-	if err != nil {
-		return err
-	}
-	client, err := newAPIClient(cloudCreds.APIURL, cloudCreds.AccessToken)
-	if err != nil {
-		return err
-	}
-	bodyBytes, err := json.Marshal(map[string]any{"metadata": metadata})
-	if err != nil {
-		return err
-	}
-	if _, _, err := client.do(
-		context.Background(),
-		http.MethodPut,
-		fmt.Sprintf("/api/v1/workspaces/%s/integrations/%s/metadata", url.PathEscape(record.ID), url.PathEscape(provider)),
-		bodyBytes,
-	); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "%s metadata updated in workspace %s\n", provider, record.Name)
 	return nil
 }
 
@@ -3718,18 +4454,31 @@ func (r writebackPushReceipt) withoutBody() writebackPushReceipt {
 }
 
 type workspaceHealthReport struct {
-	WorkspaceID                string `json:"workspaceId"`
-	Name                       string `json:"name,omitempty"`
-	LocalDir                   string `json:"localDir,omitempty"`
-	Status                     string `json:"status,omitempty"`
-	LastSuccessfulReconcileAt  string `json:"lastSuccessfulReconcileAt,omitempty"`
-	LastReconcileAt            string `json:"lastReconcileAt,omitempty"`
-	LastError                  string `json:"lastError,omitempty"`
-	StuckEventCount            int    `json:"stuckEventCount"`
-	OutboxPending              int    `json:"outboxPending"`
-	OutboxFailed               int    `json:"outboxFailed"`
-	OutboxAcked                int    `json:"outboxAcked"`
-	IncrementalBacklogDraining bool   `json:"incrementalBacklogDraining,omitempty"`
+	WorkspaceID                string                  `json:"workspaceId"`
+	Name                       string                  `json:"name,omitempty"`
+	LocalDir                   string                  `json:"localDir,omitempty"`
+	Status                     string                  `json:"status,omitempty"`
+	LastSuccessfulReconcileAt  string                  `json:"lastSuccessfulReconcileAt,omitempty"`
+	LastReconcileAt            string                  `json:"lastReconcileAt,omitempty"`
+	LastError                  string                  `json:"lastError,omitempty"`
+	StuckEventCount            int                     `json:"stuckEventCount"`
+	OutboxPending              int                     `json:"outboxPending"`
+	OutboxFailed               int                     `json:"outboxFailed"`
+	OutboxAcked                int                     `json:"outboxAcked"`
+	IncrementalBacklogDraining bool                    `json:"incrementalBacklogDraining,omitempty"`
+	EventListener              *syncStateEventListener `json:"eventListener,omitempty"`
+	Views                      []workspaceViewHealth   `json:"views,omitempty"`
+}
+
+// workspaceViewHealth reports the projection separately from the canonical
+// mirror. A healthy workspace never masks a missing, redirected, or stale
+// consumer view.
+type workspaceViewHealth struct {
+	RemotePath                string                  `json:"remotePath"`
+	LocalDir                  string                  `json:"localDir"`
+	Status                    string                  `json:"status"`
+	LastSuccessfulReconcileAt string                  `json:"lastSuccessfulReconcileAt,omitempty"`
+	EventListener             *syncStateEventListener `json:"eventListener,omitempty"`
 }
 
 var errWritebackFailuresPresent = errors.New("writeback failures present")
@@ -3744,6 +4493,408 @@ const (
 
 func deadLetterDirFor(localDir string) string {
 	return filepath.Join(localDir, ".relay", "dead-letter")
+}
+
+func validateMountScopeTransition(record workspaceRecord, nextLocalDir, nextLayout string, nextPaths []string) error {
+	if strings.TrimSpace(record.LocalLayout) != mountscope.LayoutScoped || nextLayout != mountscope.LayoutScoped {
+		return nil
+	}
+	previousAbs := absolutePathOrClean(record.LocalDir)
+	nextAbs := absolutePathOrClean(nextLocalDir)
+	sameRoot, err := sameFilesystemPath(previousAbs, nextAbs)
+	if err != nil {
+		return fmt.Errorf("compare scoped mount roots: %w", err)
+	}
+	if previousAbs == "" || !sameRoot {
+		return nil
+	}
+	if err := mountscope.ValidateScopedPathSet(record.RemotePaths); err != nil {
+		return fmt.Errorf(
+			"workspace has a persisted scoped allowlist that cannot be represented safely (%v); choose a new LOCAL_DIR and pass --rehome if changing the registered mirror",
+			err,
+		)
+	}
+	nextSet := map[string]struct{}{}
+	for _, remotePath := range mountscope.NormalizePaths(nextPaths, "/") {
+		nextSet[remotePath] = struct{}{}
+	}
+	var removed []string
+	for _, remotePath := range mountscope.NormalizePaths(record.RemotePaths, "/") {
+		if _, ok := nextSet[remotePath]; !ok {
+			removed = append(removed, remotePath)
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"workspace scoped allowlist cannot remove %s in place at %s; choose a new LOCAL_DIR and pass --rehome when changing the registered mirror",
+		strings.Join(removed, ", "),
+		nextAbs,
+	)
+}
+
+func validateMountLayoutTransition(record workspaceRecord, nextLocalDir, nextLayout string) error {
+	previousLocalDir := strings.TrimSpace(record.LocalDir)
+	if previousLocalDir == "" {
+		return nil
+	}
+	previousAbs := absolutePathOrClean(previousLocalDir)
+	nextAbs := absolutePathOrClean(nextLocalDir)
+	sameRoot, err := sameFilesystemPath(previousAbs, nextAbs)
+	if err != nil {
+		return fmt.Errorf("compare mount layout roots: %w", err)
+	}
+	if !sameRoot {
+		return nil
+	}
+	previousLayout := strings.TrimSpace(record.LocalLayout)
+	if previousLayout == "" {
+		// Legacy records predate configurable layout and can continue in the
+		// only topology that release knew: exact. They cannot prove a scoped
+		// topology when mount state already exists, so enabling scoped in
+		// place must refuse rather than orphan that state. A current pre-mount
+		// catalog record has no state to orphan and may start scoped.
+		if nextLayout == mountscope.LayoutExact {
+			return nil
+		}
+		hasState, err := hasExistingMountState(record, nextAbs)
+		if err != nil {
+			return err
+		}
+		if !hasState {
+			return nil
+		}
+		return fmt.Errorf(
+			"workspace mirror layout is unknown for the legacy record with existing mount state at %s; choose a new LOCAL_DIR and pass --rehome when changing the registered mirror so relayfile does not orphan the existing exact topology",
+			nextAbs,
+		)
+	}
+	if previousLayout == nextLayout {
+		return nil
+	}
+	return fmt.Errorf(
+		"workspace mirror layout cannot change in place from %s to %s at %s; choose a new LOCAL_DIR and pass --rehome when changing the registered mirror",
+		previousLayout,
+		nextLayout,
+		nextAbs,
+	)
+}
+
+func hasExistingMountState(record workspaceRecord, localDir string) (bool, error) {
+	candidates := []string{
+		filepath.Join(localDir, ".relay", "state.json"),
+		filepath.Join(localDir, mountsync.LegacyMountStateFileName),
+		filepath.Join(localDir, mountsync.DefaultMountStateDirName, "state.json"),
+	}
+	resolved, err := mountsync.ResolveMountStatePath(mountsync.MountStatePathOptions{
+		WorkspaceID: firstNonBlank(record.ID, record.RelayWorkspaceID, record.Name),
+		RemoteRoot:  mountscope.FirstPath(record.RemotePaths, "/"),
+		LocalRoot:   localDir,
+		StateFile:   record.MountStateFile,
+		StateDir:    record.MountStateDir,
+		MountKind:   record.MountKind,
+	})
+	if err != nil {
+		return false, fmt.Errorf("resolve existing private mount state: %w", err)
+	}
+	candidates = append(candidates, resolved.StateFile)
+	seen := map[string]struct{}{}
+	for _, candidate := range candidates {
+		candidate = filepath.Clean(candidate)
+		if _, ok := seen[candidate]; ok {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		_, err := os.Stat(candidate)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("inspect existing mount state %s: %w", candidate, err)
+		}
+	}
+	// Private state introduced before the catalog persisted RemotePaths has an
+	// opaque mount ID derived partly from the now-unknown exact remote root.
+	// Its file cannot be reconstructed from the legacy record. In that state,
+	// any private-state entry means prior topology cannot be ruled out, so the
+	// safe migration is a new LOCAL_DIR with --rehome.
+	if strings.TrimSpace(record.MountStateFile) == "" {
+		stateDir := firstNonBlank(record.MountStateDir, mountsync.DefaultMountStateDir())
+		entries, err := os.ReadDir(stateDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, fmt.Errorf("inspect private mount state directory %s: %w", stateDir, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			statePath := filepath.Join(stateDir, entry.Name(), "state.json")
+			info, err := os.Stat(statePath)
+			if err == nil && info.Mode().IsRegular() {
+				belongs, attributable, matchErr := privateMountStateMatchesRecord(statePath, record, localDir)
+				if matchErr != nil {
+					return false, matchErr
+				}
+				if belongs || !attributable {
+					return true, nil
+				}
+				continue
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, fmt.Errorf("inspect private mount state entry %s: %w", statePath, err)
+			}
+		}
+	}
+	return false, nil
+}
+
+func privateMountStateMatchesRecord(statePath string, record workspaceRecord, localDir string) (belongs, attributable bool, err error) {
+	payload, err := os.ReadFile(statePath)
+	if err != nil {
+		return false, false, fmt.Errorf("read private mount state identity %s: %w", statePath, err)
+	}
+	var identity struct {
+		WorkspaceID string `json:"workspaceId"`
+		LocalRoot   string `json:"localRoot"`
+	}
+	if err := json.Unmarshal(payload, &identity); err != nil {
+		// A legacy or corrupt state file still proves that prior topology may
+		// exist, but cannot safely be attributed away from this record.
+		return false, false, nil
+	}
+	workspaceID := strings.TrimSpace(identity.WorkspaceID)
+	stateLocalRoot := strings.TrimSpace(identity.LocalRoot)
+	if workspaceID == "" || stateLocalRoot == "" {
+		return false, false, nil
+	}
+	wantWorkspaceIDs := []string{record.ID, record.RelayWorkspaceID, record.Name}
+	workspaceMatches := false
+	for _, candidate := range wantWorkspaceIDs {
+		if strings.TrimSpace(candidate) != "" && workspaceID == strings.TrimSpace(candidate) {
+			workspaceMatches = true
+			break
+		}
+	}
+	if !workspaceMatches {
+		return false, true, nil
+	}
+	sameRoot, err := sameFilesystemPath(stateLocalRoot, localDir)
+	if err != nil {
+		return false, false, fmt.Errorf("compare private mount state root %s: %w", statePath, err)
+	}
+	return sameRoot, true, nil
+}
+
+func validateMountResetMode(localDir, layout string, resetAfterClobber bool) error {
+	if layout != mountscope.LayoutScoped || !resetAfterClobber {
+		return nil
+	}
+	return fmt.Errorf(
+		"--reset-after-clobber cannot recover a scoped mount transactionally at %s; choose a new LOCAL_DIR and pass --rehome when changing the registered mirror",
+		localDir,
+	)
+}
+
+func resolveCLIMountRemotePaths(requested, recorded []string, envRemotePath string) []string {
+	if len(requested) == 0 && strings.TrimSpace(envRemotePath) == "" && len(recorded) > 0 {
+		requested = append([]string(nil), recorded...)
+	}
+	fallback := strings.TrimSpace(envRemotePath)
+	if fallback == "" {
+		fallback = "/"
+	}
+	return mountscope.NormalizePaths(requested, fallback)
+}
+
+func validateExplicitPathsFileAllowlist(pathsFile string, fileRemotePaths, directRemotePaths []string) error {
+	return mountscope.ValidateExplicitPathsFile(pathsFile, fileRemotePaths, directRemotePaths)
+}
+
+func absolutePathOrClean(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(trimmed)
+	if err != nil {
+		return filepath.Clean(trimmed)
+	}
+	return absolute
+}
+
+func sameFilesystemPath(left, right string) (bool, error) {
+	left = absolutePathOrClean(left)
+	right = absolutePathOrClean(right)
+	if left == "" || right == "" {
+		return left == right, nil
+	}
+	if filepath.Clean(left) == filepath.Clean(right) {
+		return true, nil
+	}
+	leftInfo, leftErr := os.Stat(left)
+	rightInfo, rightErr := os.Stat(right)
+	switch {
+	case leftErr == nil && rightErr == nil:
+		return os.SameFile(leftInfo, rightInfo), nil
+	case leftErr != nil && !errors.Is(leftErr, os.ErrNotExist):
+		return false, fmt.Errorf("inspect %s: %w", left, leftErr)
+	case rightErr != nil && !errors.Is(rightErr, os.ErrNotExist):
+		return false, fmt.Errorf("inspect %s: %w", right, rightErr)
+	default:
+		return false, nil
+	}
+}
+
+func acquireMountStartLock(localDir string) (func(), error) {
+	canonicalRoot, err := canonicalMountStartLockRoot(localDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve mount-start lock identity for %s: %w", localDir, err)
+	}
+	identity := mountscope.PortableLocalPathIdentity(canonicalRoot)
+	sum := sha256.Sum256([]byte(identity))
+	// Startup coordination must remain available when HOME/default state is
+	// read-only and must not split when callers choose different state-file or
+	// state-dir overrides. Use only a trusted per-user runtime/cache parent:
+	// a predictable child directly beneath a shared /tmp can be pre-created by
+	// another user and turn the lock into a mount-start denial of service.
+	userNamespace, err := mountStartLockUserNamespace()
+	if err != nil {
+		return nil, err
+	}
+	lockBase, err := trustedMountStartLockBase()
+	if err != nil {
+		return nil, err
+	}
+	lockDir := filepath.Join(lockBase, "relayfile-mount-start-locks-"+userNamespace)
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create mount-start lock directory: %w", err)
+	}
+	if trusted, err := mountStartLockDirectoryTrusted(lockDir); err != nil {
+		return nil, fmt.Errorf("inspect mount-start lock directory: %w", err)
+	} else if !trusted {
+		return nil, fmt.Errorf("mount-start lock directory %s is not owned securely by the current user", lockDir)
+	}
+	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open mount-start lock: %w", err)
+	}
+	unlock, acquired, err := tryLockFileExclusive(file)
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("lock mount start for %s: %w", localDir, err)
+	}
+	if !acquired {
+		_ = file.Close()
+		return nil, fmt.Errorf(
+			"another mount initialization is already in progress for %s; wait for it to finish or stop the active mount before retrying",
+			localDir,
+		)
+	}
+	return func() {
+		unlock()
+		_ = file.Close()
+	}, nil
+}
+
+func canonicalMountStartLockRoot(localDir string) (string, error) {
+	absolute := absolutePathOrClean(localDir)
+	if absolute == "" {
+		return "", errors.New("local mount root is empty")
+	}
+	current := absolute
+	var missing []string
+	for {
+		_, err := os.Lstat(current)
+		switch {
+		case err == nil:
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				return "", err
+			}
+			for index := len(missing) - 1; index >= 0; index-- {
+				resolved = filepath.Join(resolved, missing[index])
+			}
+			return filepath.Clean(resolved), nil
+		case errors.Is(err, os.ErrNotExist):
+			parent := filepath.Dir(current)
+			if parent == current {
+				return absolute, nil
+			}
+			missing = append(missing, filepath.Base(current))
+			current = parent
+			continue
+		default:
+			return "", err
+		}
+	}
+}
+
+func mountStartLockUserNamespace() (string, error) {
+	current, err := user.Current()
+	identity := ""
+	if err == nil {
+		identity = strings.TrimSpace(current.Uid)
+		if identity == "" {
+			identity = strings.TrimSpace(current.Username)
+		}
+	}
+	if identity == "" {
+		identity = firstNonBlank(
+			os.Getenv("UID"),
+			os.Getenv("USERNAME"),
+			os.Getenv("USER"),
+		)
+	}
+	if identity == "" {
+		return "", errors.New("cannot identify current user for mount-start lock namespace")
+	}
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:8]), nil
+}
+
+func trustedMountStartLockBase() (string, error) {
+	userCacheDir, _ := os.UserCacheDir()
+	privateTempDir := ""
+	if namespace, err := mountStartLockUserNamespace(); err == nil {
+		privateTempDir = privateMountStartLockTempDir(os.TempDir(), namespace)
+	}
+	return trustedMountStartLockBaseFrom([]string{
+		strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")),
+		privateTempDir,
+		userCacheDir,
+	})
+}
+
+func privateMountStartLockTempDir(tempDir, namespace string) string {
+	return filepath.Join(tempDir, "relayfile-runtime-"+namespace)
+}
+
+func trustedMountStartLockBaseFrom(candidates []string) (string, error) {
+	seen := map[string]struct{}{}
+	for _, candidate := range candidates {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		candidate = filepath.Clean(candidate)
+		if _, duplicate := seen[candidate]; duplicate {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		if err := os.MkdirAll(candidate, 0o700); err != nil {
+			continue
+		}
+		trusted, err := mountStartLockDirectoryTrusted(candidate)
+		if err == nil && trusted {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("no trusted per-user runtime or cache directory is available for mount-start coordination")
 }
 
 func deadLetterErrorPathFor(localDir, opID string) string {
@@ -3780,7 +4931,7 @@ func runWritebackFileMutation(mode writebackCommandMode, args []string, stdout i
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: relayfile writeback %s LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]", mode)
+		return fmt.Errorf("usage: %s writeback %s LOCAL_PATH [--workspace WS] [--json] [--timeout 90s]", programName(), mode)
 	}
 
 	resolved, err := resolveWritebackPushPath(fs.Arg(0), strings.TrimSpace(*workspaceName))
@@ -4423,7 +5574,7 @@ func runWritebackSkipStuck(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]")
+		return fmt.Errorf("usage: %s writeback skip-stuck [WORKSPACE] [--workspace WS] [--max N] [--json]", programName())
 	}
 	if *maxSkips < 0 {
 		return errors.New("--max must be >= 0")
@@ -4488,7 +5639,7 @@ func runWritebackSkipStuck(args []string, stdout io.Writer) error {
 
 	fmt.Fprintf(stdout, "Skipped %d stuck event(s)\n", skipped)
 	if backlog {
-		fmt.Fprintln(stdout, "Backlog remains — re-run 'relayfile writeback skip-stuck' to continue clearing")
+		fmt.Fprintf(stdout, "Backlog remains — re-run '%s writeback skip-stuck' to continue clearing\n", programName())
 	} else {
 		fmt.Fprintln(stdout, "Events cursor caught up to live head")
 	}
@@ -4505,7 +5656,7 @@ func runWritebackStatus(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile writeback status [WORKSPACE] [--json]")
+		return fmt.Errorf("usage: %s writeback status [WORKSPACE] [--json]", programName())
 	}
 
 	workspaceID, record, err := resolveWorkspaceLikeStatus(firstArg(fs))
@@ -4539,15 +5690,23 @@ func runWritebackRetry(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("writeback retry", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	opID := fs.String("opId", "", "dead-lettered operation id")
+	// --op-id is the kebab-case spelling the relay CLI surface contract
+	// requires of a declared flag. --opId stays accepted so existing scripts
+	// keep working.
+	opIDKebab := fs.String("op-id", "", "dead-lettered operation id (alias for --opId)")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"opId": true,
+		"opId":  true,
+		"op-id": true,
 	})); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile writeback retry --opId OP [WORKSPACE]")
+		return fmt.Errorf("usage: %s writeback retry --op-id OP [WORKSPACE]", programName())
 	}
 	op := strings.TrimSpace(*opID)
+	if op == "" {
+		op = strings.TrimSpace(*opIDKebab)
+	}
 	if op == "" {
 		return errors.New("opId is required")
 	}
@@ -4627,7 +5786,7 @@ func runOpsList(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return errors.New("usage: relayfile ops list [--workspace NAME] [--json] [--no-refresh]")
+		return fmt.Errorf("usage: %s ops list [--workspace NAME] [--json] [--no-refresh]", programName())
 	}
 	record, err := resolveWorkspaceRecord(strings.TrimSpace(*workspaceName))
 	if err != nil {
@@ -5158,7 +6317,7 @@ func runOpsReplay(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile ops replay OPID [--workspace NAME]")
+		return fmt.Errorf("usage: %s ops replay OPID [--workspace NAME]", programName())
 	}
 	opID := strings.TrimSpace(fs.Arg(0))
 	if opID == "" {
@@ -5218,7 +6377,7 @@ func runPull(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return errors.New("usage: relayfile pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]")
+		return fmt.Errorf("usage: %s pull [--workspace NAME] [--provider PROVIDER] [--reason TEXT]", programName())
 	}
 
 	commandClient, err := prepareWorkspaceCommandClient(strings.TrimSpace(*workspaceName), *server, *tokenOverride, defaultJoinScopes)
@@ -5283,19 +6442,53 @@ func resolvePullProviders(commandClient *workspaceCommandClient, requested strin
 func runWorkspaceCreate(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("workspace create", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{})); err != nil {
+	token := fs.String("token", "", "relayfile token override")
+	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
+		"token": true,
+	})); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile workspace create NAME")
+		return fmt.Errorf("usage: %s workspace create NAME [--token TOKEN]", programName())
 	}
 
 	name := strings.TrimSpace(fs.Arg(0))
 	if name == "" {
 		return errors.New("workspace name is required")
 	}
-	if _, err := loadCredentials(); err != nil {
+	explicitToken := resolveExplicitToken(*token)
+	hasCloudSession, err := hasConfiguredAgentRelayCloudSession()
+	if err != nil {
 		return err
+	}
+	if explicitToken == "" && hasCloudSession {
+		cloud, err := cloudCredentialsFromAgentRelay()
+		if err != nil {
+			return err
+		}
+		record, _, err := ensureWorkspaceForSetup(cloud, name, "")
+		if err != nil {
+			return err
+		}
+		relayWorkspaceID := firstNonEmpty(record.RelayWorkspaceID, record.ID)
+		delegated, err := delegatedRelayfileTokenViaCloud(cloud, relayWorkspaceID, record.AgentName, record.Scopes)
+		if err != nil {
+			return err
+		}
+		if err := delegatedauth.SaveAtomic(delegatedCredentialsPathForRequest(record.ID, record.Scopes), delegated); err != nil {
+			return fmt.Errorf("persist delegated relayfile credentials: %w", err)
+		}
+		record, err = persistDelegatedWorkspace(record, delegated, "", true)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Workspace %s ready (id: %s)\n", record.Name, record.ID)
+		return nil
+	}
+	if explicitToken == "" {
+		if _, err := loadCredentials(); err != nil {
+			return err
+		}
 	}
 	record, err := upsertWorkspace(name)
 	if err != nil {
@@ -5329,7 +6522,7 @@ func runWorkspaceJoin(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile workspace join WORKSPACE_ID [--name NAME] [--write]")
+		return fmt.Errorf("usage: %s workspace join WORKSPACE_ID [--name NAME] [--write]", programName())
 	}
 
 	workspaceID := strings.TrimSpace(fs.Arg(0))
@@ -5385,13 +6578,14 @@ func runWorkspaceUse(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile workspace use NAME")
+		return fmt.Errorf("usage: %s workspace use NAME", programName())
 	}
 
 	if err := ensureAgentRelayCLICompatible(); err != nil {
 		return err
 	}
-	cmd := exec.Command(agentRelayBinary(), "workspace", "switch", fs.Arg(0))
+	agentRelayBin, _ := agentRelayBinary()
+	cmd := exec.Command(agentRelayBin, "workspace", "switch", fs.Arg(0))
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
 	if err := cmd.Run(); err != nil {
@@ -5416,7 +6610,37 @@ func runWorkspaceList(args []string, stdout io.Writer) error {
 	}
 
 	creds, _ := loadCredentials()
-	tokenValue := resolveToken(*token, creds)
+	tokenValue := resolveExplicitToken(*token)
+	hasCloudSession, cloudSessionErr := hasConfiguredAgentRelayCloudSession()
+	if cloudSessionErr != nil {
+		return cloudSessionErr
+	}
+	if tokenValue == "" && hasCloudSession {
+		cloud, err := cloudCredentialsFromAgentRelay()
+		if err != nil {
+			return err
+		}
+		workspaces, err := listCloudWorkspaces(cloud)
+		if err != nil {
+			return err
+		}
+		activeName := activeCloudWorkspaceName(workspaces)
+		for _, workspace := range workspaces {
+			if *namesOnly || activeName == "" {
+				fmt.Fprintln(stdout, workspace.Name)
+				continue
+			}
+			marker := "  "
+			if workspace.Name == activeName {
+				marker = "* "
+			}
+			fmt.Fprintln(stdout, marker+workspace.Name)
+		}
+		return nil
+	}
+	if tokenValue == "" {
+		tokenValue = resolveToken("", creds)
+	}
 	activeName, _ := activeWorkspaceName(tokenValue)
 	emit := func(name string) {
 		if *namesOnly || activeName == "" {
@@ -5492,6 +6716,33 @@ func activeWorkspaceName(token string) (string, string) {
 	return "", ""
 }
 
+func activeCloudWorkspaceName(workspaces []cloudWorkspaceSummary) string {
+	if value := strings.TrimSpace(os.Getenv("RELAYFILE_WORKSPACE")); value != "" {
+		for _, workspace := range workspaces {
+			if value == workspace.ID || value == workspace.Slug || value == workspace.Name {
+				return workspace.Name
+			}
+		}
+	}
+	if catalog, err := loadWorkspaceCatalog(); err == nil {
+		defaultName := strings.TrimSpace(catalog.Default)
+		for _, record := range catalog.Workspaces {
+			if record.Name != defaultName {
+				continue
+			}
+			for _, workspace := range workspaces {
+				if record.ID == workspace.ID || record.RelayWorkspaceID == workspace.ID {
+					return workspace.Name
+				}
+			}
+		}
+	}
+	if len(workspaces) == 1 {
+		return workspaces[0].Name
+	}
+	return ""
+}
+
 func runWorkspaceCurrent(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("workspace current", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -5505,7 +6756,33 @@ func runWorkspaceCurrent(args []string, stdout io.Writer) error {
 	}
 
 	creds, _ := loadCredentials()
-	tokenValue := resolveToken(*token, creds)
+	tokenValue := resolveExplicitToken(*token)
+	if tokenValue == "" {
+		hasCloudSession, err := hasConfiguredAgentRelayCloudSession()
+		if err != nil {
+			return err
+		}
+		if hasCloudSession {
+			cloud, err := cloudCredentialsFromAgentRelay()
+			if err != nil {
+				return err
+			}
+			workspaces, err := listCloudWorkspaces(cloud)
+			if err != nil {
+				return err
+			}
+			if name := activeCloudWorkspaceName(workspaces); name != "" {
+				if !*verbose {
+					fmt.Fprintln(stdout, name)
+					return nil
+				}
+				fmt.Fprintf(stdout, "%s (source: Agent Relay Cloud session)\n", name)
+				return nil
+			}
+			return errors.New("no active workspace: the Agent Relay Cloud session can access multiple workspaces; set RELAYFILE_WORKSPACE or pass a workspace name")
+		}
+		tokenValue = resolveToken("", creds)
+	}
 	name, source := activeWorkspaceName(tokenValue)
 	if name == "" {
 		return errors.New("no active workspace; pass WORKSPACE, set RELAYFILE_WORKSPACE, or run 'agent-relay workspace switch NAME'")
@@ -5526,6 +6803,321 @@ func runWorkspaceCurrent(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func runWorkspaceView(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("workspace view subcommand is required: add, list, or remove")
+	}
+	switch args[0] {
+	case "add":
+		return runWorkspaceViewAdd(args[1:], stdout)
+	case "list":
+		return runWorkspaceViewList(args[1:], stdout)
+	case "remove":
+		return runWorkspaceViewRemove(args[1:], stdout)
+	default:
+		return fmt.Errorf("unknown workspace view subcommand %q", args[0])
+	}
+}
+
+// runWorkspaceViewAdd creates an alias into the registered canonical mirror.
+// It deliberately does not invoke mount: an alias must never acquire its own
+// event cursor, watcher, writeback outbox, or workspace registration.
+func runWorkspaceViewAdd(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("workspace view add", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	workspaceName := fs.String("workspace", "", "workspace name or id")
+	replace := fs.Bool("replace", false, "replace an existing relayfile view symlink")
+	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
+		"workspace": true,
+		"replace":   false,
+	})); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: %s workspace view add REMOTE_PATH LOCAL_DIR [--workspace NAME] [--replace]", programName())
+	}
+	workspaceID, record, err := resolveWorkspaceLikeStatus(strings.TrimSpace(*workspaceName))
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(record.LocalDir) == "" {
+		return fmt.Errorf("workspace %s has no registered canonical mirror; mount it before adding a view", workspaceID)
+	}
+	remotePath, err := normalizeWorkspaceViewRemotePath(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	localInput := strings.TrimSpace(fs.Arg(1))
+	if localInput == "" {
+		return errors.New("workspace view local directory is required")
+	}
+	localDir, err := filepath.Abs(localInput)
+	if err != nil {
+		return err
+	}
+	canonicalRoot, err := filepath.Abs(record.LocalDir)
+	if err != nil {
+		return err
+	}
+	if workspaceViewPathWithin(canonicalRoot, localDir) {
+		return errors.New("workspace view local directory must be outside the canonical mirror")
+	}
+	target, err := workspaceViewTarget(record.LocalDir, remotePath)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(localDir) == filepath.Clean(target) {
+		return errors.New("workspace view local directory must differ from its canonical mirror target")
+	}
+	previousViews := append([]workspaceViewRecord(nil), record.Views...)
+	record.Views = upsertWorkspaceView(record.Views, workspaceViewRecord{
+		RemotePath: remotePath,
+		LocalDir:   localDir,
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+	})
+	if _, err := upsertWorkspaceDetails(record); err != nil {
+		return err
+	}
+	if err := installWorkspaceView(localDir, target, *replace); err != nil {
+		record.Views = previousViews
+		if _, rollbackErr := upsertWorkspaceDetails(record); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("roll back workspace view registration: %w", rollbackErr))
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "Workspace view added for %s\n", workspaceID)
+	return nil
+}
+
+func runWorkspaceViewList(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("workspace view list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	workspaceName := fs.String("workspace", "", "workspace name or id")
+	jsonOutput := fs.Bool("json", false, "emit JSON")
+	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
+		"workspace": true,
+		"json":      false,
+	})); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: %s workspace view list [--workspace NAME] [--json]", programName())
+	}
+	workspaceID, record, err := resolveWorkspaceLikeStatus(strings.TrimSpace(*workspaceName))
+	if err != nil {
+		return err
+	}
+	report := buildWorkspaceHealthReport(workspaceID, record)
+	if *jsonOutput {
+		return writeJSON(stdout, report.Views)
+	}
+	for _, view := range report.Views {
+		fmt.Fprintf(stdout, "%s  %s\n", view.RemotePath, view.Status)
+	}
+	return nil
+}
+
+func runWorkspaceViewRemove(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("workspace view remove", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	workspaceName := fs.String("workspace", "", "workspace name or id")
+	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{"workspace": true})); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: %s workspace view remove LOCAL_DIR [--workspace NAME]", programName())
+	}
+	workspaceID, record, err := resolveWorkspaceLikeStatus(strings.TrimSpace(*workspaceName))
+	if err != nil {
+		return err
+	}
+	localInput := strings.TrimSpace(fs.Arg(0))
+	if localInput == "" {
+		return errors.New("workspace view local directory is required")
+	}
+	localDir, err := filepath.Abs(localInput)
+	if err != nil {
+		return err
+	}
+	view, found := workspaceViewByLocalDir(record.Views, localDir)
+	if !found {
+		return fmt.Errorf("workspace %s has no registered view at the requested local directory", workspaceID)
+	}
+	target, err := workspaceViewTarget(record.LocalDir, view.RemotePath)
+	if err != nil {
+		return err
+	}
+	if err := removeWorkspaceViewLink(localDir, target); err != nil {
+		return err
+	}
+	filtered := make([]workspaceViewRecord, 0, len(record.Views)-1)
+	for _, candidate := range record.Views {
+		if filepath.Clean(candidate.LocalDir) != filepath.Clean(localDir) {
+			filtered = append(filtered, candidate)
+		}
+	}
+	record.Views = filtered
+	if _, err := upsertWorkspaceDetails(record); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Workspace view removed for %s\n", workspaceID)
+	return nil
+}
+
+func normalizeWorkspaceViewRemotePath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("workspace view remote path is required")
+	}
+	value = strings.ReplaceAll(value, "\\", "/")
+	if !strings.HasPrefix(value, "/") {
+		value = "/" + value
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(value))
+	if cleaned == "." || cleaned == "" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned, nil
+}
+
+func workspaceViewTarget(canonicalRoot, remotePath string) (string, error) {
+	canonicalRoot, err := filepath.Abs(strings.TrimSpace(canonicalRoot))
+	if err != nil {
+		return "", err
+	}
+	remotePath, err = normalizeWorkspaceViewRemotePath(remotePath)
+	if err != nil {
+		return "", err
+	}
+	canonicalRemoteRoot, err := normalizeWorkspaceViewRemotePath(readMountRemoteRoot(canonicalRoot))
+	if err != nil {
+		return "", err
+	}
+	if !workspaceViewRemotePathWithin(canonicalRemoteRoot, remotePath) {
+		return "", fmt.Errorf("workspace view remote path %s is outside the canonical mirror scope %s", remotePath, canonicalRemoteRoot)
+	}
+	target := canonicalRoot
+	if remotePath != canonicalRemoteRoot {
+		rel := strings.TrimPrefix(remotePath, canonicalRemoteRoot)
+		target = filepath.Join(canonicalRoot, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
+	}
+	if !workspaceViewPathWithin(canonicalRoot, target) {
+		return "", errors.New("workspace view target escapes canonical mirror")
+	}
+	return target, nil
+}
+
+func workspaceViewRemotePathWithin(root, candidate string) bool {
+	root, _ = normalizeWorkspaceViewRemotePath(root)
+	candidate, _ = normalizeWorkspaceViewRemotePath(candidate)
+	return root == "/" || candidate == root || strings.HasPrefix(candidate, root+"/")
+}
+
+func workspaceViewPathWithin(root, candidate string) bool {
+	if resolved, err := canonicalMountStartLockRoot(root); err == nil {
+		root = resolved
+	}
+	if resolved, err := canonicalMountStartLockRoot(candidate); err == nil {
+		candidate = resolved
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func installWorkspaceView(localDir, target string, replace bool) error {
+	info, err := os.Lstat(localDir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("refusing to replace non-symlink workspace view at %s", localDir)
+		}
+		matches, matchErr := workspaceViewLinkMatches(localDir, target)
+		if matchErr != nil {
+			return matchErr
+		}
+		if matches {
+			return nil
+		}
+		if !replace {
+			return fmt.Errorf("workspace view already exists at %s; pass --replace only after verifying the existing symlink", localDir)
+		}
+		if err := os.Remove(localDir); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(localDir), 0o755); err != nil {
+		return err
+	}
+	return os.Symlink(target, localDir)
+}
+
+func removeWorkspaceViewLink(localDir, target string) error {
+	info, err := os.Lstat(localDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("refusing to remove non-symlink workspace view at %s", localDir)
+	}
+	matches, err := workspaceViewLinkMatches(localDir, target)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("refusing to remove workspace view at %s because its target changed", localDir)
+	}
+	return os.Remove(localDir)
+}
+
+func workspaceViewLinkMatches(localDir, target string) (bool, error) {
+	linkTarget, err := os.Readlink(localDir)
+	if err != nil {
+		return false, err
+	}
+	if !filepath.IsAbs(linkTarget) {
+		linkTarget = filepath.Join(filepath.Dir(localDir), linkTarget)
+	}
+	absTarget, err := filepath.Abs(linkTarget)
+	if err != nil {
+		return false, err
+	}
+	return filepath.Clean(absTarget) == filepath.Clean(target), nil
+}
+
+func upsertWorkspaceView(views []workspaceViewRecord, update workspaceViewRecord) []workspaceViewRecord {
+	update.LocalDir = filepath.Clean(update.LocalDir)
+	update.RemotePath, _ = normalizeWorkspaceViewRemotePath(update.RemotePath)
+	for i := range views {
+		if filepath.Clean(views[i].LocalDir) == update.LocalDir {
+			if views[i].CreatedAt != "" {
+				update.CreatedAt = views[i].CreatedAt
+			}
+			views[i] = update
+			return views
+		}
+	}
+	return append(views, update)
+}
+
+func workspaceViewByLocalDir(views []workspaceViewRecord, localDir string) (workspaceViewRecord, bool) {
+	for _, view := range views {
+		if filepath.Clean(view.LocalDir) == filepath.Clean(localDir) {
+			return view, true
+		}
+	}
+	return workspaceViewRecord{}, false
+}
+
 func runWorkspaceStatus(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("workspace status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -5538,7 +7130,7 @@ func runWorkspaceStatus(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile workspace status [--workspace NAME] [--json]")
+		return fmt.Errorf("usage: %s workspace status [--workspace NAME] [--json]", programName())
 	}
 	value := strings.TrimSpace(*workspaceName)
 	if value == "" && fs.NArg() == 1 {
@@ -5569,6 +7161,7 @@ func buildWorkspaceHealthReport(workspaceID string, record workspaceRecord) work
 	report.Status = strings.TrimSpace(state.Status)
 	report.LastSuccessfulReconcileAt = strings.TrimSpace(state.LastSuccessfulReconcileAt)
 	report.LastReconcileAt = strings.TrimSpace(state.LastReconcileAt)
+	report.EventListener = cloneSyncStateEventListener(state.EventListener)
 	if state.LastError != nil {
 		report.LastError = strings.TrimSpace(firstNonBlank(state.LastError.Message, state.LastError.Code))
 	}
@@ -5585,7 +7178,96 @@ func buildWorkspaceHealthReport(workspaceID string, record workspaceRecord) work
 	report.OutboxPending = countJSONFiles(filepath.Join(report.LocalDir, ".relay", "outbox", "pending"))
 	report.OutboxFailed = countJSONFiles(filepath.Join(report.LocalDir, ".relay", "outbox", "failed"))
 	report.OutboxAcked = countJSONFiles(filepath.Join(report.LocalDir, ".relay", "outbox", "acked"))
+	report.Views = buildWorkspaceViewHealth(record, state)
 	return report
+}
+
+func buildWorkspaceViewHealth(record workspaceRecord, state syncStateFile) []workspaceViewHealth {
+	if len(record.Views) == 0 {
+		return nil
+	}
+	views := make([]workspaceViewHealth, 0, len(record.Views))
+	for _, view := range record.Views {
+		remotePath, err := normalizeWorkspaceViewRemotePath(view.RemotePath)
+		if err != nil {
+			remotePath = strings.TrimSpace(view.RemotePath)
+		}
+		report := workspaceViewHealth{
+			RemotePath:                remotePath,
+			LocalDir:                  strings.TrimSpace(view.LocalDir),
+			Status:                    "missing",
+			LastSuccessfulReconcileAt: strings.TrimSpace(state.LastSuccessfulReconcileAt),
+			EventListener:             cloneSyncStateEventListener(state.EventListener),
+		}
+		target, targetErr := workspaceViewTarget(record.LocalDir, remotePath)
+		if targetErr != nil {
+			report.Status = "invalid"
+			views = append(views, report)
+			continue
+		}
+		info, statErr := os.Lstat(report.LocalDir)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				report.Status = "unreadable"
+			}
+			views = append(views, report)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			report.Status = "not-a-symlink"
+			views = append(views, report)
+			continue
+		}
+		matches, matchErr := workspaceViewLinkMatches(report.LocalDir, target)
+		if matchErr != nil || !matches {
+			report.Status = "wrong-target"
+			views = append(views, report)
+			continue
+		}
+		if _, statErr := os.Stat(target); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				report.Status = "target-missing"
+			} else {
+				report.Status = "unreadable"
+			}
+			views = append(views, report)
+			continue
+		}
+		report.Status = canonicalViewStatus(state)
+		views = append(views, report)
+	}
+	return views
+}
+
+func canonicalViewStatus(state syncStateFile) string {
+	if state.Bootstrap != nil {
+		if phase := strings.TrimSpace(state.Bootstrap.Phase); phase != "" {
+			return phase
+		}
+		return "bootstrapping"
+	}
+	if strings.TrimSpace(state.Status) == "" {
+		return "not-listening"
+	}
+	if listener := state.EventListener; listener != nil {
+		if strings.EqualFold(listener.Mode, "websocket") && !strings.EqualFold(listener.Status, "listening") {
+			return "not-listening"
+		}
+		if heartbeat, err := time.Parse(time.RFC3339Nano, listener.HeartbeatAt); err == nil && state.IntervalMs > 0 {
+			if time.Now().UTC().After(heartbeat.Add(2 * time.Duration(state.IntervalMs) * time.Millisecond)) {
+				return "stale"
+			}
+		}
+	}
+	return strings.TrimSpace(state.Status)
+}
+
+func cloneSyncStateEventListener(listener *syncStateEventListener) *syncStateEventListener {
+	if listener == nil {
+		return nil
+	}
+	clone := *listener
+	return &clone
 }
 
 func readWritebackStateBestEffort(localDir string) syncStateFile {
@@ -5650,6 +7332,12 @@ func printWorkspaceHealthReport(stdout io.Writer, report workspaceHealthReport) 
 	fmt.Fprintf(stdout, "last reconcile: %s\n", defaultIfBlank(report.LastReconcileAt, "-"))
 	fmt.Fprintf(stdout, "stuck events: %d\n", report.StuckEventCount)
 	fmt.Fprintf(stdout, "outbox: pending=%d failed=%d acked=%d\n", report.OutboxPending, report.OutboxFailed, report.OutboxAcked)
+	if report.EventListener != nil {
+		fmt.Fprintf(stdout, "event listener: %s (%s)\n", report.EventListener.Status, report.EventListener.Mode)
+	}
+	for _, view := range report.Views {
+		fmt.Fprintf(stdout, "view %s: %s\n", view.RemotePath, view.Status)
+	}
 	if report.LastError != "" {
 		fmt.Fprintf(stdout, "last error: %s\n", report.LastError)
 	}
@@ -5668,7 +7356,7 @@ func runWorkspaceDelete(args []string, stdin io.Reader, stdout io.Writer) error 
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: relayfile workspace delete NAME [--yes]")
+		return fmt.Errorf("usage: %s workspace delete NAME [--yes]", programName())
 	}
 
 	name := strings.TrimSpace(fs.Arg(0))
@@ -5702,10 +7390,14 @@ func runMount(args []string) error {
 	fs := flag.NewFlagSet("mount", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
+	creds, _ := loadCredentials()
 	server := fs.String("server", resolveServer("", credentials{}), "relayfile server URL")
 	token := fs.String("token", strings.TrimSpace(os.Getenv("RELAYFILE_TOKEN")), "bearer token")
 	credsFile := fs.String("creds-file", strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_CREDS_FILE")), "delegated relayfile credentials file")
-	remotePath := fs.String("remote-path", envOrDefault("RELAYFILE_REMOTE_PATH", "/"), "remote root path")
+	var remotePaths mountscope.StringListFlag
+	fs.Var(&remotePaths, "remote-path", "remote root path (may be repeated)")
+	pathsFile := fs.String("paths-file", strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_PATHS_FILE")), "file containing remote root paths, as a JSON array or newline-separated list")
+	localLayout := fs.String("local-layout", envOrDefault("RELAYFILE_MOUNT_LOCAL_LAYOUT", mountscope.LayoutExact), "local directory layout: exact or scoped")
 	eventProvider := fs.String("provider", strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_PROVIDER")), "event provider filter")
 	stateFile := fs.String("state-file", strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_STATE_FILE")), "state file path")
 	stateDir := fs.String("state-dir", envOrDefault("RELAYFILE_MOUNT_STATE_DIR", mountsync.DefaultMountStateDir()), "directory for private mount state")
@@ -5714,8 +7406,11 @@ func runMount(args []string) error {
 	mode := fs.String("mode", envOrDefault("RELAYFILE_MOUNT_MODE", defaultMountMode), "mount mode: poll (recommended) or fuse")
 	interval := fs.Duration("interval", durationEnv("RELAYFILE_MOUNT_INTERVAL", defaultMountInterval), "sync interval")
 	intervalJitter := fs.Float64("interval-jitter", floatEnv("RELAYFILE_MOUNT_INTERVAL_JITTER", 0.2), "sync interval jitter ratio (0.0-1.0)")
+	startupJitter := fs.Duration("startup-jitter", durationEnv("RELAYFILE_MOUNT_STARTUP_JITTER", defaultStartupJitter), "maximum random delay before the first sync cycle, so mounts started together (scheduled sandboxes, scoped siblings) do not bootstrap in lockstep (0 disables)")
 	timeout := fs.Duration("timeout", durationEnv("RELAYFILE_MOUNT_TIMEOUT", defaultMountTimeout), "per-sync timeout")
 	bootstrapTimeout := fs.Duration("bootstrap-timeout", durationEnv("RELAYFILE_BOOTSTRAP_TIMEOUT", 0), "hard cap for the one-time/full-tree bootstrap pull (0 = unbounded while making progress)")
+	bootstrapMaxFiles := fs.Int("bootstrap-max-files-per-cycle", intEnv("RELAYFILE_BOOTSTRAP_MAX_FILES_PER_CYCLE", 2000), "maximum files materialized per resumable tree-bootstrap cycle (-1 = legacy unbounded tree behavior)")
+	fullPullMinIntervalArg := fs.String("full-pull-min-interval", durationEnv("RELAYFILE_MOUNT_FULL_PULL_MIN_INTERVAL", 24*time.Hour).String(), "minimum wall-clock interval between completed periodic full-tree audits (-1 disables the time guard)")
 	cursorTimeout := fs.Duration("cursor-timeout", durationEnv("RELAYFILE_CURSOR_TIMEOUT", 60*time.Second), "independent timeout for events-cursor resolution")
 	fullReconcile := fs.Bool("full-reconcile", boolEnv("RELAYFILE_FORCE_FULL_RECONCILE", false), "force one full reconcile regardless of bootstrap-complete state (escape hatch)")
 	websocketEnabled := fs.Bool("websocket", boolEnv("RELAYFILE_MOUNT_WEBSOCKET", true), "enable websocket event streaming when available")
@@ -5730,33 +7425,37 @@ func runMount(args []string) error {
 	resetAfterClobber := fs.Bool("reset-after-clobber", boolEnv("RELAYFILE_RESET_AFTER_CLOBBER", false), "acknowledge a mount-root clobber and authorize daemon to recreate the directory")
 	rehome := fs.Bool("rehome", false, "allow re-homing an already-registered workspace mirror to a different LOCAL_DIR")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"server":              true,
-		"token":               true,
-		"creds-file":          true,
-		"remote-path":         true,
-		"provider":            true,
-		"state-file":          true,
-		"state-dir":           true,
-		"mount-kind":          true,
-		"mode":                true,
-		"interval":            true,
-		"interval-jitter":     true,
-		"timeout":             true,
-		"bootstrap-timeout":   true,
-		"cursor-timeout":      true,
-		"full-reconcile":      false,
-		"websocket":           false,
-		"low-memory":          false,
-		"pprof-addr":          true,
-		"memlog-interval":     true,
-		"background":          false,
-		"pid-file":            true,
-		"log-file":            true,
-		"daemonized":          false,
-		"once":                false,
-		"reset-after-clobber": false,
-		"rehome":              false,
-		"local-dir":           true,
+		"server":                        true,
+		"token":                         true,
+		"creds-file":                    true,
+		"remote-path":                   true,
+		"paths-file":                    true,
+		"local-layout":                  true,
+		"provider":                      true,
+		"state-file":                    true,
+		"state-dir":                     true,
+		"mount-kind":                    true,
+		"mode":                          true,
+		"interval":                      true,
+		"interval-jitter":               true,
+		"timeout":                       true,
+		"bootstrap-timeout":             true,
+		"bootstrap-max-files-per-cycle": true,
+		"full-pull-min-interval":        true,
+		"cursor-timeout":                true,
+		"full-reconcile":                false,
+		"websocket":                     false,
+		"low-memory":                    false,
+		"pprof-addr":                    true,
+		"memlog-interval":               true,
+		"background":                    false,
+		"pid-file":                      true,
+		"log-file":                      true,
+		"daemonized":                    false,
+		"once":                          false,
+		"reset-after-clobber":           false,
+		"rehome":                        false,
+		"local-dir":                     true,
 	})); err != nil {
 		// `--help` / `-h` come back from flag.ContinueOnError as
 		// flag.ErrHelp. Per contract A13 §3.6, surface the synced-mirror
@@ -5768,9 +7467,44 @@ func runMount(args []string) error {
 		}
 		return err
 	}
-	if fs.NArg() > 2 {
-		return errors.New("usage: relayfile mount [WORKSPACE] [LOCAL_DIR]")
+	mountCorrelationID := os.Getenv("RELAYFILE_MOUNT_CORRELATION_ID")
+	if err := mountsync.ValidateMountCorrelationID(mountCorrelationID); err != nil {
+		return fmt.Errorf("invalid mount request correlation: %w", err)
 	}
+	fullPullMinInterval, fullPullIntervalErr := parseDurationWithNegativeOne(*fullPullMinIntervalArg)
+	if fullPullIntervalErr != nil {
+		return fmt.Errorf("invalid --full-pull-min-interval: %w", fullPullIntervalErr)
+	}
+	if fs.NArg() > 2 {
+		return fmt.Errorf("usage: %s mount [WORKSPACE] [LOCAL_DIR]", programName())
+	}
+	localLayoutProvided := false
+	stateFileProvided := false
+	stateDirProvided := false
+	mountKindProvided := false
+	serverProvided := false
+	fs.Visit(func(parsed *flag.Flag) {
+		switch parsed.Name {
+		case "server":
+			serverProvided = true
+		case "local-layout":
+			localLayoutProvided = true
+		case "state-file":
+			stateFileProvided = true
+		case "state-dir":
+			stateDirProvided = true
+		case "mount-kind":
+			mountKindProvided = true
+		}
+	})
+	fileRemotePaths, pathsErr := mountscope.ReadPathsFile(*pathsFile)
+	if pathsErr != nil {
+		return fmt.Errorf("read paths-file: %w", pathsErr)
+	}
+	if err := validateExplicitPathsFileAllowlist(*pathsFile, fileRemotePaths, remotePaths.Values()); err != nil {
+		return err
+	}
+	allRemotePaths := append(remotePaths.Values(), fileRemotePaths...)
 
 	workspaceID := ""
 	localDir := ""
@@ -5779,6 +7513,7 @@ func runMount(args []string) error {
 	canonicalWorkspaceID := ""
 	requestedWorkspace := ""
 	delegatedCredsPath := resolveDelegatedCredentialsPath(*credsFile)
+	_, delegatedCredsExplicit := explicitDelegatedCredentialsPath(*credsFile)
 	usesDelegatedWorkspace := false
 	initialCredExpiresAt := ""
 	if fs.NArg() > 0 {
@@ -5787,25 +7522,47 @@ func runMount(args []string) error {
 	if tokenValue == "" {
 		bundle, path, berr := loadDelegatedCredentialsForRequest(*credsFile, requestedWorkspace, defaultJoinScopes)
 		if berr != nil {
-			return fmt.Errorf("resolve delegated relayfile credentials: %w", berr)
+			if delegatedCredsExplicit {
+				return fmt.Errorf("resolve delegated relayfile credentials: %w", berr)
+			}
+			tokenValue = strings.TrimSpace(creds.Token)
+			if tokenValue == "" {
+				return fmt.Errorf("resolve delegated relayfile credentials: %w", berr)
+			}
+			if !serverProvided {
+				*server = resolveServer("", creds)
+			}
+			delegatedCredsPath = ""
+		} else {
+			delegatedCredsPath = path
+			bundle, berr = refreshDelegatedCredentials(path, bundle, false)
+			if berr != nil {
+				if delegatedCredsExplicit {
+					return fmt.Errorf("refresh delegated relayfile credentials: %w", berr)
+				}
+				tokenValue = strings.TrimSpace(creds.Token)
+				if tokenValue == "" {
+					return fmt.Errorf("refresh delegated relayfile credentials: %w", berr)
+				}
+				if !serverProvided {
+					*server = resolveServer("", creds)
+				}
+				delegatedCredsPath = ""
+			} else {
+				canonicalWorkspaceID = bundle.Workspace()
+				if requestedWorkspace != "" && !workspaceRequestMatchesDelegatedCredentials(requestedWorkspace, canonicalWorkspaceID) {
+					return fmt.Errorf(
+						"relayfile mount without --token uses delegated relayfile workspace %s; pass --token for explicit workspace %q or re-bootstrap delegated credentials for that workspace",
+						canonicalWorkspaceID,
+						requestedWorkspace,
+					)
+				}
+				tokenValue = bundle.BearerToken()
+				initialCredExpiresAt = bundle.BearerExpiresAt()
+				*server = strings.TrimRight(bundle.ServerURL(), "/")
+				usesDelegatedWorkspace = true
+			}
 		}
-		delegatedCredsPath = path
-		bundle, berr = refreshDelegatedCredentials(path, bundle, false)
-		if berr != nil {
-			return fmt.Errorf("refresh delegated relayfile credentials: %w", berr)
-		}
-		canonicalWorkspaceID = bundle.Workspace()
-		if requestedWorkspace != "" && !workspaceRequestMatchesDelegatedCredentials(requestedWorkspace, canonicalWorkspaceID) {
-			return fmt.Errorf(
-				"relayfile mount without --token uses delegated relayfile workspace %s; pass --token for explicit workspace %q or re-bootstrap delegated credentials for that workspace",
-				canonicalWorkspaceID,
-				requestedWorkspace,
-			)
-		}
-		tokenValue = bundle.BearerToken()
-		initialCredExpiresAt = bundle.BearerExpiresAt()
-		*server = strings.TrimRight(bundle.ServerURL(), "/")
-		usesDelegatedWorkspace = true
 	}
 	var err error
 	switch fs.NArg() {
@@ -5841,15 +7598,34 @@ func runMount(args []string) error {
 		return err
 	}
 	recordedLocalDir := ""
+	recordedRemotePaths := []string(nil)
+	recordedLocalLayout := ""
+	previousRecord := workspaceRecord{}
+	applyRecoveredRecord := func(record workspaceRecord) {
+		previousRecord = record
+		recordedLocalDir = strings.TrimSpace(record.LocalDir)
+		recordedRemotePaths = append(recordedRemotePaths[:0], record.RemotePaths...)
+		recordedLocalLayout = strings.TrimSpace(record.LocalLayout)
+	}
 	if record, ok := workspaceRecordByID(workspaceID); ok {
-		recordedLocalDir = strings.TrimSpace(record.LocalDir)
+		applyRecoveredRecord(record)
 	} else if record, ok := workspaceRecordByName(workspaceID); ok && strings.TrimSpace(record.ID) == "" {
-		recordedLocalDir = strings.TrimSpace(record.LocalDir)
+		applyRecoveredRecord(record)
 	}
 	if recordedLocalDir == "" && usesDelegatedWorkspace && requestedWorkspace != "" && workspaceRequestMatchesDelegatedCredentials(requestedWorkspace, canonicalWorkspaceID) {
 		if record, ok := workspaceRecordByName(requestedWorkspace); ok {
-			recordedLocalDir = strings.TrimSpace(record.LocalDir)
+			applyRecoveredRecord(record)
 		}
+	}
+	// Refuse multi-root allowlists before taking the mount-start lock so a
+	// running mount on the same root cannot mask this refusal.
+	effectiveRemotePaths := resolveCLIMountRemotePaths(
+		allRemotePaths,
+		recordedRemotePaths,
+		os.Getenv("RELAYFILE_REMOTE_PATH"),
+	)
+	if err := mountscope.ValidateSingleRemotePath(effectiveRemotePaths); err != nil {
+		return err
 	}
 	if localDir == "" {
 		localDir = recordedLocalDir
@@ -5864,19 +7640,91 @@ func runMount(args []string) error {
 	if err != nil {
 		return err
 	}
-	if localDirExplicit && recordedLocalDir != "" {
-		absRecorded, aerr := filepath.Abs(recordedLocalDir)
-		if aerr != nil {
+	if !*daemonized {
+		releaseMountStartLock, lockErr := acquireMountStartLock(absLocalDir)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer releaseMountStartLock()
+	}
+	absRecorded := ""
+	sameRecordedRoot := true
+	if recordedLocalDir != "" {
+		absRecorded, err = filepath.Abs(recordedLocalDir)
+		if err != nil {
 			absRecorded = recordedLocalDir
 		}
-		if absRecorded != absLocalDir && !*rehome {
+		sameRecordedRoot, err = sameFilesystemPath(absRecorded, absLocalDir)
+		if err != nil {
+			return fmt.Errorf("compare recorded mount root: %w", err)
+		}
+	}
+	if !stateFileProvided &&
+		!stateDirProvided &&
+		sameRecordedRoot &&
+		strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_STATE_FILE")) == "" &&
+		strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_STATE_DIR")) == "" &&
+		strings.TrimSpace(previousRecord.MountStateFile) != "" {
+		*stateFile = previousRecord.MountStateFile
+	}
+	if !stateDirProvided && strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_STATE_DIR")) == "" && strings.TrimSpace(previousRecord.MountStateDir) != "" {
+		*stateDir = previousRecord.MountStateDir
+	}
+	if !mountKindProvided && strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_KIND")) == "" && strings.TrimSpace(previousRecord.MountKind) != "" {
+		*mountKind = previousRecord.MountKind
+	}
+	resolvedLocalLayout, err := resolveCLIRequestedLocalLayout(
+		*localLayout,
+		os.Getenv("RELAYFILE_MOUNT_LOCAL_LAYOUT"),
+		recordedLocalLayout,
+		localLayoutProvided,
+	)
+	if err != nil {
+		return err
+	}
+	if err := validateMountLayoutTransition(previousRecord, absLocalDir, resolvedLocalLayout); err != nil {
+		return err
+	}
+	if err := validateMountScopeTransition(previousRecord, absLocalDir, resolvedLocalLayout, effectiveRemotePaths); err != nil {
+		return err
+	}
+	mountScopes, err := mountscope.Plan(
+		absLocalDir,
+		resolvedLocalLayout,
+		effectiveRemotePaths,
+		"/",
+		*stateFile,
+	)
+	if err != nil {
+		return fmt.Errorf("resolve mount scopes: %w", err)
+	}
+	if err := mountscope.ValidateEventProvider(effectiveRemotePaths, *eventProvider); err != nil {
+		return err
+	}
+	if err := validateMountStatePaths(
+		workspaceID,
+		mountScopes,
+		strings.TrimSpace(*stateFile),
+		strings.TrimSpace(*stateDir),
+		strings.TrimSpace(*mountKind),
+	); err != nil {
+		return err
+	}
+	if localDirExplicit && recordedLocalDir != "" {
+		if !sameRecordedRoot && !*rehome {
 			return fmt.Errorf(
 				"workspace %s is already mirrored at %s; refusing to silently re-home it to %s.\n"+
 					"Pass --rehome to move the mirror there, or omit LOCAL_DIR to use the registered directory",
 				workspaceID, absRecorded, absLocalDir,
 			)
 		}
-		if absRecorded != absLocalDir && *rehome {
+		if !sameRecordedRoot && *rehome {
+			if len(previousRecord.Views) > 0 {
+				return fmt.Errorf(
+					"workspace %s has %d registered view(s); remove them before re-homing the canonical mirror",
+					workspaceID, len(previousRecord.Views),
+				)
+			}
 			pid, verified := verifyDaemonProcess(recordedLocalDir, workspaceID)
 			if pid != 0 && verified {
 				return fmt.Errorf(
@@ -5893,30 +7741,12 @@ func runMount(args []string) error {
 			}
 		}
 	}
-	// Recovery-mode precheck: refuse to (re)create a mount root if a prior
-	// run's directory was clobbered (replaced by a file, or missing in a
-	// surprising way) unless the operator explicitly acknowledges. The
-	// acknowledgment flag also tolerates the "missing root" case so that
-	// fresh installs continue to work.
-	if err := preflightMountRootInvariant(absLocalDir, *resetAfterClobber); err != nil {
+	if err := validateMountResetMode(absLocalDir, resolvedLocalLayout, *resetAfterClobber); err != nil {
 		return err
 	}
-	if err := ensureMirrorLayout(absLocalDir); err != nil {
-		return err
-	}
-
 	if strings.EqualFold(strings.TrimSpace(*mode), "fuse") || boolEnv("RELAYFILE_MOUNT_FUSE", false) {
 		return errors.New("fuse mode is not available in this build; rerun with --mode=poll")
 	}
-	if *interval <= 0 {
-		*interval = defaultMountInterval
-	}
-	*interval = enforcePollIntervalFloor(*interval)
-	if *timeout <= 0 {
-		*timeout = defaultMountTimeout
-	}
-	*intervalJitter = clampJitterRatio(*intervalJitter)
-
 	pidFile := strings.TrimSpace(*pidFileFlag)
 	if pidFile == "" {
 		pidFile = mountPIDFile(absLocalDir)
@@ -5925,8 +7755,18 @@ func runMount(args []string) error {
 	if logFile == "" {
 		logFile = mountLogFile(absLocalDir)
 	}
-
-	if shouldRefuseCompetingMount(*daemonized, *once) {
+	backgroundParent := *background && !*daemonized
+	if !backgroundParent {
+		lease, err := mountlease.Acquire(strings.TrimRight(strings.TrimSpace(*server), "/"), workspaceID, absLocalDir)
+		if err != nil {
+			return fmt.Errorf("acquire workspace mount lease: %w", err)
+		}
+		defer lease.Release()
+	}
+	// Preserve the background parent's process-scan and stale-PID cleanup
+	// contract before it spawns. The parent still makes no topology or mirror
+	// mutations; the daemonized child acquires the lifetime lease before those.
+	if shouldRefuseCompetingMount(*daemonized) {
 		running, stalePID, derr := runningMountDaemons(absLocalDir, workspaceID, workspaceNameForStart(workspaceID))
 		if derr != nil {
 			return fmt.Errorf("check for existing mount daemon: %w", derr)
@@ -5945,66 +7785,46 @@ func runMount(args []string) error {
 			)
 		}
 	}
-
-	if *background && !*daemonized {
-		return spawnBackgroundMountProcessFn(args, absLocalDir, pidFile, logFile)
+	if backgroundParent {
+		resolvedRemotePaths := make([]string, 0, len(mountScopes))
+		for _, scope := range mountScopes {
+			resolvedRemotePaths = append(resolvedRemotePaths, scope.RemotePath)
+		}
+		return spawnBackgroundMountProcessFn(args, resolvedRemotePaths, absLocalDir, pidFile, logFile, resolvedLocalLayout)
 	}
-	registerPID := shouldRegisterMountPID(*daemonized, *once)
-	if *daemonized {
-		if err := rotateLogFile(logFile); err != nil {
+	// Exact mounts retain the acknowledged reset path. Scoped mounts first
+	// inspect every root without authorizing mutation: a reset that recovers
+	// only the catalog root would report success while child roots remain
+	// clobbered.
+	if err := preflightMountRootInvariant(absLocalDir, *resetAfterClobber && resolvedLocalLayout == mountscope.LayoutExact); err != nil {
+		return err
+	}
+	if resolvedLocalLayout == mountscope.LayoutScoped {
+		for _, scope := range mountScopes {
+			if scope.LocalDir == absLocalDir {
+				continue
+			}
+			if err := preflightScopedMountRootInvariant(absLocalDir, scope.LocalDir); err != nil {
+				return fmt.Errorf("preflight scoped local dir for %s: %w", scope.RemotePath, err)
+			}
+		}
+	}
+	if !*daemonized {
+		if err := reportMountContentPolicy(os.Stdout, absLocalDir, mountScopes); err != nil {
 			return err
 		}
 	}
-	if registerPID {
-		if err := writeDaemonPIDState(pidFile, daemonPIDState{
-			PID:         os.Getpid(),
-			WorkspaceID: workspaceID,
-			LocalDir:    absLocalDir,
-			LogFile:     logFile,
-			StartedAt:   time.Now().UTC().Format(time.RFC3339),
-			Executable:  resolvedSelfExecutable(),
-		}); err != nil {
+	// Validate and remove only provably generated catalog artifacts before
+	// persisting scoped topology. An unsafe artifact refusal must leave both
+	// the filesystem and the prior workspace record unchanged.
+	if resolvedLocalLayout == mountscope.LayoutScoped {
+		if err := prepareScopedCatalogRoot(absLocalDir); err != nil {
 			return err
 		}
-		defer os.Remove(pidFile)
 	}
-
-	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// No whole-request Timeout (see dead-letter syncer above): the
-	// bootstrap full-pull streams large bodies well past *timeout, and
-	// net/http's http.Client.Timeout would abort it mid-stream regardless
-	// of context. Per-cycle/bootstrap/cursor contexts own cancellation.
-	client := mountsync.NewHTTPClient(*server, tokenValue, &http.Client{
-		Transport: newWritebackFailureTransport(absLocalDir, log.Default(), mountsync.NewSyncTransport()),
-	})
-	syncer, err := mountsync.NewSyncer(client, mountsync.SyncerOptions{
-		WorkspaceID:        workspaceID,
-		RemoteRoot:         *remotePath,
-		EventProvider:      strings.TrimSpace(*eventProvider),
-		LocalRoot:          absLocalDir,
-		StateFile:          strings.TrimSpace(*stateFile),
-		StateDir:           strings.TrimSpace(*stateDir),
-		MountKind:          strings.TrimSpace(*mountKind),
-		ValidateState:      true,
-		WebSocket:          boolPtr(*websocketEnabled),
-		LowMemory:          boolPtr(*lowMemory),
-		RootCtx:            rootCtx,
-		Logger:             log.Default(),
-		BootstrapTimeout:   *bootstrapTimeout,
-		CursorTimeout:      *cursorTimeout,
-		ForceFullReconcile: boolPtr(*fullReconcile),
-	})
-	if err != nil {
-		return fmt.Errorf("failed to initialize mount syncer: %w", err)
-	}
-	if initialCredExpiresAt != "" {
-		syncer.SetCredentialExpiry(initialCredExpiresAt)
-	}
-	if _, err := mountsync.StartDiagnostics(rootCtx, strings.TrimSpace(*pprofAddr), *memlogInterval, log.Default()); err != nil {
-		return fmt.Errorf("start diagnostics: %w", err)
-	}
+	// Persist the resolved topology before creating any mirror directory. A
+	// current writer must never leave scoped child roots behind a blank
+	// LocalLayout if a later initialization step fails.
 	if _, err := upsertWorkspace(workspaceID); err != nil {
 		return err
 	}
@@ -6023,13 +7843,286 @@ func runMount(args []string) error {
 	if len(record.Scopes) == 0 {
 		record.Scopes = append([]string(nil), defaultJoinScopes...)
 	}
-	_, _ = upsertWorkspaceDetails(record)
+	record.RemotePaths = make([]string, 0, len(mountScopes))
+	for _, scope := range mountScopes {
+		record.RemotePaths = append(record.RemotePaths, scope.RemotePath)
+	}
+	record.LocalLayout = resolvedLocalLayout
+	record.MountStateFile = absolutePathIfSet(*stateFile)
+	record.MountStateDir = absolutePathIfSet(*stateDir)
+	record.MountKind = mountsync.NormalizeMountKind(*mountKind)
+	record.mountStateSet = true
+	if _, err := upsertWorkspaceDetails(record); err != nil {
+		return err
+	}
+	if err := ensureMirrorLayoutForTopology(absLocalDir, resolvedLocalLayout); err != nil {
+		return err
+	}
+	for _, scope := range mountScopes {
+		if scope.LocalDir == absLocalDir {
+			continue
+		}
+		if err := ensureMountRuntimeLayout(scope.LocalDir); err != nil {
+			return fmt.Errorf("prepare scoped local dir for %s: %w", scope.RemotePath, err)
+		}
+	}
 
+	if *interval <= 0 {
+		*interval = defaultMountInterval
+	}
+	*interval = enforcePollIntervalFloor(*interval)
+	if *timeout <= 0 {
+		*timeout = defaultMountTimeout
+	}
+	*intervalJitter = clampJitterRatio(*intervalJitter)
+	*startupJitter = clampStartupJitter(*startupJitter)
+
+	registerPID := shouldRegisterMountPID(*daemonized, *once)
+	if *daemonized {
+		if err := rotateLogFile(logFile); err != nil {
+			return err
+		}
+	}
+	if registerPID {
+		if err := writeDaemonPIDState(pidFile, daemonPIDState{
+			PID:         os.Getpid(),
+			Registered:  true,
+			WorkspaceID: workspaceID,
+			LocalDir:    absLocalDir,
+			LogFile:     logFile,
+			StartedAt:   time.Now().UTC().Format(time.RFC3339),
+			Executable:  resolvedSelfExecutable(),
+			CheckpointConfig: &checkpointMountConfig{
+				Version:                   1,
+				Server:                    strings.TrimRight(strings.TrimSpace(*server), "/"),
+				CredentialsFile:           absolutePathIfSet(delegatedCredsPath),
+				WorkspaceID:               workspaceID,
+				LocalRoot:                 absLocalDir,
+				RemotePaths:               append([]string(nil), record.RemotePaths...),
+				LocalLayout:               resolvedLocalLayout,
+				EventProvider:             strings.TrimSpace(*eventProvider),
+				StateFile:                 absolutePathIfSet(*stateFile),
+				StateDir:                  absolutePathIfSet(*stateDir),
+				MountKind:                 mountsync.NormalizeMountKind(*mountKind),
+				Mode:                      defaultMountMode,
+				Interval:                  interval.String(),
+				IntervalJitter:            *intervalJitter,
+				Timeout:                   timeout.String(),
+				BootstrapTimeout:          bootstrapTimeout.String(),
+				BootstrapMaxFilesPerCycle: *bootstrapMaxFiles,
+				FullPullMinInterval:       fullPullMinInterval.String(),
+				CursorTimeout:             cursorTimeout.String(),
+				ForceFullReconcile:        *fullReconcile,
+				WebsocketEnabled:          *websocketEnabled,
+				LowMemory:                 *lowMemory,
+				PprofAddr:                 strings.TrimSpace(*pprofAddr),
+				MemlogInterval:            memlogInterval.String(),
+			},
+		}); err != nil {
+			return err
+		}
+		defer os.Remove(pidFile)
+	}
+
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if _, err := mountsync.StartDiagnostics(rootCtx, strings.TrimSpace(*pprofAddr), *memlogInterval, log.Default()); err != nil {
+		return fmt.Errorf("start diagnostics: %w", err)
+	}
 	loopDelegatedCredsPath := ""
 	if usesDelegatedWorkspace {
 		loopDelegatedCredsPath = delegatedCredsPath
 	}
-	return runMountLoop(rootCtx, syncer, absLocalDir, workspaceID, strings.TrimRight(strings.TrimSpace(*server), "/"), loopDelegatedCredsPath, *timeout, *interval, *intervalJitter, *websocketEnabled, *once, *daemonized, pidFile, logFile)
+	serverURL := strings.TrimRight(strings.TrimSpace(*server), "/")
+	var sharedAuthMu sync.Mutex
+	return runCLIMountScopes(rootCtx, mountScopes, func(scopeCtx context.Context, scope mountscope.Scope) error {
+		// No whole-request Timeout (see dead-letter syncer above): the
+		// bootstrap full-pull streams large bodies well past *timeout, and
+		// net/http's http.Client.Timeout would abort it mid-stream regardless
+		// of context. Per-cycle/bootstrap/cursor contexts own cancellation.
+		client, clientErr := mountsync.NewHTTPClientWithMountCorrelationID(serverURL, tokenValue, &http.Client{
+			Transport: newWritebackFailureTransport(scope.LocalDir, log.Default(), mountsync.NewSyncTransport()),
+		}, mountCorrelationID)
+		if clientErr != nil {
+			return fmt.Errorf("configure mount request correlation: %w", clientErr)
+		}
+		// --once immediately performs a force-poll reconciliation and then exits,
+		// so it must not spend that command's deadline dialing realtime. Daemon
+		// mounts retain the requested realtime mode.
+		realtimeEnabled := *websocketEnabled && !*once
+		syncer, err := mountsync.NewSyncer(client, mountsync.SyncerOptions{
+			WorkspaceID: workspaceID,
+			RemoteRoot:  scope.RemotePath,
+			// Without this the syncer's interval is the zero value, so its
+			// public state advertises intervalMs: 0 and every consumer's
+			// staleness check early-returns "fresh" forever. relayfile#412.
+			Interval:                  *interval,
+			EventProvider:             strings.TrimSpace(*eventProvider),
+			ScopedChild:               resolvedLocalLayout == mountscope.LayoutScoped,
+			LocalRoot:                 scope.LocalDir,
+			StateFile:                 strings.TrimSpace(*stateFile),
+			StateDir:                  strings.TrimSpace(*stateDir),
+			MountKind:                 strings.TrimSpace(*mountKind),
+			ValidateState:             true,
+			WebSocket:                 boolPtr(realtimeEnabled),
+			LowMemory:                 boolPtr(*lowMemory),
+			RootCtx:                   scopeCtx,
+			Logger:                    log.Default(),
+			BootstrapTimeout:          *bootstrapTimeout,
+			BootstrapMaxFilesPerCycle: *bootstrapMaxFiles,
+			FullPullMinInterval:       fullPullMinInterval,
+			CursorTimeout:             *cursorTimeout,
+			ForceFullReconcile:        boolPtr(*fullReconcile),
+		})
+		if err != nil {
+			return fmt.Errorf("failed to initialize mount syncer for %s: %w", scope.RemotePath, err)
+		}
+		if initialCredExpiresAt != "" {
+			syncer.SetCredentialExpiry(initialCredExpiresAt)
+		}
+		return runMountLoopWithAuthLock(
+			scopeCtx,
+			syncer,
+			scope.LocalDir,
+			workspaceID,
+			serverURL,
+			loopDelegatedCredsPath,
+			*timeout,
+			*interval,
+			*intervalJitter,
+			*startupJitter,
+			*websocketEnabled,
+			*once,
+			*daemonized,
+			pidFile,
+			logFile,
+			&sharedAuthMu,
+		)
+	})
+}
+
+// Scoped runtime state is implemented below this CLI boundary, but its
+// operator surfaces are not yet complete. Refuse every route that can select
+// scoped layout (flag, environment, or recorded catalog inheritance) until
+// status/list/retry can see every scoped child state location.
+func resolveCLIRequestedLocalLayout(flagValue, envValue, recordedValue string, flagProvided bool) (string, error) {
+	resolved := flagValue
+	if !flagProvided {
+		if strings.TrimSpace(envValue) != "" {
+			resolved = envValue
+		} else if strings.TrimSpace(recordedValue) != "" {
+			resolved = recordedValue
+		}
+	}
+	resolved, err := mountscope.ResolveLayout(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve local layout: %w", err)
+	}
+	if resolved == mountscope.LayoutScoped {
+		return "", fmt.Errorf("--local-layout=%s is temporarily unavailable until scoped operator surfaces are ready; use --local-layout=%s", mountscope.LayoutScoped, mountscope.LayoutExact)
+	}
+	return resolved, nil
+}
+
+type cliMountScopeRunner func(context.Context, mountscope.Scope) error
+
+func validateMountStatePaths(workspaceID string, scopes []mountscope.Scope, stateFile, stateDir, mountKind string) error {
+	for _, scope := range scopes {
+		if _, err := mountsync.ResolveMountStatePath(mountsync.MountStatePathOptions{
+			WorkspaceID:     workspaceID,
+			RemoteRoot:      scope.RemotePath,
+			LocalRoot:       scope.LocalDir,
+			StateFile:       stateFile,
+			StateDir:        stateDir,
+			MountKind:       mountKind,
+			ValidateOutside: true,
+		}); err != nil {
+			return fmt.Errorf("validate private mount state for %s before updating workspace topology: %w", scope.RemotePath, err)
+		}
+	}
+	return nil
+}
+
+func reportMountContentPolicy(w io.Writer, localRoot string, scopes []mountscope.Scope) error {
+	excluded := map[string]struct{}{}
+	sensitive := map[string]struct{}{}
+	for _, scope := range scopes {
+		report, err := mountscope.InspectLocalContentPolicy(scope.LocalDir)
+		if err != nil {
+			return fmt.Errorf("inspect local mount content policy for %s: %w", scope.LocalDir, err)
+		}
+		relativeRoot, err := filepath.Rel(localRoot, scope.LocalDir)
+		if err != nil {
+			return fmt.Errorf("describe local mount scope %s: %w", scope.LocalDir, err)
+		}
+		joinDisplay := func(name string) string {
+			if relativeRoot == "." {
+				return filepath.ToSlash(name)
+			}
+			return filepath.ToSlash(filepath.Join(relativeRoot, name))
+		}
+		for _, name := range report.ExcludedInfrastructure {
+			excluded[joinDisplay(name)] = struct{}{}
+		}
+		for _, name := range report.SensitiveUserContent {
+			sensitive[joinDisplay(name)] = struct{}{}
+		}
+	}
+	excludedPaths := sortedStringSet(excluded)
+	sensitivePaths := sortedStringSet(sensitive)
+	if len(excludedPaths) > 0 {
+		fmt.Fprintf(w, "Excluded incidental infrastructure (not synced): %s\n", strings.Join(excludedPaths, ", "))
+	}
+	if len(sensitivePaths) > 0 {
+		fmt.Fprintf(
+			w,
+			"Warning: convention-sensitive user content will sync: %s. Review or move it before continuing if that is not intended.\n",
+			strings.Join(sensitivePaths, ", "),
+		)
+	}
+	return nil
+}
+
+func sortedStringSet(values map[string]struct{}) []string {
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func runCLIMountScopes(rootCtx context.Context, scopes []mountscope.Scope, run cliMountScopeRunner) error {
+	if len(scopes) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(rootCtx)
+	defer cancel()
+
+	errCh := make(chan error, len(scopes))
+	var wg sync.WaitGroup
+	for _, scope := range scopes {
+		scope := scope
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- run(ctx, scope)
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(errCh)
+	}()
+
+	var firstErr error
+	for err := range errCh {
+		if err != nil && firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+	}
+	return firstErr
 }
 
 func shouldRegisterMountPID(daemonized, once bool) bool {
@@ -6052,7 +8145,7 @@ func mountStartBanner(localDir string, interval time.Duration, intervalJitter fl
 // limitations alongside `relayfile mount`'s flag summary so that
 // `relayfile mount --help` is self-describing per A13.
 func printMountHelp(w io.Writer) {
-	fmt.Fprintln(w, `Usage: relayfile mount [WORKSPACE] [LOCAL_DIR]
+	fmt.Fprintf(w, `Usage: %[1]s mount [WORKSPACE] [LOCAL_DIR]
 
 Mirror a remote workspace to a local directory. The default mode is a
 synced mirror (--mode=poll): ordinary files on disk that a daemon polls
@@ -6074,6 +8167,13 @@ Synced-mirror limitations (§3.6 of the productized cloud-mount contract):
 Common flags:
   --workspace NAME     workspace name or id (defaults to the active workspace)
   --local-dir DIR      local mirror directory (defaults to the recorded mirror)
+  --remote-path PATH   remote subtree to mount (one path; multiple paths need
+                       the scoped layout, which is temporarily unavailable)
+  --paths-file FILE    remote subtree as a JSON array or newline-separated list
+  --local-layout exact
+                       the only supported layout; scoped layout is temporarily
+                       unavailable until operator surfaces can enumerate every
+                       child runtime directory
   --mode poll|fuse     poll (synced mirror, default) or fuse
   --interval 30s       sync interval (default 30s)
   --background         detach and keep syncing in the background
@@ -6081,6 +8181,10 @@ Common flags:
   --timeout 5m         per-sync timeout
   --bootstrap-timeout 0s
                        hard cap for initial/full-tree bootstrap (0 = progress-based)
+  --bootstrap-max-files-per-cycle 2000
+                       yield a resumable tree bootstrap after this many files
+  --full-pull-min-interval 24h
+                       minimum interval between periodic full-tree audits
   --cursor-timeout 60s timeout for events-cursor resolution
   --full-reconcile     force one full reconcile regardless of bootstrap state
   --state-dir DIR      private mount state directory (default $HOME/.relayfile-mount-state)
@@ -6091,17 +8195,99 @@ Common flags:
   --pprof-addr ADDR    expose pprof diagnostics, e.g. 127.0.0.1:6060
   --memlog-interval 1m log runtime memory stats periodically
 
-See 'relayfile help' for the full command list and
-docs/guides/vfs-cloud-setup.md#known-limitations for details.`)
+See '%[1]s help' for the full command list and
+docs/guides/vfs-cloud-setup.md#known-limitations for details.
+`, programName())
 }
 
 type workspaceCommandClient struct {
-	workspaceID string
-	record      workspaceRecord
-	client      *apiClient
-	scopes      []string
-	directToken bool
-	credsFile   string
+	workspaceID         string
+	record              workspaceRecord
+	client              *apiClient
+	scopes              []string
+	directToken         bool
+	credsFile           string
+	coveringCredentials *coveringCredentialBinding
+	// retryBusy opts one-shot GETs (read, tree, status) into a bounded retry
+	// on 429/503. Polling commands leave it off because politePoll already
+	// owns their backoff.
+	retryBusy bool
+	// retryNotices receives the one-line notice printed before each retry.
+	retryNotices io.Writer
+}
+
+const (
+	oneShotBusyRetryMaxAttempts = 4
+	oneShotBusyRetryBaseDelay   = 500 * time.Millisecond
+	// oneShotBusyRetryMaxDelay clamps a server-advertised Retry-After so a
+	// one-shot command never sleeps longer than this between attempts.
+	oneShotBusyRetryMaxDelay = 30 * time.Second
+)
+
+var (
+	oneShotBusyRetrySleep = func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+)
+
+func isBusyAPIError(err error) bool {
+	var apiErr *apiError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusServiceUnavailable)
+}
+
+// oneShotBusyRetryDelay honors Retry-After when present (exponential backoff
+// otherwise), adds up to 25% jitter so concurrent callers do not re-collide,
+// and clamps the result to oneShotBusyRetryMaxDelay.
+func oneShotBusyRetryDelay(attempt int, retryAfter time.Duration) time.Duration {
+	delay := retryAfter
+	if delay <= 0 {
+		delay = oneShotBusyRetryBaseDelay << (attempt - 1)
+	}
+	if delay > oneShotBusyRetryMaxDelay {
+		delay = oneShotBusyRetryMaxDelay
+	}
+	delay += time.Duration(mathrand.Int64N(int64(delay)/4 + 1))
+	if delay > oneShotBusyRetryMaxDelay {
+		delay = oneShotBusyRetryMaxDelay
+	}
+	return delay
+}
+
+// withBusyRetry runs an idempotent request, retrying 429/503 responses a
+// bounded number of times. Only GET helpers call it; writes are never retried.
+func (c *workspaceCommandClient) withBusyRetry(ctx context.Context, request func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := request()
+		if err == nil || !c.retryBusy || attempt >= oneShotBusyRetryMaxAttempts || !isBusyAPIError(err) {
+			return err
+		}
+		delay := oneShotBusyRetryDelay(attempt, retryAfterFromErr(err))
+		if c.retryNotices != nil {
+			fmt.Fprintf(c.retryNotices, "%s; retrying in %s (attempt %d/%d)\n", oneLineNotice(err.Error()), delay.Round(100*time.Millisecond), attempt+1, oneShotBusyRetryMaxAttempts)
+		}
+		if sleepErr := oneShotBusyRetrySleep(ctx, delay); sleepErr != nil {
+			return err
+		}
+	}
+}
+
+// oneLineNotice keeps server-supplied error text to a single line and drops
+// control and format characters (newlines, ANSI escapes, bidi overrides)
+// before it reaches a terminal.
+func oneLineNotice(text string) string {
+	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, text)), " ")
 }
 
 func prepareWorkspaceCommandClient(workspaceValue, serverFlag, tokenFlag string, requestedScopes []string) (*workspaceCommandClient, error) {
@@ -6109,20 +8295,51 @@ func prepareWorkspaceCommandClient(workspaceValue, serverFlag, tokenFlag string,
 	tokenValue := resolveExplicitToken(tokenFlag)
 	directToken := tokenValue != ""
 	credsFile := ""
+	_, delegatedCredsExplicit := explicitDelegatedCredentialsPath("")
+	coveringCredentials := false
+	var coveringBinding *coveringCredentialBinding
 	var bundle delegatedauth.Bundle
 	var err error
 	if !directToken && strings.TrimSpace(tokenValue) == "" {
-		bundle, credsFile, err = loadOrBootstrapDelegatedCredentials(workspaceValue, requestedScopes)
-		if err != nil {
-			return nil, fmt.Errorf("resolve delegated relayfile credentials: %w", err)
+		if delegatedCredsExplicit {
+			bundle, credsFile, err = loadDelegatedCredentialsForRequest("", workspaceValue, requestedScopes)
+		} else {
+			bundle, credsFile, coveringCredentials, err = loadOrBootstrapDelegatedCredentialsWithCovering(workspaceValue, requestedScopes)
 		}
-		bundle, err = refreshDelegatedCredentials(credsFile, bundle, false)
 		if err != nil {
-			return nil, fmt.Errorf("refresh delegated relayfile credentials: %w", err)
-		}
-		tokenValue = bundle.BearerToken()
-		if strings.TrimSpace(serverFlag) == "" {
-			serverFlag = bundle.ServerURL()
+			if delegatedCredsExplicit || coveringCredentials {
+				return nil, fmt.Errorf("resolve delegated relayfile credentials: %w", err)
+			}
+			tokenValue = strings.TrimSpace(creds.Token)
+			if tokenValue == "" {
+				return nil, fmt.Errorf("resolve delegated relayfile credentials: %w", err)
+			}
+			directToken = true
+			credsFile = ""
+		} else {
+			if coveringCredentials {
+				coveringBinding, err = bindCatalogCoveringCredentials(workspaceValue, requestedScopes)
+				if err != nil {
+					return nil, fmt.Errorf("bind covering relayfile credentials to catalog: %w", err)
+				}
+			}
+			bundle, err = refreshDelegatedCredentialsWithCovering(credsFile, bundle, false, coveringBinding)
+			if err != nil {
+				if delegatedCredsExplicit || coveringCredentials {
+					return nil, fmt.Errorf("refresh delegated relayfile credentials: %w", err)
+				}
+				tokenValue = strings.TrimSpace(creds.Token)
+				if tokenValue == "" {
+					return nil, fmt.Errorf("refresh delegated relayfile credentials: %w", err)
+				}
+				directToken = true
+				credsFile = ""
+			} else {
+				tokenValue = bundle.BearerToken()
+				if strings.TrimSpace(serverFlag) == "" {
+					serverFlag = bundle.ServerURL()
+				}
+			}
 		}
 	}
 	workspaceID := ""
@@ -6154,11 +8371,12 @@ func prepareWorkspaceCommandClient(workspaceValue, serverFlag, tokenFlag string,
 	}
 	scopes := effectiveCommandScopes(record, requestedScopes)
 	commandClient := &workspaceCommandClient{
-		workspaceID: workspaceID,
-		record:      record,
-		scopes:      scopes,
-		directToken: directToken,
-		credsFile:   credsFile,
+		workspaceID:         workspaceID,
+		record:              record,
+		scopes:              scopes,
+		directToken:         directToken,
+		credsFile:           credsFile,
+		coveringCredentials: coveringBinding,
 	}
 	if credsFile != "" {
 		persisted, err := upsertWorkspaceDetails(record)
@@ -6182,19 +8400,14 @@ func prepareWorkspaceCommandClient(workspaceValue, serverFlag, tokenFlag string,
 		return nil, err
 	}
 	commandClient.client = client
-	if credsFile != "" {
-		if err := removeCredentialFile(credentialsPath()); err != nil {
-			return nil, fmt.Errorf("clear stale relayfile credentials: %w", err)
-		}
-	}
 	return commandClient, nil
 }
 
 func workspaceRecordForCommand(workspaceValue, workspaceID string) workspaceRecord {
-	if record, ok := workspaceRecordByName(strings.TrimSpace(workspaceValue)); ok {
+	if record, ok := workspaceRecordByID(workspaceID); ok {
 		return normalizeWorkspaceCommandRecord(record, workspaceID)
 	}
-	if record, ok := workspaceRecordByID(workspaceID); ok {
+	if record, ok := workspaceRecordByName(strings.TrimSpace(workspaceValue)); ok {
 		return normalizeWorkspaceCommandRecord(record, workspaceID)
 	}
 	return workspaceRecord{
@@ -6245,7 +8458,7 @@ func (c *workspaceCommandClient) refreshFromDelegated() error {
 	if bundle.Workspace() != "" && bundle.Workspace() != c.workspaceID {
 		return fmt.Errorf("delegated relayfile credentials are for workspace %s, expected %s", bundle.Workspace(), c.workspaceID)
 	}
-	renewed, err := refreshDelegatedCredentials(c.credsFile, bundle, true)
+	renewed, err := refreshDelegatedCredentialsWithCovering(c.credsFile, bundle, true, c.coveringCredentials)
 	if err != nil {
 		return err
 	}
@@ -6273,6 +8486,17 @@ func (c *workspaceCommandClient) refreshFromDelegated() error {
 }
 
 func (c *workspaceCommandClient) getWorkspaceBytes(ctx context.Context, pathForWorkspace func(string) string) ([]byte, string, error) {
+	var body []byte
+	var contentType string
+	err := c.withBusyRetry(ctx, func() error {
+		var err error
+		body, contentType, err = c.getWorkspaceBytesOnce(ctx, pathForWorkspace)
+		return err
+	})
+	return body, contentType, err
+}
+
+func (c *workspaceCommandClient) getWorkspaceBytesOnce(ctx context.Context, pathForWorkspace func(string) string) ([]byte, string, error) {
 	body, contentType, err := c.client.getBytes(ctx, pathForWorkspace(c.workspaceID))
 	if err == nil || c.directToken || !isAPIAuthError(err) {
 		return body, contentType, err
@@ -6284,6 +8508,12 @@ func (c *workspaceCommandClient) getWorkspaceBytes(ctx context.Context, pathForW
 }
 
 func (c *workspaceCommandClient) getWorkspaceJSON(ctx context.Context, pathForWorkspace func(string) string, out any) error {
+	return c.withBusyRetry(ctx, func() error {
+		return c.getWorkspaceJSONOnce(ctx, pathForWorkspace, out)
+	})
+}
+
+func (c *workspaceCommandClient) getWorkspaceJSONOnce(ctx context.Context, pathForWorkspace func(string) string, out any) error {
 	err := c.client.getJSON(ctx, pathForWorkspace(c.workspaceID), out)
 	if err == nil || c.directToken || !isAPIAuthError(err) {
 		return err
@@ -6398,11 +8628,11 @@ func listenRunDuplicateKey(evt listenEvent) string {
 }
 
 func printListenUsage(w io.Writer) {
-	fmt.Fprintln(w, `relayfile listen streams live file events from a workspace and optionally
+	fmt.Fprintf(w, `%[1]s listen streams live file events from a workspace and optionally
 runs a command for each matching event.
 
 Usage:
-  relayfile listen [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD] [--format text|json]
+  %[1]s listen [WORKSPACE] [--provider PROVIDER] [--path GLOB] [--event TYPE] [--run CMD] [--format text|json]
 
 Flags:
   --provider PROVIDER  filter to a specific integration (linear, notion, hubspot, …)
@@ -6413,97 +8643,102 @@ Flags:
   --event TYPE         filter by event type: file.created, file.updated, file.deleted
                        (default: all types)
   --run CMD            shell command to execute per matching event.
-                       Use {{path}}, {{type}}, {{provider}}, {{revision}}, and
-                       {{event}} (full JSON) as placeholders.
+                       Use {{path}}, {{type}}, {{provider}}, {{revision}},
+                       {{event}} (full JSON), and {{event_file}} (path to a
+                       temp file holding the full JSON) as placeholders. The
+                       full event is also piped to the command's stdin. Prefer
+                       stdin or {{event_file}} over {{event}} for large events:
+                       a multi-MiB {{event}} can exceed the OS argument limit.
   --format text|json   output format when --run is not set (default: text)
 
 Examples:
 
   # Stream all events from the default workspace
-  relayfile listen
+  %[1]s listen
 
   # --- Linear ---
 
   # New issue filed anywhere in Linear
-  relayfile listen --provider linear --event file.created \
+  %[1]s listen --provider linear --event file.created \
     --run "claude --print 'New Linear issue at {{path}}. Suggest a priority and owner.'"
 
   # New issue filed, but only when it lands in the Triage state
-  relayfile listen --path "/linear/issues/by-state/triage/**" --event file.created \
+  %[1]s listen --path "/linear/issues/by-state/triage/**" --event file.created \
     --run "claude --print 'Untriaged issue at {{path}}. Assign priority, owner, and cycle.'"
 
   # Any In Progress issue updated (catch status changes, description edits, etc.)
-  relayfile listen --path "/linear/issues/by-state/in-progress/**" --event file.updated \
+  %[1]s listen --path "/linear/issues/by-state/in-progress/**" --event file.updated \
     --run "claude --print 'In-progress issue changed at {{path}}. Check for blockers.'"
 
   # --- GitHub ---
 
   # New PR opened on any repo in the org
-  relayfile listen --path "/github/repos/**/pulls/**" --event file.created \
+  %[1]s listen --path "/github/repos/**/pulls/**" --event file.created \
     --run "claude --print 'New PR at {{path}}. Write a one-paragraph review summary.'"
 
   # New PR labeled needs-review on a specific repo
-  relayfile listen --path "/github/repos/acme/api/pulls/by-label/needs-review/**" --event file.created \
+  %[1]s listen --path "/github/repos/acme/api/pulls/by-label/needs-review/**" --event file.created \
     --run "claude --print 'PR needs review at {{path}}. Summarise the diff and flag risks.'"
 
   # --- Notion ---
 
   # Any page edited across the whole workspace
-  relayfile listen --provider notion --event file.updated \
+  %[1]s listen --provider notion --event file.updated \
     --run "claude --print 'Notion page changed at {{path}}. Summarise the update.'"
 
   # Edits only inside a specific Notion database
-  relayfile listen --path "/notion/databases/roadmap/**" --event file.updated \
+  %[1]s listen --path "/notion/databases/roadmap/**" --event file.updated \
     --run "claude --print 'Roadmap item changed at {{path}}. Send a Slack digest.'"
 
   # --- Slack ---
 
   # New message in a specific channel
-  relayfile listen --path "/slack/channels/incidents/**" --event file.created \
+  %[1]s listen --path "/slack/channels/incidents/**" --event file.created \
     --run "claude --print 'New incident message at {{path}}. Draft a status-page update.'"
 
   # --- HubSpot ---
 
   # New contact created
-  relayfile listen --path "/hubspot/contacts/**" --event file.created \
+  %[1]s listen --path "/hubspot/contacts/**" --event file.created \
     --run "claude --print 'New HubSpot contact at {{path}}. Draft a personalised intro email.'"
 
   # Deal moved to a new stage
-  relayfile listen --path "/hubspot/deals/**" --event file.updated \
+  %[1]s listen --path "/hubspot/deals/**" --event file.updated \
     --run "claude --print 'Deal updated at {{path}}. Draft a follow-up for the new stage.'"
 
   # --- Asana ---
 
   # New task in a specific project
-  relayfile listen --path "/asana/projects/q3-launch/**" --event file.created \
+  %[1]s listen --path "/asana/projects/q3-launch/**" --event file.created \
     --run "claude --print 'New task in Q3 launch at {{path}}. Break it into subtasks.'"
 
   # --- Shortcut ---
 
   # New story under a specific epic
-  relayfile listen --path "/shortcut/stories/by-epic/payments/**" --event file.created \
+  %[1]s listen --path "/shortcut/stories/by-epic/payments/**" --event file.created \
     --run "claude --print 'New payments story at {{path}}. Suggest an implementation approach.'"
 
   # --- Granola / Fathom ---
 
   # New meeting notes → extract action items
-  relayfile listen --provider granola --event file.created \
+  %[1]s listen --provider granola --event file.created \
     --run "claude --print 'New meeting notes at {{path}}. Extract action items and owners.'"
 
   # New Fathom call recording → follow-up email
-  relayfile listen --provider fathom --event file.created \
+  %[1]s listen --provider fathom --event file.created \
     --run "claude --print 'New call at {{path}}. Write a follow-up email with key decisions.'"
 
   # --- Scripting ---
 
   # Print raw JSON events for piping
-  relayfile listen --provider linear --format json | jq '.path'
+  %[1]s listen --provider linear --format json | jq '.path'
 
 The workspace tree has alias views (by-state/, by-label/, by-epic/, by-name/, by-id/, …)
-for every provider. Run 'relayfile tree / --depth 3' to explore what's available.
+for every provider. Run '%[1]s tree / --depth 3' to explore what's available.
 
 Want this running headlessly for your whole team — turning issues into reviewed PRs automatically?
-See https://github.com/AgentWorkforce/factory`)
+See https://github.com/AgentWorkforce/factory
+`, programName())
 }
 
 // runDev is the zero-friction entry point for reactive local agents.
@@ -6529,15 +8764,15 @@ func runDev(args []string, stdin io.Reader, stdout io.Writer) error {
 			provider = "linear"
 		}
 		fmt.Fprintln(stdout, "Not connected to Agent Relay. Get started with:")
-		fmt.Fprintf(stdout, "\n  relayfile setup --provider %s\n\n", provider)
-		fmt.Fprintln(stdout, "Then re-run: relayfile dev "+strings.Join(args, " "))
+		fmt.Fprintf(stdout, "\n  %s setup --provider %s\n\n", programName(), provider)
+		fmt.Fprintf(stdout, "Then re-run: %s dev %s\n", programName(), strings.Join(args, " "))
 		return err
 	}
 
 	fmt.Fprintf(stdout, "Workspace: %s\n", commandClient.workspaceID)
 	if p := strings.TrimSpace(*providerPeek); p != "" {
 		fmt.Fprintf(stdout, "Provider filter: %s\n", p)
-		fmt.Fprintf(stdout, "Tip: run 'relayfile integration list' to see connected providers.\n")
+		fmt.Fprintf(stdout, "Tip: run '%s integration list' to see connected providers.\n", programName())
 	}
 	fmt.Fprintln(stdout)
 
@@ -6614,9 +8849,7 @@ func runListen(args []string, stdout io.Writer) error {
 	}
 
 	if *background && !*daemonized {
-		logFile := listenLogFile()
-		pidFile := listenPIDFile()
-		return spawnBackgroundListenProcess(args, pidFile, logFile)
+		return spawnBackgroundListenProcess(args, listenLogFile())
 	}
 	if *daemonized {
 		if err := rotateLogFile(listenLogFile()); err != nil {
@@ -6668,17 +8901,6 @@ func runListen(args []string, stdout io.Writer) error {
 	wsTransport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 	wsHTTPClient := &http.Client{Transport: wsTransport}
 
-	conn, _, err := websocket.Dial(rootCtx, base.String(), &websocket.DialOptions{
-		HTTPClient: wsHTTPClient,
-		HTTPHeader: http.Header{
-			"Authorization": []string{"Bearer " + commandClient.client.token},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("connect to event stream: %w", err)
-	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
-
 	typeFilter := strings.TrimSpace(*eventFlag)
 	runCmd := strings.TrimSpace(*runFlag)
 	format := strings.TrimSpace(*formatFlag)
@@ -6695,64 +8917,189 @@ func runListen(args []string, stdout io.Writer) error {
 		label += " (" + typeFilter + ")"
 	}
 	if !*daemonized {
-		fmt.Fprintf(stdout, "Listening on %s — Ctrl+C to stop\n", label)
+		fmt.Fprintf(stdout, "Listening on %s \u2014 Ctrl+C to stop\n", label)
 		if runCmd == "" && format == "text" {
 			fmt.Fprintln(stdout, "Tip: pass --run to execute a command per event.")
 			fmt.Fprintln(stdout, "     See 'relayfile help listen' for examples with Linear, Notion, HubSpot, and more.")
-			fmt.Fprintln(stdout, "     Add --background to detach; 'relayfile supervisor install --listen' to survive reboots.")
+			fmt.Fprintf(stdout, "     Add --background to detach; '%s supervisor install' to survive reboots.\n", programName())
 		}
 		fmt.Fprintln(stdout)
 	}
 
+	cfg := listenSessionConfig{
+		dialURL:    base.String(),
+		httpClient: wsHTTPClient,
+		token:      commandClient.client.token,
+		typeFilter: typeFilter,
+		pathFilter: pathFilter,
+		runCmd:     runCmd,
+		format:     format,
+		suppressor: runDuplicateSuppressor,
+		stdout:     stdout,
+	}
+
+	// Reconnect loop: a dropped websocket (server restart, idle timeout, or a
+	// transient network blip) must not terminate a long-running listener.
+	// Redial with capped exponential backoff until the context is cancelled
+	// (Ctrl+C / SIGTERM) or the server closes the stream cleanly. A dial
+	// failure on the very first attempt (bad auth/URL) surfaces immediately;
+	// once we have connected at least once, every failure is retried.
+	const (
+		baseBackoff = time.Second
+		maxBackoff  = 30 * time.Second
+	)
+	backoff := baseBackoff
+	everConnected := false
+	lastCursor := ""
+	for {
+		cfg.dialURL = listenDialURLWithCursor(cfg.dialURL, lastCursor)
+		result, err := runListenSession(rootCtx, cfg)
+		if result.cursor != "" {
+			lastCursor = result.cursor
+		}
+		if result.connected {
+			everConnected = true
+			backoff = baseBackoff
+		}
+		if err == nil {
+			return nil
+		}
+		if !everConnected && result.status != http.StatusTooManyRequests && result.status != http.StatusServiceUnavailable {
+			return fmt.Errorf("connect to event stream: %w", err)
+		}
+		delay := time.Duration(mathrand.Float64() * float64(backoff))
+		if result.retryAfter > delay {
+			delay = result.retryAfter
+		}
+		if !*daemonized {
+			fmt.Fprintf(os.Stderr, "listen: stream error (%v); reconnecting in %s\n", err, delay)
+		}
+		select {
+		case <-rootCtx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+func listenDialURLWithCursor(rawURL, cursor string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || strings.TrimSpace(cursor) == "" {
+		return rawURL
+	}
+	q := u.Query()
+	q.Del("from")
+	q.Set("cursor", strings.TrimSpace(cursor))
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// listenSessionConfig carries the per-session inputs for runListenSession so a
+// dropped connection can be re-established without recomputing filters.
+type listenSessionConfig struct {
+	dialURL    string
+	httpClient *http.Client
+	token      string
+	typeFilter string
+	pathFilter string
+	runCmd     string
+	format     string
+	suppressor *listenRunDuplicateSuppressor
+	stdout     io.Writer
+}
+
+// runListenSession dials the event stream once and pumps events until the
+// context is cancelled, the server closes cleanly, or a read error occurs. The
+// bool reports whether the websocket was successfully established, so the
+// caller can tell a first-attempt dial failure (fatal) from a mid-flight
+// disconnect (retryable).
+type listenSessionResult struct {
+	connected  bool
+	cursor     string
+	status     int
+	retryAfter time.Duration
+}
+
+func runListenSession(rootCtx context.Context, cfg listenSessionConfig) (listenSessionResult, error) {
+	conn, response, err := websocket.Dial(rootCtx, cfg.dialURL, &websocket.DialOptions{
+		HTTPClient: cfg.httpClient,
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + cfg.token},
+		},
+	})
+	if err != nil {
+		result := listenSessionResult{}
+		if response != nil {
+			result.status = response.StatusCode
+			result.retryAfter = parseRetryAfter(response.Header.Get("Retry-After"))
+		}
+		return result, err
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// The websocket library defaults to a 32 KiB read limit; a single large
+	// event (e.g. an issue with a long description/history) exceeds it and
+	// terminates the read with "read limited at 32769 bytes". Match the
+	// generous limit the mount consumers use so listen survives large events.
+	conn.SetReadLimit(8 << 20) // 8 MiB
+
+	stdout := cfg.stdout
+	lastCursor := ""
 	for {
 		var raw json.RawMessage
 		if err := wsjson.Read(rootCtx, conn, &raw); err != nil {
-			if websocket.CloseStatus(err) == websocket.StatusNormalClosure ||
-				websocket.CloseStatus(err) == websocket.StatusGoingAway ||
-				errors.Is(err, context.Canceled) {
-				return nil
+			// Only a local stop request (Ctrl+C / SIGTERM cancels rootCtx)
+			// ends the listener. A server-initiated close — including
+			// NormalClosure / GoingAway sent on deploys, restarts, or proxy
+			// idle-timeouts — is NOT a request to stop watching, so surface it
+			// as an error and let the caller reconnect. Returning nil there
+			// would exit 0 and a `Restart=on-failure` supervisor unit would
+			// not bring the listener back.
+			if errors.Is(err, context.Canceled) || rootCtx.Err() != nil {
+				return listenSessionResult{connected: true, cursor: lastCursor}, nil
 			}
-			return fmt.Errorf("event stream error: %w", err)
+			return listenSessionResult{connected: true, cursor: lastCursor}, fmt.Errorf("event stream error: %w", err)
 		}
 
 		var evt listenEvent
 		if err := json.Unmarshal(raw, &evt); err != nil || evt.Type == "" || evt.Type == "pong" {
 			continue
 		}
-		if typeFilter != "" && evt.Type != typeFilter {
+		if cursor := strings.TrimSpace(evt.EventID); cursor != "" {
+			lastCursor = cursor
+		}
+		if cfg.typeFilter != "" && evt.Type != cfg.typeFilter {
 			continue
 		}
-		if pathFilter != "" && !matchListenPath(pathFilter, evt.Path) {
+		if cfg.pathFilter != "" && !matchListenPath(cfg.pathFilter, evt.Path) {
 			continue
 		}
 
-		if runCmd != "" {
-			if runDuplicateSuppressor.shouldSuppress(evt, time.Now()) {
+		if cfg.runCmd != "" {
+			if cfg.suppressor.shouldSuppress(evt, time.Now()) {
 				continue
 			}
-			expanded := listenExpandTemplate(runCmd, evt, raw)
-			cmd := exec.CommandContext(rootCtx, "sh", "-c", expanded)
-			cmd.Stdout = stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil && !errors.Is(err, context.Canceled) {
-				fmt.Fprintf(os.Stderr, "run error for %s: %v\n", evt.Path, err)
-			}
+			runListenCommand(rootCtx, cfg.runCmd, evt, raw, stdout)
 			continue
 		}
 
-		if format == "json" {
+		if cfg.format == "json" {
 			fmt.Fprintf(stdout, "%s\n", string(raw))
 			continue
 		}
 
-		// Default text output.
 		ts := strings.TrimSpace(evt.Timestamp)
 		if ts == "" {
 			ts = time.Now().UTC().Format(time.RFC3339)
 		}
 		provider := strings.TrimSpace(evt.Provider)
 		if provider == "" {
-			// Infer provider from the leading path segment.
 			seg := strings.TrimPrefix(evt.Path, "/")
 			if i := strings.IndexByte(seg, '/'); i > 0 {
 				provider = seg[:i]
@@ -6766,23 +9113,22 @@ func runListen(args []string, stdout io.Writer) error {
 	}
 }
 
-func listenPIDFile() string {
-	return filepath.Join(configDir(), "listen.pid")
-}
-
 func listenLogFile() string {
 	return filepath.Join(configDir(), "listen.log")
 }
 
-func spawnBackgroundListenProcess(originalArgs []string, pidFile, logFile string) error {
-	if err := rotateLogFile(logFile); err != nil {
-		return err
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	filtered := make([]string, 0, len(originalArgs))
+// backgroundListenChildArgs builds the argv `listen --background` re-invokes
+// itself with: the caller's own flags minus `--background`, plus the internal
+// `--daemonized` marker.
+//
+// Every flag here must be one `runListen` registers. Its flagset is
+// ContinueOnError with output discarded, so an unrecognised flag makes the
+// child exit immediately with nothing on a terminal, while the parent has
+// already printed "Listen started in background". `--pid-file` was passed for
+// exactly that reason and broke every background listen; nothing read the
+// listen pid file, so it was dropped rather than registered.
+func backgroundListenChildArgs(originalArgs []string) []string {
+	filtered := make([]string, 0, len(originalArgs)+1)
 	for _, arg := range originalArgs {
 		if arg == "--background" || arg == "-background" ||
 			strings.HasPrefix(arg, "--background=") || strings.HasPrefix(arg, "-background=") {
@@ -6790,8 +9136,18 @@ func spawnBackgroundListenProcess(originalArgs []string, pidFile, logFile string
 		}
 		filtered = append(filtered, arg)
 	}
-	childArgs := append([]string{"listen"}, filtered...)
-	childArgs = append(childArgs, "--daemonized", "--pid-file", pidFile)
+	return append(filtered, "--daemonized")
+}
+
+func spawnBackgroundListenProcess(originalArgs []string, logFile string) error {
+	if err := rotateLogFile(logFile); err != nil {
+		return err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	childArgs := append([]string{"listen"}, backgroundListenChildArgs(originalArgs)...)
 	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -6813,42 +9169,108 @@ func spawnBackgroundListenProcess(originalArgs []string, pidFile, logFile string
 	return nil
 }
 
-func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage) string {
+func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eventFile string) string {
 	return strings.NewReplacer(
 		"{{path}}", evt.Path,
 		"{{type}}", evt.Type,
 		"{{provider}}", evt.Provider,
 		"{{revision}}", evt.Revision,
+		"{{event_file}}", eventFile,
 		"{{event}}", string(raw),
 	).Replace(tmpl)
 }
 
+// maxRunListenCommandBytes caps the size of the expanded `--run` command
+// string. A single argv entry is limited by the OS (Linux MAX_ARG_STRLEN is
+// 128 KiB); inlining a multi-MiB event via {{event}} would otherwise make the
+// `sh -c` exec fail with E2BIG. Well under that limit, with headroom.
+const maxRunListenCommandBytes = 100 * 1024
+
+// runListenCommand executes the user's --run handler for one event. The full
+// raw event is always available on the handler's stdin and, for larger events,
+// via a temp file referenced by {{event_file}} — either channel avoids the
+// argument-size limit that inlining {{event}} into `sh -c` would hit. If the
+// expanded command is still too large to exec safely (a big {{event}}), it is
+// skipped with an actionable message rather than failing with a cryptic E2BIG.
+func runListenCommand(rootCtx context.Context, runCmd string, evt listenEvent, raw json.RawMessage, stdout io.Writer) {
+	// Materialize the raw event so {{event_file}} and stdin can carry it
+	// regardless of size. This function runs once per event, so a deferred
+	// remove is scoped correctly. The temp file is removed whether or not the
+	// write succeeds, and a materialization failure is surfaced rather than
+	// silently leaving {{event_file}} empty.
+	eventFile := ""
+	if f, err := os.CreateTemp("", "relayfile-event-*.json"); err != nil {
+		fmt.Fprintf(os.Stderr, "run for %s: could not create event file: %v\n", evt.Path, err)
+	} else {
+		name := f.Name()
+		defer func() { _ = os.Remove(name) }()
+		_, werr := f.Write(raw)
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			if werr == nil {
+				werr = cerr
+			}
+			fmt.Fprintf(os.Stderr, "run for %s: could not write event file: %v\n", evt.Path, werr)
+		} else {
+			eventFile = name
+		}
+	}
+
+	// If the handler references {{event_file}} but materialization failed,
+	// skip rather than run a command with an empty path. The event is still
+	// available on stdin for handlers that read it there.
+	if eventFile == "" && strings.Contains(runCmd, "{{event_file}}") {
+		fmt.Fprintf(os.Stderr, "run skipped for %s: {{event_file}} requested but the event file could not be created; read the event from stdin instead.\n", evt.Path)
+		return
+	}
+
+	expanded := listenExpandTemplate(runCmd, evt, raw, eventFile)
+	if len(expanded) > maxRunListenCommandBytes {
+		fmt.Fprintf(os.Stderr,
+			"run skipped for %s: expanded --run command is %d bytes (limit %d) — the event is too large to inline via {{event}}. Read it from the handler's stdin, or reference {{event_file}} instead.\n",
+			evt.Path, len(expanded), maxRunListenCommandBytes)
+		return
+	}
+
+	cmd := exec.CommandContext(rootCtx, "sh", "-c", expanded)
+	cmd.Stdin = bytes.NewReader(raw)
+	cmd.Stdout = stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "run error for %s: %v\n", evt.Path, err)
+	}
+}
+
 func printSupervisorUsage(w io.Writer) {
-	fmt.Fprintln(w, `relayfile supervisor manages the listen daemon as a system service.
+	fmt.Fprintf(w, `%[1]s supervisor manages the listen daemon as a system service.
 
 On Linux  it writes a systemd user unit (~/.config/systemd/user/relayfile-listen.service).
 On macOS  it writes a launchd agent  (~/Library/LaunchAgents/com.relayfile.listen.plist).
 
 Usage:
-  relayfile supervisor install [LISTEN_FLAGS...]   install and start the service
-  relayfile supervisor uninstall                   stop, disable, and remove the service
-  relayfile supervisor status                      show service status
+  %[1]s supervisor install [LISTEN_FILTERS...] install and start the service
+  %[1]s supervisor uninstall                   stop, disable, and remove the service
+  %[1]s supervisor status                      show service status
 
 Examples:
 
   # Install: react to every new Linear triage issue
-  relayfile supervisor install \
+  %[1]s supervisor install \
     --path "/linear/issues/by-state/triage/**" --event file.created \
     --run "claude --print 'New triage issue at {{path}}. Assign it.'"
 
   # Install: all Linear events, background agent
-  relayfile supervisor install --provider linear --run "my-agent --event '{{event}}'"
+  %[1]s supervisor install --provider linear --run "my-agent --event '{{event}}'"
 
-  relayfile supervisor status
-  relayfile supervisor uninstall
+  %[1]s supervisor status
+  %[1]s supervisor uninstall
 
-All flags accepted by 'relayfile listen' are accepted here and are embedded
-verbatim into the unit file. The service restarts automatically on failure.`)
+The filters accepted by '%[1]s listen' — --server, --token, --provider,
+--path, --event, --run, --format — are accepted here and embedded verbatim
+into the unit file. Its process-model flags (--background, --daemonized) are
+not: the service is what keeps the listener running, so a unit that detached
+would exit on every start. The service restarts automatically on failure.
+`, programName())
 }
 
 const (
@@ -6892,7 +9314,39 @@ func runSupervisor(args []string, stdout io.Writer) error {
 	}
 }
 
+// rejectSupervisorProcessModelFlags refuses the `listen` flags that choose a
+// process model. supervisorInstall copies its argv verbatim into the unit's
+// ExecStart, and the supervisor is already the thing that keeps the listener
+// running: a unit that detaches exits on every start (see
+// listenProcessModelOptions). The command table no longer advertises these, so
+// a host parser built from the emitted spec rejects them first; this catches
+// the same argv arriving straight at the binary.
+func rejectSupervisorProcessModelFlags(listenArgs []string) error {
+	for _, arg := range listenArgs {
+		for _, name := range listenProcessModelFlagNames() {
+			if !argNamesFlag(arg, name) {
+				continue
+			}
+			return fmt.Errorf(
+				"supervisor install cannot embed --%s: it controls how `relayfile listen` runs, and the service already keeps the listener running; install the filters only and use 'relayfile supervisor status' to check on it",
+				name,
+			)
+		}
+	}
+	return nil
+}
+
+// argNamesFlag reports whether a single argv entry sets the named flag, in any
+// of the spellings Go's flag package accepts.
+func argNamesFlag(arg, name string) bool {
+	return arg == "--"+name || arg == "-"+name ||
+		strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=")
+}
+
 func supervisorInstall(listenArgs []string, stdout io.Writer) error {
+	if err := rejectSupervisorProcessModelFlags(listenArgs); err != nil {
+		return err
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate relayfile binary: %w", err)
@@ -7109,7 +9563,7 @@ func plistEscapeXML(s string) string {
 	return s
 }
 
-func runTree(args []string, stdout io.Writer) error {
+func runTree(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("tree", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	server := fs.String("server", "", "relayfile server URL override")
@@ -7117,17 +9571,19 @@ func runTree(args []string, stdout io.Writer) error {
 	pathFlag := fs.String("path", "/", "remote path to list")
 	depth := fs.Int("depth", 1, "tree depth")
 	jsonOutput := fs.Bool("json", false, "print the raw JSON response")
+	noRetry := fs.Bool("no-retry", false, "fail immediately on 429/503 instead of retrying")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"server": true,
-		"token":  true,
-		"path":   true,
-		"depth":  true,
-		"json":   false,
+		"server":   true,
+		"token":    true,
+		"path":     true,
+		"depth":    true,
+		"json":     false,
+		"no-retry": false,
 	})); err != nil {
 		return err
 	}
 	if fs.NArg() > 2 {
-		return errors.New("usage: relayfile tree [WORKSPACE] [PATH] [--depth N]")
+		return fmt.Errorf("usage: %s tree [WORKSPACE] [PATH] [--depth N] [--json] [--no-retry]", programName())
 	}
 
 	remotePath := strings.TrimSpace(*pathFlag)
@@ -7149,6 +9605,8 @@ func runTree(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	commandClient.retryBusy = !*noRetry
+	commandClient.retryNotices = stderr
 	if remotePath == "" {
 		remotePath = "/"
 	}
@@ -7259,23 +9717,25 @@ func knownRemoteRootSegment(segment string) bool {
 	}
 }
 
-func runRead(args []string, stdout io.Writer) error {
+func runRead(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	server := fs.String("server", "", "relayfile server URL override")
 	token := fs.String("token", "", "relayfile token override")
 	output := fs.String("output", "-", "output file path or - for stdout")
 	jsonOutput := fs.Bool("json", false, "print the raw JSON response")
+	noRetry := fs.Bool("no-retry", false, "fail immediately on 429/503 instead of retrying")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"server": true,
-		"token":  true,
-		"output": true,
-		"json":   false,
+		"server":   true,
+		"token":    true,
+		"output":   true,
+		"json":     false,
+		"no-retry": false,
 	})); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: relayfile read [WORKSPACE] PATH")
+		return fmt.Errorf("usage: %s read [WORKSPACE] PATH [--output FILE] [--json] [--no-retry]", programName())
 	}
 
 	var workspaceValue string
@@ -7290,6 +9750,8 @@ func runRead(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	commandClient.retryBusy = !*noRetry
+	commandClient.retryNotices = stderr
 	if remotePath == "" {
 		return errors.New("path is required")
 	}
@@ -7344,7 +9806,7 @@ func runSeed(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 2 {
-		return errors.New("usage: relayfile seed [WORKSPACE] [DIR]")
+		return fmt.Errorf("usage: %s seed [WORKSPACE] [DIR]", programName())
 	}
 
 	creds, err := loadCredentials()
@@ -7419,7 +9881,7 @@ func runExport(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile export [WORKSPACE] --format FORMAT [--output FILE]")
+		return fmt.Errorf("usage: %s export [WORKSPACE] --format FORMAT [--output FILE]", programName())
 	}
 
 	workspaceValue := ""
@@ -7450,21 +9912,23 @@ func runExport(args []string, stdout io.Writer) error {
 	return os.WriteFile(*output, body, 0o644)
 }
 
-func runStatus(args []string, stdout io.Writer) error {
+func runStatus(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	server := fs.String("server", "", "relayfile server URL override")
 	token := fs.String("token", "", "relayfile token override")
 	jsonOutput := fs.Bool("json", false, "emit JSON")
+	noRetry := fs.Bool("no-retry", false, "fail immediately on 429/503 instead of retrying")
 	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"server": true,
-		"token":  true,
-		"json":   false,
+		"server":   true,
+		"token":    true,
+		"json":     false,
+		"no-retry": false,
 	})); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile status [WORKSPACE] [--json]")
+		return fmt.Errorf("usage: %s status [WORKSPACE] [--json] [--no-retry]", programName())
 	}
 
 	workspaceValue := ""
@@ -7475,6 +9939,8 @@ func runStatus(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	commandClient.retryBusy = !*noRetry
+	commandClient.retryNotices = stderr
 	var status syncStatusResponse
 	err = commandClient.getWorkspaceJSON(context.Background(), func(workspaceID string) string {
 		return fmt.Sprintf("/v1/workspaces/%s/sync/status", url.PathEscape(workspaceID))
@@ -7488,7 +9954,8 @@ func runStatus(args []string, stdout io.Writer) error {
 	var ingress *syncIngressStatusResponse
 	if statusNeedsIngressDiagnostics(status) {
 		var ingressStatus syncIngressStatusResponse
-		if err := commandClient.getWorkspaceJSON(context.Background(), func(workspaceID string) string {
+		// Best-effort diagnostics: a busy workspace should not delay status.
+		if err := commandClient.getWorkspaceJSONOnce(context.Background(), func(workspaceID string) string {
 			return fmt.Sprintf("/v1/workspaces/%s/sync/ingress", url.PathEscape(workspaceID))
 		}, &ingressStatus); err == nil {
 			ingress = &ingressStatus
@@ -7509,6 +9976,9 @@ func runStatus(args []string, stdout io.Writer) error {
 		workspaceLabel = fmt.Sprintf("%s (%s)", workspaceID, record.Name)
 	}
 	fmt.Fprintf(stdout, "workspace %s   mode: %s   lag: %s\n", workspaceLabel, snapshot.Mode, formatLag(maxLagSeconds(status.Providers)))
+	if mountStatus := operatorMountStatus(snapshot.Status); mountStatus != "" {
+		fmt.Fprintf(stdout, "mount: %s\n", mountStatus)
+	}
 	if authLine := statusAuthLine(record.LocalDir, time.Now().UTC()); authLine != "" {
 		fmt.Fprintln(stdout, authLine)
 	}
@@ -7517,9 +9987,12 @@ func runStatus(args []string, stdout io.Writer) error {
 		if hasNonEmptyString(provider.WatermarkTs) {
 			lastEvent = humanizeRecentTime(strings.TrimSpace(*provider.WatermarkTs))
 		}
-		line := fmt.Sprintf("  %-12s %-8s lag %s", provider.Provider, provider.Status, formatLag(provider.LagSeconds))
+		eventStatus, eventIdleSeconds := providerEventLiveness(provider, time.Now().UTC(), eventSilenceThreshold())
+		line := fmt.Sprintf("  %-12s %-8s queue lag %s", provider.Provider, provider.Status, formatLag(provider.LagSeconds))
 		if lastEvent != "-" {
-			line += "   last event " + lastEvent
+			line += "   event " + eventStatus + "; last event " + lastEvent
+		} else {
+			line += "   event " + eventStatus
 		}
 		if provider.LastError != nil && strings.TrimSpace(*provider.LastError) != "" {
 			line += "   last error: " + strings.TrimSpace(*provider.LastError)
@@ -7535,28 +10008,64 @@ func runStatus(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "    %s webhook unhealthy — falling back to periodic sync (lag %s)\n",
 				provider.Provider, formatLag(provider.LagSeconds))
 		}
+		switch eventStatus {
+		case "silent":
+			fmt.Fprintf(stdout, "    %s event feed silent for %s — queue lag %s only means no queued work\n",
+				provider.Provider, formatLag(int(eventIdleSeconds)), formatLag(provider.LagSeconds))
+		case "unverified":
+			fmt.Fprintf(stdout, "    %s event feed liveness unverified — no valid provider event watermark has been recorded\n", provider.Provider)
+		}
 	}
 	if record.LocalDir != "" {
 		fmt.Fprintf(stdout, "\nlocal mirror: %s\n", record.LocalDir)
 		fmt.Fprintln(stdout, daemonStatusLine(record))
 	}
 	if snapshot.Bootstrap != nil {
-		// Initial mirror in progress: show progress instead of a
-		// misleading generic stall.
-		line := fmt.Sprintf("\nbootstrapping: %d", snapshot.Bootstrap.FilesSynced)
-		if snapshot.Bootstrap.FilesTotal > 0 {
-			line += fmt.Sprintf("/%d", snapshot.Bootstrap.FilesTotal)
+		phase := strings.ToLower(strings.TrimSpace(snapshot.Bootstrap.Phase))
+		prefix := "bootstrapping"
+		if phase == "stalled" {
+			prefix = "bootstrap stalled"
 		}
-		line += " files"
+		line := "\n" + prefix + ": " + formatBootstrapFileProgress(snapshot.Bootstrap)
 		if started := strings.TrimSpace(snapshot.Bootstrap.StartedAt); started != "" {
 			line += " (started " + humanizeRecentTime(started) + ")"
 		}
 		fmt.Fprintln(stdout, line)
+		if snapshot.Bootstrap.DirectoriesPending > 0 {
+			fmt.Fprintf(stdout, "  directories pending: %d\n", snapshot.Bootstrap.DirectoriesPending)
+		}
+		if currentPath := strings.TrimSpace(snapshot.Bootstrap.CurrentPath); currentPath != "" {
+			fmt.Fprintf(stdout, "  current path: %s (page offset %d)\n", currentPath, snapshot.Bootstrap.PageOffset)
+		}
+		if phase == "stalled" {
+			reason := firstNonBlank(snapshot.Bootstrap.Reason, persistedStallReason)
+			if reason != "" {
+				fmt.Fprintf(stdout, "  reason: %s\n", reason)
+			}
+		}
 	} else if persistedStallReason != "" {
 		fmt.Fprintf(stdout, "\nstall: %s\n", persistedStallReason)
 	}
 	fmt.Fprintf(stdout, "\npending writebacks: %d    conflicts: %d    denied: %d\n", snapshot.PendingWriteback, snapshot.PendingConflicts, snapshot.DeniedPaths)
 	return nil
+}
+
+func operatorMountStatus(status string) string {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "ready" {
+		return "healthy"
+	}
+	return status
+}
+
+func formatBootstrapFileProgress(bootstrap *syncStateBootstrap) string {
+	if bootstrap == nil {
+		return "0 files synced"
+	}
+	if bootstrap.FilesTotal > 0 {
+		return fmt.Sprintf("%d/%d files", bootstrap.FilesSynced, bootstrap.FilesTotal)
+	}
+	return fmt.Sprintf("%d files synced (authoritative total unavailable)", bootstrap.FilesSynced)
 }
 
 func readPersistedStallReason(localDir string) string {
@@ -7590,7 +10099,13 @@ func daemonCredentialFreshnessAuthLine(localDir string) string {
 	if !ok {
 		return ""
 	}
-	latest, ok := latestCredentialModTime(credentialsPath(), agentRelayCloudAuthPath())
+	credentialPaths := []string{credentialsPath()}
+	// A machine with no resolvable home has no canonical session to compare
+	// against; the freshness hint is advisory, so drop it rather than fail.
+	if agentRelayAuth, err := agentRelayCloudAuthPath(); err == nil {
+		credentialPaths = append(credentialPaths, agentRelayAuth)
+	}
+	latest, ok := latestCredentialModTime(credentialPaths...)
 	if ok && latest.After(startedAt) {
 		return "auth: daemon predates last login - restart the daemon"
 	}
@@ -7643,7 +10158,7 @@ func runStop(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile stop [WORKSPACE]")
+		return fmt.Errorf("usage: %s stop [WORKSPACE]", programName())
 	}
 	record, err := resolveWorkspaceRecord(firstArg(fs))
 	if err != nil {
@@ -7671,13 +10186,13 @@ func runRestart(args []string, stdout io.Writer) error {
 		"foreground": false,
 	})); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stdout, "usage: relayfile restart [WORKSPACE] [--foreground]")
+			fmt.Fprintf(stdout, "usage: %s restart [WORKSPACE] [--foreground]\n", programName())
 			return nil
 		}
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile restart [WORKSPACE] [--foreground]")
+		return fmt.Errorf("usage: %s restart [WORKSPACE] [--foreground]", programName())
 	}
 
 	record, err := resolveWorkspaceRecord(firstArg(fs))
@@ -7772,7 +10287,7 @@ func runLogs(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile logs [WORKSPACE] [--lines N]")
+		return fmt.Errorf("usage: %s logs [WORKSPACE] [--lines N]", programName())
 	}
 	record, err := resolveWorkspaceRecord(firstArg(fs))
 	if err != nil {
@@ -7790,72 +10305,6 @@ func runLogs(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, line)
 	}
 	return nil
-}
-
-func runObserver(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("observer", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	server := fs.String("server", "", "relayfile server URL override")
-	token := fs.String("token", "", "relayfile token override")
-	observerURL := fs.String("url", envOrDefault("RELAYFILE_OBSERVER_URL", defaultObserverURL), "observer URL")
-	noOpen := fs.Bool("no-open", false, "print the observer URL without opening a browser")
-	if err := fs.Parse(normalizeFlagArgs(args, map[string]bool{
-		"server":  true,
-		"token":   true,
-		"url":     true,
-		"no-open": false,
-	})); err != nil {
-		return err
-	}
-	if fs.NArg() > 1 {
-		return errors.New("usage: relayfile observer [WORKSPACE] [--no-open]")
-	}
-
-	workspaceValue := ""
-	if fs.NArg() == 1 {
-		workspaceValue = strings.TrimSpace(fs.Arg(0))
-	}
-	commandClient, err := prepareWorkspaceCommandClient(workspaceValue, *server, *token, defaultInspectScopes)
-	if err != nil {
-		return err
-	}
-	launchURL, err := buildObserverURL(*observerURL, commandClient.client.baseURL, commandClient.client.token, commandClient.workspaceID)
-	if err != nil {
-		return err
-	}
-	if _, err := upsertWorkspaceDetails(commandClient.record); err != nil {
-		return err
-	}
-	if *noOpen {
-		fmt.Fprintln(stdout, launchURL)
-		return nil
-	}
-	fmt.Fprintf(stdout, "Opening observer for workspace %s\n", commandClient.workspaceID)
-	if err := openBrowser(launchURL); err != nil {
-		return fmt.Errorf("open observer: %w (rerun with --no-open to print the URL)", err)
-	}
-	return nil
-}
-
-func buildObserverURL(observerURL, server, token, workspaceID string) (string, error) {
-	observerURL = strings.TrimSpace(observerURL)
-	if observerURL == "" {
-		observerURL = defaultObserverURL
-	}
-	parsed, err := url.Parse(observerURL)
-	if err != nil {
-		return "", err
-	}
-	if parsed.Scheme == "" || parsed.Host == "" {
-		return "", fmt.Errorf("observer URL must be absolute: %s", observerURL)
-	}
-	fragment := url.Values{}
-	fragment.Set("baseUrl", strings.TrimRight(strings.TrimSpace(server), "/"))
-	fragment.Set("token", strings.TrimSpace(token))
-	fragment.Set("workspaceId", strings.TrimSpace(workspaceID))
-	parsed.Fragment = ""
-	parsed.RawFragment = ""
-	return parsed.String() + "#" + fragment.Encode(), nil
 }
 
 func openBrowser(targetURL string) error {
@@ -7977,6 +10426,12 @@ func (c *apiClient) doWithHeaders(ctx context.Context, method, path string, body
 	}
 	if len(payload) > 0 {
 		_ = json.Unmarshal(payload, &errPayload)
+	}
+	if errPayload.Code == "" {
+		switch errPayload.Error {
+		case "unknown_provider", "already_connected", "upstream_unavailable":
+			errPayload.Code = errPayload.Error
+		}
 	}
 	if errPayload.Message == "" {
 		errPayload.Message = errPayload.Error
@@ -9006,7 +11461,20 @@ func scopeAllows(grant, requested string) bool {
 }
 
 func refreshDelegatedCredentials(path string, bundle delegatedauth.Bundle, force bool) (delegatedauth.Bundle, error) {
+	return refreshDelegatedCredentialsWithCovering(path, bundle, force, nil)
+}
+
+func refreshDelegatedCredentialsWithCovering(path string, bundle delegatedauth.Bundle, force bool, covering *coveringCredentialBinding) (delegatedauth.Bundle, error) {
 	resolvedPath := resolveDelegatedCredentialsPath(path)
+	if covering != nil {
+		usable, err := covering.usable(bundle)
+		if err != nil {
+			return bundle, err
+		}
+		if !usable {
+			return bundle, errors.New("covering credential grant is no longer usable")
+		}
+	}
 	if !force && !relayfileTokenNeedsRefresh(bundle.BearerToken()) {
 		return bundle, nil
 	}
@@ -9019,6 +11487,17 @@ func refreshDelegatedCredentials(path string, bundle delegatedauth.Bundle, force
 		} else if !errors.Is(loadErr, os.ErrNotExist) {
 			return loadErr
 		}
+		var refreshClient *http.Client
+		if covering != nil {
+			usable, validationErr := covering.usable(bundle)
+			if validationErr != nil {
+				return validationErr
+			}
+			if !usable {
+				return errors.New("covering credential grant is no longer usable")
+			}
+			refreshClient = coveringCredentialRefreshClient()
+		}
 		latestToken := strings.TrimSpace(bundle.BearerToken())
 		if latestToken != "" && latestToken != attemptedToken && !relayfileTokenNeedsRefresh(latestToken) {
 			renewed = bundle
@@ -9028,17 +11507,18 @@ func refreshDelegatedCredentials(path string, bundle delegatedauth.Bundle, force
 			renewed = bundle
 			return nil
 		}
-		refreshed, changed, err := delegatedauth.RenewFile(context.Background(), nil, resolvedPath, delegatedauth.DefaultRefreshTimeout)
+
+		refreshed, changed, err := delegatedauth.RenewFile(context.Background(), refreshClient, resolvedPath, delegatedauth.DefaultRefreshTimeout)
 		if err != nil {
-			reminted, remintErr := remintDelegatedCredentialsFromCloud(resolvedPath, bundle)
+			reminted, remintErr := remintDelegatedCredentialsFromCloudWithCovering(resolvedPath, bundle, covering)
 			if remintErr == nil {
 				renewed = reminted
 				return nil
 			}
 			if errors.Is(err, delegatedauth.ErrRefreshRejected) {
-				return fmt.Errorf("%w; cloud re-mint fallback failed: %v", ErrDelegatedRelayfileCredentialsExpired, remintErr)
+				return fmt.Errorf("%w; cloud re-mint fallback failed: %w", ErrDelegatedRelayfileCredentialsExpired, remintErr)
 			}
-			return fmt.Errorf("%w; cloud re-mint fallback failed: %v", err, remintErr)
+			return fmt.Errorf("%w; cloud re-mint fallback failed: %w", err, remintErr)
 		}
 		if !changed {
 			renewed = bundle
@@ -9074,7 +11554,16 @@ func withDelegatedCredentialsLock(path string, fn func() error) error {
 }
 
 func remintDelegatedCredentialsFromCloud(path string, bundle delegatedauth.Bundle) (delegatedauth.Bundle, error) {
-	workspaceID := cloudWorkspaceIDForDelegatedBundle(bundle)
+	return remintDelegatedCredentialsFromCloudWithCovering(path, bundle, nil)
+}
+
+func remintDelegatedCredentialsFromCloudWithCovering(path string, bundle delegatedauth.Bundle, covering *coveringCredentialBinding) (delegatedauth.Bundle, error) {
+	var workspaceID string
+	if covering != nil {
+		workspaceID = strings.TrimSpace(covering.record.ID)
+	} else {
+		workspaceID = cloudWorkspaceIDForDelegatedBundle(bundle)
+	}
 	if workspaceID == "" {
 		return delegatedauth.Bundle{}, errors.New("delegated relayfile credentials missing workspace id")
 	}
@@ -9087,6 +11576,16 @@ func remintDelegatedCredentialsFromCloud(path string, bundle delegatedauth.Bundl
 	if err != nil {
 		return delegatedauth.Bundle{}, err
 	}
+	if covering != nil {
+		usable, err := covering.usable(renewed)
+		if err != nil {
+			return delegatedauth.Bundle{}, err
+		}
+		if !usable {
+			return delegatedauth.Bundle{}, errors.New("re-minted covering credentials do not cover the request")
+		}
+	}
+
 	if err := delegatedauth.SaveAtomic(path, renewed); err != nil {
 		return delegatedauth.Bundle{}, fmt.Errorf("persist re-minted delegated relayfile credentials: %w", err)
 	}
@@ -9126,14 +11625,6 @@ func delegatedBundleMintScopes(bundle delegatedauth.Bundle) []string {
 		return append([]string(nil), bundle.RelayfileScopes...)
 	}
 	return append([]string(nil), defaultJoinScopes...)
-}
-
-func agentRelayCloudAuthPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(".agentworkforce", "relay", "cloud-auth.json")
-	}
-	return filepath.Join(home, ".agentworkforce", "relay", "cloud-auth.json")
 }
 
 func workspacesPath() string {
@@ -9236,7 +11727,7 @@ func loadCredentials() (credentials, error) {
 	payload, err := os.ReadFile(credentialsPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return creds, fmt.Errorf("credentials not found at %s; run relayfile login --api-key for self-hosted credentials or pass --token", credentialsPath())
+			return creds, fmt.Errorf("credentials not found at %s; run %s login --api-key for self-hosted credentials or pass --token", credentialsPath(), programName())
 		}
 		return creds, err
 	}
@@ -9450,6 +11941,13 @@ func upsertWorkspaceDetails(record workspaceRecord) (workspaceRecord, error) {
 	record.CloudAPIURL = strings.TrimRight(strings.TrimSpace(record.CloudAPIURL), "/")
 	record.AgentName = strings.TrimSpace(record.AgentName)
 	record.Timezone = strings.TrimSpace(record.Timezone)
+	if len(record.RemotePaths) > 0 {
+		record.RemotePaths = mountscope.NormalizePaths(record.RemotePaths, "/")
+	}
+	record.LocalLayout = strings.TrimSpace(record.LocalLayout)
+	record.MountStateFile = strings.TrimSpace(record.MountStateFile)
+	record.MountStateDir = strings.TrimSpace(record.MountStateDir)
+	record.MountKind = strings.TrimSpace(record.MountKind)
 	if len(record.Scopes) == 0 {
 		record.Scopes = append([]string(nil), defaultJoinScopes...)
 	}
@@ -9458,18 +11956,35 @@ func upsertWorkspaceDetails(record workspaceRecord) (workspaceRecord, error) {
 	if err != nil {
 		return workspaceRecord{}, err
 	}
-	for i := range catalog.Workspaces {
-		current := catalog.Workspaces[i]
-		if current.Name == record.Name || (record.ID != "" && current.ID == record.ID) {
-			if record.CreatedAt == "" {
-				record.CreatedAt = current.CreatedAt
-			}
-			catalog.Workspaces[i] = mergeWorkspaceRecords(current, record)
-			if err := saveWorkspaceCatalog(catalog); err != nil {
-				return workspaceRecord{}, err
-			}
-			return catalog.Workspaces[i], nil
+	matchIndex := -1
+	for i, current := range catalog.Workspaces {
+		if (record.ID != "" && (current.ID == record.ID || current.RelayWorkspaceID == record.ID)) ||
+			(record.RelayWorkspaceID != "" && (current.ID == record.RelayWorkspaceID || current.RelayWorkspaceID == record.RelayWorkspaceID)) {
+			matchIndex = i
+			break
 		}
+	}
+	// A Cloud-sourced record has verified identity and must never replace a
+	// same-name self-hosted or stale hosted row. Non-Cloud callers retain the
+	// legacy name-based update behavior.
+	if matchIndex == -1 && record.CloudAPIURL == "" {
+		for i, current := range catalog.Workspaces {
+			if current.Name == record.Name {
+				matchIndex = i
+				break
+			}
+		}
+	}
+	if matchIndex >= 0 {
+		current := catalog.Workspaces[matchIndex]
+		if record.CreatedAt == "" {
+			record.CreatedAt = current.CreatedAt
+		}
+		catalog.Workspaces[matchIndex] = mergeWorkspaceRecords(current, record)
+		if err := saveWorkspaceCatalog(catalog); err != nil {
+			return workspaceRecord{}, err
+		}
+		return catalog.Workspaces[matchIndex], nil
 	}
 	catalog.Workspaces = append(catalog.Workspaces, record)
 	if strings.TrimSpace(catalog.Default) == "" {
@@ -9516,7 +12031,33 @@ func mergeWorkspaceRecords(current, update workspaceRecord) workspaceRecord {
 	if len(update.Scopes) > 0 {
 		merged.Scopes = append([]string(nil), update.Scopes...)
 	}
+	if len(update.RemotePaths) > 0 {
+		merged.RemotePaths = append([]string(nil), update.RemotePaths...)
+	}
+	if update.LocalLayout != "" {
+		merged.LocalLayout = update.LocalLayout
+	}
+	if update.mountStateSet {
+		merged.MountStateFile = update.MountStateFile
+		merged.MountStateDir = update.MountStateDir
+		merged.MountKind = update.MountKind
+	}
+	if update.Views != nil {
+		merged.Views = append([]workspaceViewRecord(nil), update.Views...)
+	}
 	return merged
+}
+
+func absolutePathIfSet(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(trimmed)
+	if err != nil {
+		return filepath.Clean(trimmed)
+	}
+	return absolute
 }
 
 func workspaceRecordByName(name string) (workspaceRecord, bool) {
@@ -9571,21 +12112,27 @@ func resolveWorkspaceRecord(nameOrID string) (workspaceRecord, error) {
 func resolveWorkspaceIDWithToken(value, token string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value != "" {
-		if id, ok := catalogWorkspaceID(value); ok {
+		if id, ok, err := catalogWorkspaceIDForRequest(value, token); err != nil {
+			return "", err
+		} else if ok {
 			return id, nil
 		}
 		return value, nil
 	}
 
 	if workspaceID := strings.TrimSpace(os.Getenv("RELAYFILE_WORKSPACE")); workspaceID != "" {
-		if id, ok := catalogWorkspaceID(workspaceID); ok {
+		if id, ok, err := catalogWorkspaceIDForRequest(workspaceID, token); err != nil {
+			return "", err
+		} else if ok {
 			return id, nil
 		}
 		return workspaceID, nil
 	}
 
 	if workspaceID := workspaceIDFromToken(token); workspaceID != "" {
-		if id, ok := catalogWorkspaceID(workspaceID); ok {
+		if id, ok, err := catalogWorkspaceIDForRequest(workspaceID, token); err != nil {
+			return "", err
+		} else if ok {
 			return id, nil
 		}
 		return workspaceID, nil
@@ -9601,12 +12148,80 @@ func resolveWorkspaceIDWithToken(value, token string) (string, error) {
 	}
 	defaultName := strings.TrimSpace(catalog.Default)
 	if defaultName != "" {
-		if id, ok := catalogWorkspaceIDFromCatalog(catalog, defaultName); ok {
+		if id, ok, err := catalogWorkspaceIDFromCatalogForRequest(catalog, defaultName, token); err != nil {
+			return "", err
+		} else if ok {
 			return id, nil
 		}
 		return defaultName, nil
 	}
 	return "", errors.New("workspace is required; pass WORKSPACE, set RELAYFILE_WORKSPACE, or run 'agent-relay workspace switch NAME'")
+}
+
+func catalogWorkspaceIDForRequest(name, token string) (string, bool, error) {
+	catalog, err := loadWorkspaceCatalog()
+	if err != nil {
+		return "", false, nil
+	}
+	return catalogWorkspaceIDFromCatalogForRequest(catalog, name, token)
+}
+
+func catalogWorkspaceIDFromCatalogForRequest(catalog workspaceCatalog, name, token string) (string, bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false, nil
+	}
+
+	// An exact ID is already unambiguous, even if another record happens to
+	// reuse that value as its display name.
+	for _, workspace := range catalog.Workspaces {
+		if strings.TrimSpace(workspace.ID) == name {
+			return name, true, nil
+		}
+	}
+
+	matches := make([]workspaceRecord, 0, 1)
+	ids := map[string]struct{}{}
+	for _, workspace := range catalog.Workspaces {
+		if strings.TrimSpace(workspace.Name) != name {
+			continue
+		}
+		id := strings.TrimSpace(workspace.ID)
+		if id == "" {
+			id = name
+		}
+		matches = append(matches, workspace)
+		ids[id] = struct{}{}
+	}
+	if len(ids) == 0 {
+		return "", false, nil
+	}
+	if len(ids) == 1 {
+		for id := range ids {
+			return id, true, nil
+		}
+	}
+
+	tokenWorkspaceID := workspaceIDFromToken(token)
+	if tokenWorkspaceID != "" {
+		matchedID := ""
+		for _, workspace := range matches {
+			if strings.TrimSpace(workspace.ID) != tokenWorkspaceID && strings.TrimSpace(workspace.RelayWorkspaceID) != tokenWorkspaceID {
+				continue
+			}
+			if matchedID != "" {
+				return "", false, fmt.Errorf("workspace %q is ambiguous in %s; pass an exact workspace id", name, workspacesPath())
+			}
+			matchedID = strings.TrimSpace(workspace.ID)
+			if matchedID == "" {
+				matchedID = name
+			}
+		}
+		if matchedID != "" {
+			return matchedID, true, nil
+		}
+	}
+	return "", false, fmt.Errorf("workspace %q is ambiguous in %s; pass an exact workspace id", name, workspacesPath())
 }
 
 func catalogWorkspaceID(name string) (string, bool) {
@@ -9745,6 +12360,33 @@ func hasNonEmptyString(value *string) bool {
 	return value != nil && strings.TrimSpace(*value) != ""
 }
 
+func eventSilenceThreshold() time.Duration {
+	threshold := durationEnv("RELAYFILE_EVENT_SILENCE_THRESHOLD", defaultEventSilenceThreshold)
+	if threshold <= 0 {
+		return defaultEventSilenceThreshold
+	}
+	return threshold
+}
+
+func providerEventLiveness(provider syncProviderStatus, now time.Time, threshold time.Duration) (string, int64) {
+	if !hasNonEmptyString(provider.WatermarkTs) {
+		return "unverified", 0
+	}
+	lastEventAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*provider.WatermarkTs))
+	if err != nil {
+		return "unverified", 0
+	}
+	idle := now.UTC().Sub(lastEventAt.UTC())
+	if idle < 0 {
+		idle = 0
+	}
+	idleSeconds := int64(idle / time.Second)
+	if threshold > 0 && idle >= threshold {
+		return "silent", idleSeconds
+	}
+	return "active", idleSeconds
+}
+
 func ingressProviderStatusFor(ingress *syncIngressStatusResponse, provider string) (syncIngressProviderStatus, bool) {
 	if ingress == nil || len(ingress.IngressByProvider) == 0 {
 		return syncIngressProviderStatus{}, false
@@ -9815,16 +12457,28 @@ func providerReadyForMirror(client *apiClient, workspaceID, provider string, sta
 }
 
 func buildSyncStateSnapshot(status syncStatusResponse, workspaceID, mode string, interval time.Duration, localDir string, pid int, stallReason string) syncStateFile {
+	var localState syncStateFile
+	var pendingConflicts, deniedPaths int
+	if strings.TrimSpace(localDir) != "" {
+		localState = readWritebackStateBestEffort(localDir)
+		pendingConflicts = countFilesInDir(filepath.Join(localDir, ".relay", "conflicts"))
+		deniedPaths = countLines(filepath.Join(localDir, ".relay", "permissions-denied.log"))
+	}
 	snapshot := syncStateFile{
-		WorkspaceID:      workspaceID,
-		RemoteRoot:       readMountRemoteRoot(localDir),
-		Mode:             defaultIfBlank(mode, defaultMountMode),
-		IntervalMs:       interval.Milliseconds(),
-		PendingWriteback: countDirtyTrackedFiles(localDir),
-		PendingConflicts: countFilesInDir(filepath.Join(localDir, ".relay", "conflicts")),
-		DeniedPaths:      countLines(filepath.Join(localDir, ".relay", "permissions-denied.log")),
-		FailedWritebacks: readPersistedFailedWritebacks(localDir),
-		StallReason:      stallReason,
+		WorkspaceID:                  workspaceID,
+		RemoteRoot:                   readMountRemoteRoot(localDir),
+		Mode:                         defaultIfBlank(mode, defaultMountMode),
+		Status:                       strings.TrimSpace(localState.Status),
+		IntervalMs:                   interval.Milliseconds(),
+		LastReconcileAt:              strings.TrimSpace(localState.LastReconcileAt),
+		LastSuccessfulReconcileAt:    strings.TrimSpace(localState.LastSuccessfulReconcileAt),
+		PendingWriteback:             countDirtyTrackedFiles(localDir),
+		PendingConflicts:             pendingConflicts,
+		DeniedPaths:                  deniedPaths,
+		FailedWritebacks:             readPersistedFailedWritebacks(localDir),
+		StallReason:                  stallReason,
+		LastError:                    localState.LastError,
+		IncrementalReadNotReadySince: localState.IncrementalReadNotReadySince,
 	}
 	if pid != 0 {
 		snapshot.Daemon = &syncStateDaemon{
@@ -9835,12 +12489,17 @@ func buildSyncStateSnapshot(status syncStatusResponse, workspaceID, mode string,
 	}
 	providers := make([]syncStateProvider, 0, len(status.Providers))
 	var lastEvent string
+	now := time.Now().UTC()
+	silenceThreshold := eventSilenceThreshold()
 	for _, provider := range status.Providers {
+		eventStatus, eventIdleSeconds := providerEventLiveness(provider, now, silenceThreshold)
 		item := syncStateProvider{
-			Provider:        provider.Provider,
-			Status:          provider.Status,
-			LagSeconds:      provider.LagSeconds,
-			DeadLetteredOps: provider.DeadLetteredOps,
+			Provider:         provider.Provider,
+			Status:           provider.Status,
+			LagSeconds:       provider.LagSeconds,
+			DeadLetteredOps:  provider.DeadLetteredOps,
+			EventStatus:      eventStatus,
+			EventIdleSeconds: eventIdleSeconds,
 		}
 		if provider.LastError != nil {
 			item.LastError = strings.TrimSpace(*provider.LastError)
@@ -9856,7 +12515,16 @@ func buildSyncStateSnapshot(status syncStatusResponse, workspaceID, mode string,
 	snapshot.Providers = providers
 	snapshot.LastEventAt = lastEvent
 	snapshot.Guards = readGuardCounters(localDir)
-	snapshot.Bootstrap = readBootstrapStatus(localDir)
+	snapshot.Bootstrap = localState.Bootstrap
+	snapshot.EventListener = localState.EventListener
+	switch {
+	case snapshot.Bootstrap != nil && strings.EqualFold(snapshot.Bootstrap.Phase, "stalled"):
+		snapshot.Status = "stalled"
+	case snapshot.Bootstrap != nil:
+		snapshot.Status = "bootstrapping"
+	case strings.TrimSpace(stallReason) != "":
+		snapshot.Status = "stalled"
+	}
 	return snapshot
 }
 
@@ -9957,93 +12625,84 @@ func readGuardCounters(localDir string) *syncStateGuards {
 	return g
 }
 
+// mirrorStateOwnedKeys are the .relay/state.json keys the CLI mirror writer
+// owns. Everything else in the document belongs to the in-process mountsync
+// public-state writer (files, states, counters, circuit, outbox, localRoot,
+// syncMode, staleAfter, lastAppliedRevision, reconcileAgeSecs,
+// credExpiresInSecs, lowMemory) and must survive a mirror write.
+//
+// Both writers target the identical path from the same process, roughly once
+// per second. Before relayfile#412 the mirror writer serialized its own struct
+// over the whole file, so whichever writer ran last decided which half of the
+// schema existed. That is why consumers saw a document with no `providers`
+// (mountsync won) or no `files`/`counters` (the CLI won), and why guards keyed
+// on the missing half silently failed open.
+var mirrorStateOwnedKeys = []string{
+	"workspaceId",
+	"remoteRoot",
+	"mode",
+	"status",
+	"lastReconcileAt",
+	"lastSuccessfulReconcileAt",
+	"lastEventAt",
+	"intervalMs",
+	"providers",
+	"pendingWriteback",
+	"pendingConflicts",
+	"deniedPaths",
+	"failedWritebacks",
+	"stallReason",
+	"lastError",
+	"incrementalReadNotReadySince",
+	"daemon",
+	"guards",
+	"bootstrap",
+	"eventListener",
+}
+
 func writeMirrorStateFile(localDir string, snapshot syncStateFile) error {
 	if localDir == "" {
 		return nil
 	}
-	if err := ensureMirrorLayout(localDir); err != nil {
+	if err := ensureMountRuntimeLayout(localDir); err != nil {
 		return err
 	}
-	failedWritebacksStateMu.Lock()
-	defer failedWritebacksStateMu.Unlock()
-	if persisted := readPersistedFailedWritebacksUnlocked(localDir); persisted > snapshot.FailedWritebacks {
-		snapshot.FailedWritebacks = persisted
+	// Only stamp a reconcile time when the mount has not reported one. The
+	// unconditional stamp this replaces made the document fresh by
+	// construction, so no consumer could ever observe a stale mount.
+	if strings.TrimSpace(snapshot.LastReconcileAt) == "" {
+		snapshot.LastReconcileAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	snapshot.LastReconcileAt = time.Now().UTC().Format(time.RFC3339)
-	payload, err := json.MarshalIndent(snapshot, "", "  ")
-	if err != nil {
-		return err
-	}
-	payload = append(payload, '\n')
-	return writeFileAtomically(filepath.Join(localDir, ".relay", "state.json"), payload, 0o644)
+	return mountstate.MergeFunc(mountStatePath(localDir), mirrorStateOwnedKeys, func(previous mountstate.Document) (any, error) {
+		// Read the persisted failure counter under the same lock the write
+		// takes, so a concurrent increment cannot be lost to this snapshot.
+		if persisted := previous.Uint64("failedWritebacks"); persisted > snapshot.FailedWritebacks {
+			snapshot.FailedWritebacks = persisted
+		}
+		return snapshot, nil
+	})
+}
+
+func mountStatePath(localDir string) string {
+	return filepath.Join(localDir, ".relay", "state.json")
 }
 
 func readPersistedFailedWritebacks(localDir string) uint64 {
 	if localDir == "" {
 		return 0
 	}
-	failedWritebacksStateMu.Lock()
-	defer failedWritebacksStateMu.Unlock()
-	return readPersistedFailedWritebacksUnlocked(localDir)
-}
-
-func readPersistedFailedWritebacksUnlocked(localDir string) uint64 {
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
-	if err != nil {
-		return 0
-	}
-	var snapshot syncStateFile
-	if err := json.Unmarshal(payload, &snapshot); err != nil {
-		return 0
-	}
-	return snapshot.FailedWritebacks
+	return mountstate.Read(mountStatePath(localDir)).Uint64("failedWritebacks")
 }
 
 func incrementFailedWritebacksInState(localDir string) error {
 	if strings.TrimSpace(localDir) == "" {
 		return nil
 	}
-	failedWritebacksStateMu.Lock()
-	defer failedWritebacksStateMu.Unlock()
-
-	statePath := filepath.Join(localDir, ".relay", "state.json")
-	document := map[string]any{}
-	if payload, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(payload, &document)
-	}
-	if document == nil {
-		document = map[string]any{}
-	}
-	document["failedWritebacks"] = uint64FromJSONValue(document["failedWritebacks"]) + 1
-	payload, err := json.MarshalIndent(document, "", "  ")
-	if err != nil {
-		return err
-	}
-	payload = append(payload, '\n')
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomically(statePath, payload, 0o644)
-}
-
-func uint64FromJSONValue(value any) uint64 {
-	switch v := value.(type) {
-	case float64:
-		if v > 0 {
-			return uint64(v)
-		}
-	case int:
-		if v > 0 {
-			return uint64(v)
-		}
-	case uint64:
-		return v
-	case json.Number:
-		if n, err := strconv.ParseUint(string(v), 10, 64); err == nil {
-			return n
-		}
-	}
-	return 0
+	// Both state writers read-modify-write this counter. Incrementing under
+	// the lock they publish under means an increment can no longer be
+	// overwritten by a snapshot that read the counter before it landed.
+	// relayfile#412.
+	return mountstate.Increment(mountStatePath(localDir), "failedWritebacks", 1)
 }
 
 func countDirtyTrackedFiles(localDir string) int {
@@ -10142,7 +12801,14 @@ func readDaemonPIDState(localDir string) (daemonPIDState, bool) {
 	if localDir == "" {
 		return daemonPIDState{}, false
 	}
-	payload, err := os.ReadFile(mountPIDFile(localDir))
+	return readDaemonPIDStateFile(mountPIDFile(localDir))
+}
+
+func readDaemonPIDStateFile(pidFile string) (daemonPIDState, bool) {
+	if strings.TrimSpace(pidFile) == "" {
+		return daemonPIDState{}, false
+	}
+	payload, err := os.ReadFile(pidFile)
 	if err != nil {
 		return daemonPIDState{}, false
 	}
@@ -10209,8 +12875,11 @@ func verifyDaemonProcess(localDir, workspaceID string) (pid int, verified bool) 
 	return state.PID, true
 }
 
-func shouldRefuseCompetingMount(daemonized, once bool) bool {
-	return !daemonized && !once
+func shouldRefuseCompetingMount(daemonized bool) bool {
+	// Daemonized children must perform the same read-only discovery as their
+	// foreground parent. The caller's own PID is excluded by
+	// runningMountDaemons, so this does not self-refuse.
+	return true
 }
 
 func workspaceNameForStart(workspaceID string) string {
@@ -10221,6 +12890,23 @@ func workspaceNameForStart(workspaceID string) string {
 		return record.Name
 	}
 	return workspaceID
+}
+
+func workspaceNameForLocalDir(localDir string) string {
+	abs, err := filepath.Abs(localDir)
+	if err != nil {
+		abs = filepath.Clean(localDir)
+	}
+	catalog, err := loadWorkspaceCatalog()
+	if err == nil {
+		for _, record := range catalog.Workspaces {
+			recorded, rerr := filepath.Abs(record.LocalDir)
+			if rerr == nil && filepath.Clean(recorded) == filepath.Clean(abs) && strings.TrimSpace(record.Name) != "" {
+				return record.Name
+			}
+		}
+	}
+	return abs
 }
 
 func runningMountDaemons(localDir, workspaceID, workspaceName string) ([]mountDaemonProcess, int, error) {
@@ -10243,7 +12929,7 @@ func runningMountDaemons(localDir, workspaceID, workspaceName string) ([]mountDa
 		seen[process.PID] = struct{}{}
 	}
 
-	if pid, verified, strong := verifyDaemonProcessForDiscovery(localDir, workspaceID); pid != 0 {
+	if pid, verified, strong := verifyDaemonProcessForDiscovery(localDir, workspaceID); pid != 0 && pid != os.Getpid() {
 		_, foundByScan := seen[pid]
 		switch {
 		case !processAlive(pid):
@@ -10307,6 +12993,11 @@ func mountDaemonCommandMatches(command, localDir, workspaceID, workspaceName str
 	if !commandHasMountSubcommand(fields) || commandHasOnceFlag(fields) {
 		return false
 	}
+	// `mount --background` is a transient launcher. Only the child carrying
+	// `--daemonized` serves the mount and should participate in discovery.
+	if commandHasEnabledBoolFlag(fields, "background") && !commandHasEnabledBoolFlag(fields, "daemonized") {
+		return false
+	}
 	targets := daemonWorkspaceTargets(workspaceID, workspaceName)
 	if commandMatchesWorkspace(fields, targets) {
 		return true
@@ -10339,12 +13030,18 @@ func commandHasMountSubcommand(fields []string) bool {
 }
 
 func commandHasOnceFlag(fields []string) bool {
+	return commandHasEnabledBoolFlag(fields, "once")
+}
+
+func commandHasEnabledBoolFlag(fields []string, name string) bool {
+	longFlag := "--" + name
+	shortFlag := "-" + name
 	for _, field := range fields {
-		if field == "--once" || field == "-once" {
+		if field == longFlag || field == shortFlag {
 			return true
 		}
-		if strings.HasPrefix(field, "--once=") || strings.HasPrefix(field, "-once=") {
-			value := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(field, "--once="), "-once="))
+		if strings.HasPrefix(field, longFlag+"=") || strings.HasPrefix(field, shortFlag+"=") {
+			value := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(field, longFlag+"="), shortFlag+"="))
 			if value == "" {
 				return true
 			}
@@ -10702,7 +13399,7 @@ func saveIntegrationConnection(localDir string, state integrationConnectionState
 	if localDir == "" || strings.TrimSpace(state.Provider) == "" {
 		return nil
 	}
-	if err := ensureMirrorLayout(localDir); err != nil {
+	if err := ensureMountRuntimeLayout(localDir); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(state, "", "  ")
@@ -10733,12 +13430,22 @@ func loadSavedConnectionID(localDir, provider string) string {
 	return strings.TrimSpace(state.ConnectionID)
 }
 
-func markProviderDisconnected(localDir, provider string) error {
+func markProviderDisconnected(localDir, provider, localLayout string) error {
 	if localDir == "" {
 		return nil
 	}
-	_ = os.RemoveAll(filepath.Join(localDir, providerRootDir(provider)))
-	if err := ensureMirrorLayout(localDir); err != nil {
+	providerPath := filepath.Join(localDir, providerRootDir(provider))
+	if strings.TrimSpace(localLayout) == mountscope.LayoutScoped {
+		// Scoped child roots own runtime state under .relay. Remove only
+		// mirrored provider content; recursively deleting the child would
+		// destroy outbox/dead-letter/retry state while a syncer may use it.
+		if err := removeScopedProviderContent(providerPath); err != nil {
+			return err
+		}
+	} else {
+		_ = os.RemoveAll(providerPath)
+	}
+	if err := ensureMountRuntimeLayout(localDir); err != nil {
 		return err
 	}
 	marker := map[string]string{
@@ -10757,23 +13464,44 @@ func markProviderDisconnected(localDir, provider string) error {
 	return nil
 }
 
+func removeScopedProviderContent(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == mountscope.RuntimeTopLevel {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		if entry.IsDir() {
+			if err := removeScopedProviderContent(path); err != nil {
+				return err
+			}
+			// Remove now-empty mirror directories, but retain any directory
+			// that still contains a nested runtime tree.
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
+				return err
+			}
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // providerRootDir maps a provider id to the directory name it occupies
 // inside the local mirror. The mapping must stay aligned with the
 // `vfsRoot` values that fallbackIntegrationCatalog and the cloud
 // catalog endpoint advertise — otherwise status probes and disconnect
 // cleanup would target the wrong path for that provider.
 func providerRootDir(provider string) string {
-	provider = normalizeProviderID(provider)
-	switch provider {
-	case "slack", "slack-sage":
-		return "slack"
-	case "slack-my-senior-dev":
-		return "slack-msd"
-	case "slack-nightcto":
-		return "slack-nightcto"
-	default:
-		return provider
-	}
+	return mountscope.ProviderRoot(provider)
 }
 
 func writeJSON(w io.Writer, value any) error {
@@ -11467,9 +14195,33 @@ func durationEnv(name string, fallback time.Duration) time.Duration {
 	if raw == "" {
 		return fallback
 	}
+	if raw == "-1" {
+		return -1
+	}
 	value, err := time.ParseDuration(raw)
 	if err != nil {
 		log.Printf("invalid %s=%q, using fallback %s", name, raw, fallback.String())
+		return fallback
+	}
+	return value
+}
+
+func parseDurationWithNegativeOne(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "-1" {
+		return -1, nil
+	}
+	return time.ParseDuration(raw)
+}
+
+func intEnv(name string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		log.Printf("invalid %s=%q, using fallback %d", name, raw, fallback)
 		return fallback
 	}
 	return value
@@ -11503,6 +14255,42 @@ func boolEnv(name string, fallback bool) bool {
 
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+// defaultStartupJitter spreads the first (possibly full-tree) sync of mounts
+// that start in the same instant — scheduled sandboxes at a cron boundary, and
+// every scoped runner of one mount — so they do not all hit the
+// single-threaded workspace Durable Object in the same second. Mirrors
+// cmd/relayfile-mount.
+const (
+	defaultStartupJitter = 5 * time.Second
+	maxStartupJitter     = 5 * time.Minute
+)
+
+// startupSplaySample draws the uniform sample for the startup splay; tests pin
+// it so a wait can be asserted without depending on a random draw.
+var startupSplaySample = mathrand.Float64
+
+func clampStartupJitter(value time.Duration) time.Duration {
+	if value < 0 {
+		return 0
+	}
+	if value > maxStartupJitter {
+		return maxStartupJitter
+	}
+	return value
+}
+
+// startupSplayDelay maps a uniform sample in [0,1) onto [0, max).
+func startupSplayDelay(max time.Duration, sample float64) time.Duration {
+	max = clampStartupJitter(max)
+	if max == 0 || sample <= 0 {
+		return 0
+	}
+	if sample >= 1 {
+		sample = math.Nextafter(1, 0)
+	}
+	return time.Duration(sample * float64(max))
 }
 
 func clampJitterRatio(value float64) float64 {
@@ -11548,28 +14336,15 @@ func jitteredIntervalWithSample(base time.Duration, jitterRatio, sample float64)
 
 var spawnBackgroundMountProcessFn = spawnBackgroundMountProcess
 
-func spawnBackgroundMountProcess(originalArgs []string, localDir, pidFile, logFile string) error {
-	if err := ensureMirrorLayout(localDir); err != nil {
-		return err
-	}
-	if err := rotateLogFile(logFile); err != nil {
+func spawnBackgroundMountProcess(originalArgs, resolvedRemotePaths []string, localDir, pidFile, logFile, localLayout string) error {
+	if err := prepareBackgroundMountLayout(localDir, logFile, localLayout); err != nil {
 		return err
 	}
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	filteredArgs := make([]string, 0, len(originalArgs)+5)
-	for i := 0; i < len(originalArgs); i++ {
-		arg := originalArgs[i]
-		if arg == "--background" || arg == "-background" {
-			continue
-		}
-		if strings.HasPrefix(arg, "--background=") || strings.HasPrefix(arg, "-background=") {
-			continue
-		}
-		filteredArgs = append(filteredArgs, arg)
-	}
+	filteredArgs := resolvedBackgroundMountArgs(originalArgs, resolvedRemotePaths)
 	childArgs := append([]string{"mount"}, filteredArgs...)
 	childArgs = append(childArgs, "--daemonized", "--pid-file", pidFile, "--log-file", logFile)
 	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
@@ -11586,11 +14361,155 @@ func spawnBackgroundMountProcess(originalArgs []string, localDir, pidFile, logFi
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := cmd.Process.Release(); err != nil {
+	childPID := cmd.Process.Pid
+	childExited := make(chan error, 1)
+	go func() {
+		childExited <- cmd.Wait()
+	}()
+	// Publish an ownership record before waiting. The daemon writes its full
+	// state once initialization reaches the registration point, but a bounded
+	// wait must not release the only exclusion against a second background
+	// start while this child is still alive and unregistered.
+	if err := writeDaemonPIDStateIfAbsent(pidFile, daemonPIDState{
+		PID:        childPID,
+		LocalDir:   localDir,
+		LogFile:    logFile,
+		StartedAt:  time.Now().UTC().Format(time.RFC3339),
+		Executable: executable,
+	}); err != nil {
+		_ = cmd.Process.Kill()
+		<-childExited
+		return fmt.Errorf("record background mount process %d before registration: %w", childPID, err)
+	}
+	if err := waitForBackgroundMountRegistration(pidFile, localDir, childPID, childExited, 10*time.Second); err != nil {
+		if !processAlive(childPID) {
+			if state, structured := readDaemonPIDStateFile(pidFile); structured && state.PID == childPID {
+				_ = os.Remove(pidFile)
+			}
+		}
 		return err
 	}
 	fmt.Fprintf(os.Stdout, "Mirror started in background at %s. Logs: %s\n", localDir, logFile)
 	return nil
+}
+
+func writeDaemonPIDStateIfAbsent(path string, state daemonPIDState) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("empty daemon pid file path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	if _, err := file.Write(payload); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return file.Close()
+}
+
+var backgroundMountRegistrationTimeout = 2 * time.Minute
+
+func waitForBackgroundMountRegistration(pidFile, localDir string, childPID int, childExited <-chan error, slowNoticeAfter time.Duration) error {
+	slowNoticeAt := time.Now().Add(slowNoticeAfter)
+	deadline := time.Now().Add(backgroundMountRegistrationTimeout)
+	slowNoticeLogged := false
+	for {
+		state, structured := readDaemonPIDStateFile(pidFile)
+		if structured && state.Registered && state.PID == childPID {
+			return nil
+		}
+		select {
+		case exitErr := <-childExited:
+			return fmt.Errorf(
+				"background mount process %d exited before registering its daemon state for %s: %v",
+				childPID,
+				localDir,
+				exitErr,
+			)
+		default:
+		}
+		if !time.Now().Before(deadline) {
+			// The child is still alive but has not become authoritative. Keep the
+			// PID/log/state paths intact so an operator can inspect or reconcile a
+			// late registration; do not leave the foreground caller waiting forever.
+			logPath := mountLogFile(localDir)
+			if registeredState, registeredStructured := readDaemonPIDStateFile(pidFile); registeredStructured && strings.TrimSpace(registeredState.LogFile) != "" {
+				logPath = registeredState.LogFile
+			}
+			return fmt.Errorf(
+				"background mount process %d did not register daemon state within %s for %s; child may still be initializing (pid file: %s, log: %s). If it remains stuck, run `%s stop %s` to release the mount",
+				childPID,
+				backgroundMountRegistrationTimeout,
+				localDir,
+				pidFile,
+				logPath,
+				programName(),
+				workspaceNameForLocalDir(localDir),
+			)
+		}
+		if !slowNoticeLogged && slowNoticeAfter > 0 && time.Now().After(slowNoticeAt) {
+			log.Printf(
+				"background mount process %d is still initializing for %s; waiting for daemon registration",
+				childPID,
+				localDir,
+			)
+			slowNoticeLogged = true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func resolvedBackgroundMountArgs(originalArgs, resolvedRemotePaths []string) []string {
+	filteredArgs := make([]string, 0, len(originalArgs)+len(resolvedRemotePaths)*2+1)
+	for i := 0; i < len(originalArgs); i++ {
+		arg := originalArgs[i]
+		if arg == "--background" || arg == "-background" {
+			continue
+		}
+		if strings.HasPrefix(arg, "--background=") || strings.HasPrefix(arg, "-background=") {
+			continue
+		}
+		if arg == "--paths-file" || arg == "-paths-file" || arg == "--remote-path" || arg == "-remote-path" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--paths-file=") || strings.HasPrefix(arg, "-paths-file=") ||
+			strings.HasPrefix(arg, "--remote-path=") || strings.HasPrefix(arg, "-remote-path=") {
+			continue
+		}
+		filteredArgs = append(filteredArgs, arg)
+	}
+	// The parent has already read, normalized, validated, and persisted the
+	// allowlist. Override any inherited paths-file environment default and
+	// hand the resolved roots to the detached child as immutable argv values.
+	filteredArgs = append(filteredArgs, "--paths-file=")
+	for _, remotePath := range resolvedRemotePaths {
+		filteredArgs = append(filteredArgs, "--remote-path", remotePath)
+	}
+	return filteredArgs
+}
+
+func prepareBackgroundMountLayout(localDir, logFile, localLayout string) error {
+	// The foreground path has already initialized the topology, but repeat the
+	// operation here so the detached-process boundary remains self-contained.
+	// It must remain topology-aware: the legacy exact-root initializer creates
+	// global digests and skills that a scoped mount cannot honestly populate.
+	if err := ensureMirrorLayoutForTopology(localDir, localLayout); err != nil {
+		return err
+	}
+	return rotateLogFile(logFile)
 }
 
 // logStuckEventSummary surfaces the stuck-event drain outcome of a reconcile
@@ -11612,6 +14531,31 @@ func logStuckEventSummary(syncer *mountsync.Syncer, cycleErr error) {
 }
 
 func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, workspaceID, serverURL, delegatedCredsFile string, timeout, interval time.Duration, intervalJitter float64, websocketEnabled, once, daemonized bool, pidFile, logFile string) error {
+	return runMountLoopWithAuthLock(
+		rootCtx,
+		syncer,
+		localDir,
+		workspaceID,
+		serverURL,
+		delegatedCredsFile,
+		timeout,
+		interval,
+		intervalJitter,
+		0,
+		websocketEnabled,
+		once,
+		daemonized,
+		pidFile,
+		logFile,
+		&sync.Mutex{},
+	)
+}
+
+func runMountLoopWithAuthLock(rootCtx context.Context, syncer *mountsync.Syncer, localDir, workspaceID, serverURL, delegatedCredsFile string, timeout, interval time.Duration, intervalJitter float64, startupJitter time.Duration, websocketEnabled, once, daemonized bool, pidFile, logFile string, authMu *sync.Mutex) error {
+	// The loop owns every deferred receipt/checkpoint task admitted by this
+	// Syncer. Join them on every exit path before the mount directory can be
+	// removed or handed to another process.
+	defer syncer.Close()
 	interval = enforcePollIntervalFloor(interval)
 	httpClient, _ := syncerClient(syncer)
 	record, _ := workspaceRecordByID(workspaceID)
@@ -11633,22 +14577,45 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 	degradedAttempts := 0
 	var nextDegradedAttempt time.Time
 	var statusMu sync.Mutex
-	const degradedStallReason = "delegated relayfile credentials expired or revoked — re-bootstrap relayfile credentials with agent-relay cloud login"
+	degradedStallReason := degradedStallReasonFor(nil)
+	degradedRecoveryClass := degradedStallClassFor(nil)
 
-	enterDegraded := func() {
+	enterDegraded := func(cause error) {
+		reason := degradedStallReasonFor(cause)
+		class := degradedStallClassFor(cause)
 		statusMu.Lock()
 		changed := false
 		if !degraded {
 			degraded = true
-			stallReason = degradedStallReason
+			degradedStallReason = reason
+			degradedRecoveryClass = class
+			stallReason = reason
 			lastDegradedNotice = time.Time{}
 			nextDegradedAttempt = time.Time{}
 			changed = true
 		}
 		statusMu.Unlock()
 		if changed {
-			log.Printf("mount entering read-only degraded state: %s", degradedStallReason)
+			log.Printf("mount entering read-only degraded state: %s", reason)
 		}
+	}
+	// Refresh the recorded cause while degraded: a stall that began as a
+	// transient re-mint failure can later become one only a human can clear
+	// (the Cloud session fully expires, or Cloud starts refusing the scopes),
+	// and the reported reason has to follow it rather than keep promising a
+	// retry that can no longer succeed.
+	updateDegradedCause := func(cause error) {
+		statusMu.Lock()
+		if degraded {
+			reason, class, classChanged := degradedStallUpdateFor(degradedRecoveryClass, cause)
+			degradedStallReason = reason
+			degradedRecoveryClass = class
+			stallReason = reason
+			if classChanged {
+				lastDegradedNotice = time.Time{}
+			}
+		}
+		statusMu.Unlock()
 	}
 	exitDegraded := func() {
 		statusMu.Lock()
@@ -11656,6 +14623,7 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 		if degraded {
 			degraded = false
 			stallReason = ""
+			degradedRecoveryClass = degradedStallUnknown
 			lastDegradedNotice = time.Time{}
 			degradedAttempts = 0
 			nextDegradedAttempt = time.Time{}
@@ -11677,8 +14645,9 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 			return
 		}
 		lastDegradedNotice = time.Now()
+		reason := degradedStallReason
 		statusMu.Unlock()
-		log.Printf("mount degraded: %s", degradedStallReason)
+		log.Printf("mount degraded: %s", reason)
 	}
 	isDegraded := func() bool {
 		statusMu.Lock()
@@ -11707,7 +14676,9 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 		return stallReason
 	}
 
-	var authMu sync.Mutex
+	if authMu == nil {
+		authMu = &sync.Mutex{}
+	}
 	refreshMountAuth := func(force bool) error {
 		authMu.Lock()
 		defer authMu.Unlock()
@@ -11814,6 +14785,7 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 		statusMu.Lock()
 		currentlyDegraded := degraded
 		degradedRetryAt := nextDegradedAttempt
+		currentDegradedReason := degradedStallReason
 		statusMu.Unlock()
 		if currentlyDegraded {
 			// Exponential backoff: skip recovery attempts until nextDegradedAttempt.
@@ -11821,7 +14793,7 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 			if !degradedRetryAt.IsZero() && time.Now().Before(degradedRetryAt) {
 				maybePrintRecovery()
 				writeSnapshot()
-				return errors.New(degradedStallReason)
+				return errors.New(currentDegradedReason)
 			}
 			// Try to recover by re-running auth refresh.
 			if err := refreshMountAuth(true); err != nil {
@@ -11841,6 +14813,7 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 				nextDegradedAttempt = time.Now().Add(backoff)
 				statusMu.Unlock()
 				if isMountCredentialExpired(err) {
+					updateDegradedCause(err)
 					maybePrintRecovery()
 					writeSnapshot()
 					return err
@@ -11859,8 +14832,22 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 		})
 		if err != nil {
 			if isMountCredentialExpired(err) {
-				enterDegraded()
+				enterDegraded(err)
 				maybePrintRecovery()
+				writeSnapshot()
+				return err
+			}
+			if mountsync.IsBootstrapTerminalError(err) {
+				// The CLI daemon used to treat this typed hard stop as one ordinary
+				// failed cycle, which let supervisors and the poll ticker retry the
+				// identical checkpoint forever. Persist the actionable reason and
+				// let it escape the runner.
+				reason := err.Error()
+				if bs := readBootstrapStatus(localDir); bs != nil && strings.TrimSpace(bs.Reason) != "" {
+					reason = strings.TrimSpace(bs.Reason)
+				}
+				setStallReason(reason)
+				log.Printf("mount bootstrap terminal failure: %v", err)
 				writeSnapshot()
 				return err
 			}
@@ -11872,7 +14859,7 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 			if errors.Is(err, context.DeadlineExceeded) {
 				if bs := readBootstrapStatus(localDir); bs != nil {
 					setStallReason("")
-					log.Printf("mount bootstrapping: %d/%d files (in progress)", bs.FilesSynced, bs.FilesTotal)
+					log.Printf("mount bootstrapping: %s (in progress)", formatBootstrapFileProgress(bs))
 					writeSnapshot()
 					return err
 				}
@@ -11888,14 +14875,14 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 		return nil
 	}
 
-	// The watcher must be accepting local edits before the initial bootstrap
-	// starts. A large full-tree export can run for minutes; starting the
-	// watcher afterward creates a blind window where a writeback draft is on
-	// disk but never reaches /fs/bulk until teardown. Full-pull I/O yields the
-	// Syncer's state lock to this callback, and unchanged down-mirror echoes are
-	// filtered by HandleLocalChange's tracked hash check.
+	// Prefer the watcher before the initial bootstrap so local edits are admitted
+	// immediately. When the platform or directory budget makes a recursive
+	// watcher unsafe, retain polling reconciliation: every poll performs the same
+	// pushLocal scan, so writebacks remain correct without descriptor fan-out.
+	var watcher *mountsync.FileWatcher
+	var watcherErr error
 	if !once {
-		watcher, err := mountsync.NewFileWatcher(localDir, func(relativePath string, op fsnotify.Op) {
+		changeBatcher := mountsync.NewLocalChangeBatcher(5*time.Millisecond, func(changes []mountsync.LocalChange) {
 			if isDegraded() {
 				// Local edit observed while delegated credentials are unusable.
 				// Leave the dirty state in place so the next successful cycle
@@ -11904,10 +14891,10 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 				return
 			}
 			if err := withAuthRefresh(func(ctx context.Context) error {
-				return syncer.HandleLocalChange(ctx, relativePath, op)
+				return syncer.HandleLocalChanges(ctx, changes)
 			}); err != nil {
 				if isMountCredentialExpired(err) {
-					enterDegraded()
+					enterDegraded(err)
 					maybePrintRecovery()
 					writeSnapshot()
 					return
@@ -11916,19 +14903,47 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 			}
 			writeSnapshot()
 		})
-		if err != nil {
-			return fmt.Errorf("create file watcher: %w", err)
-		}
-		if err := watcher.Start(rootCtx); err != nil {
+		watcher, watcherErr = syncer.NewFileWatcher(func(relativePath string, op fsnotify.Op) {
+			changeBatcher.Add(relativePath, op)
+		})
+		if watcherErr != nil {
+			changeBatcher.Close()
+			syncer.EnablePollingLocalChangeDetection()
+			log.Printf("file watcher unavailable; continuing with polling reconciliation: %v", watcherErr)
+		} else if err := watcher.Start(rootCtx); err != nil {
 			_ = watcher.Close()
-			return fmt.Errorf("start file watcher: %w", err)
+			changeBatcher.Close()
+			syncer.EnablePollingLocalChangeDetection()
+			log.Printf("file watcher disabled; continuing with polling reconciliation: %v", err)
+		} else {
+			defer watcher.Close()
+			defer changeBatcher.Close()
 		}
-		defer watcher.Close()
 	}
 
 	log.Print(mountStartBanner(localDir, interval, intervalJitter))
+	// Each runner (one per scope) draws its own splay. The watcher is already
+	// admitting local edits, so only the first remote cycle waits.
+	if delay := startupSplayDelay(startupJitter, startupSplaySample()); delay > 0 {
+		log.Printf("mount startup splay: waiting %s before first sync", delay.Round(time.Millisecond))
+		splay := time.NewTimer(delay)
+		select {
+		case <-splay.C:
+		case <-rootCtx.Done():
+			splay.Stop()
+			if once {
+				return fmt.Errorf("initial sync cancelled before first cycle: %w", rootCtx.Err())
+			}
+			log.Printf("mount sync stopping: %v", rootCtx.Err())
+			writeSnapshot()
+			return nil
+		}
+	}
 	initialErr := runCycle(true)
 	logStuckEventSummary(syncer, initialErr)
+	if mountsync.IsBootstrapTerminalError(initialErr) {
+		return initialErr
+	}
 	if once {
 		return initialErr
 	}
@@ -11954,16 +14969,38 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 			}
 		case <-timer.C:
 			cycle++
-			reconcile := shouldReconcileMountCycle(websocketEnabled, cycle)
+			watcherHealthy := watcher != nil && watcher.Healthy()
+			if watcher != nil && !watcherHealthy {
+				syncer.EnablePollingLocalChangeDetection()
+				log.Printf("file watcher became unhealthy; continuing with polling reconciliation")
+				watcher = nil
+			}
+			realtimeHealthy := websocketEnabled && watcherHealthy && syncer.WebSocketConnected()
+			reconcile := shouldReconcileMountCycle(realtimeHealthy, cycle)
 			if reconcile {
-				_ = runCycle(true)
+				if err := runCycle(true); mountsync.IsBootstrapTerminalError(err) {
+					return err
+				}
+			} else {
+				ctx, cancel := context.WithTimeout(rootCtx, timeout)
+				err := syncer.RefreshRealtimeStateWithContext(ctx)
+				cancel()
+				if err != nil {
+					log.Printf("real-time state refresh failed: %v", err)
+				}
 			}
 			if !isDegraded() && time.Since(lastSuccessAt()) >= 10*time.Minute {
 				if bs := readBootstrapStatus(localDir); bs != nil {
-					// Long-running initial mirror is making progress
-					// across cycles — not a stall.
-					setStallReason("")
-					log.Printf("mount bootstrapping: %d/%d files (in progress)", bs.FilesSynced, bs.FilesTotal)
+					if strings.EqualFold(bs.Phase, "stalled") {
+						reason := firstNonBlank(bs.Reason, currentStallReason())
+						setStallReason(reason)
+						log.Printf("mount bootstrap stalled: %s; path=%s directories_pending=%d reason=%s", formatBootstrapFileProgress(bs), bs.CurrentPath, bs.DirectoriesPending, reason)
+					} else {
+						// Long-running initial mirror is making progress
+						// across cycles — not a stall.
+						setStallReason("")
+						log.Printf("mount bootstrapping: %s (in progress)", formatBootstrapFileProgress(bs))
+					}
 					writeSnapshot()
 				} else {
 					setStallReason("no successful reconcile for 10m")
@@ -11976,8 +15013,8 @@ func runMountLoop(rootCtx context.Context, syncer *mountsync.Syncer, localDir, w
 	}
 }
 
-func shouldReconcileMountCycle(websocketEnabled bool, cycle int) bool {
-	return !websocketEnabled || cycle%websocketReconcileEvery == 0
+func shouldReconcileMountCycle(realtimeHealthy bool, _ int) bool {
+	return !realtimeHealthy
 }
 
 func correlationID() string {

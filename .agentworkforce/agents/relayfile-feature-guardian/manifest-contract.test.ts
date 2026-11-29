@@ -32,7 +32,7 @@ describe('Relayfile manifest v1.1 contract', () => {
       categories: 18,
       features: 122,
       criticality: { critical: 82, hot: 35, standard: 5 },
-      verify_tiers: { '1': 55, '2': 27, '3': 1, '4': 9, '5': 19, '6': 11 },
+      verify_tiers: { '1': 55, '2': 28, '3': 1, '4': 9, '5': 18, '6': 11 },
     });
   });
 
@@ -111,8 +111,8 @@ describe('target-specific public surface enumeration', () => {
   const surfaces = collectPublicSurfaces(root);
 
   it('enumerates every canonical CLI leaf and reviewed alias/default dispatch', () => {
-    assert.equal(catalogSurfaceInventory.cliLeaves.length, 51);
-    for (const leaf of catalogSurfaceInventory.cliLeaves) assert.ok(surfaces.includes(`cli:relayfile ${leaf}`));
+    assert.equal(catalogSurfaceInventory.cliLeaves(root).length, 59);
+    for (const leaf of catalogSurfaceInventory.cliLeaves(root)) assert.ok(surfaces.includes(`cli:relayfile ${leaf}`));
     for (const alias of catalogSurfaceInventory.cliAliases) assert.ok(surfaces.includes(`cli-alias:${alias}`));
   });
 

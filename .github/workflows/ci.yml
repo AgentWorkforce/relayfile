@@ -99,6 +99,14 @@ jobs:
         working-directory: packages/sdk/typescript
         run: npm run test
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Test compiled Bun SDK entry point
+        run: npm run test:bundle:bun --workspace=packages/sdk/typescript
+
   client-typecheck:
     name: Client Typecheck
     runs-on: ubuntu-latest
@@ -169,6 +177,69 @@ jobs:
           chmod +x bin/relayfile bin/relayfile-mount bin/relayfile-cli
           # The E2E harness builds and starts relayfile and relayfile-mount as part of the test flow.
           npx tsx scripts/e2e.ts --ci
+
+  backend-conformance:
+    name: Backend Conformance (Go oracle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Run deterministic conformance gates
+        env:
+          CI: "true"
+          E2E_TELEMETRY_DISABLED: "1"
+          RELAYFILE_CONFORMANCE_SEED: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: npm run test:conformance:local
+
+      - name: Upload conformance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-conformance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/conformance/
+          if-no-files-found: warn
+          retention-days: 14
+
+  release-tooling:
+    name: Release Tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Nothing here talks to git; don't leave the token in .git/config.
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Covers the registry-propagation handling in Create Release. These tests
+      # have no dependencies and must not need a network or an npm install —
+      # they are the guard against silently reintroducing the un-retried
+      # lockfile step that broke 0.10.51, 0.10.53 and 0.10.54.
+      - name: Test release scripts
+        run: npm run test:release
 
   workers-typecheck:
     name: Workers Typecheck

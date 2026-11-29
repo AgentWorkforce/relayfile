@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,102 @@ import (
 type watcherEvent struct {
 	path string
 	op   fsnotify.Op
+}
+
+func TestWatcherBasenameGuardMatchesRemoteRootMapping(t *testing.T) {
+	localDir := filepath.Join(t.TempDir(), "Docs")
+	rootWatcher, err := NewFileWatcher(localDir, func(string, fsnotify.Op) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rootWatcher.Close() })
+	if !rootWatcher.shouldSkip(filepath.Join("Docs", "page.md")) {
+		t.Fatal("root mount must retain the round-trip basename guard")
+	}
+
+	scopedWatcher, err := NewFileWatcherForTopology(localDir, "/notion/Docs", true, func(string, fsnotify.Op) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scopedWatcher.Close() })
+	if scopedWatcher.shouldSkip(filepath.Join("Docs", "page.md")) {
+		t.Fatal("non-root mount must not skip a legitimate basename-named descendant")
+	}
+	for _, relativePath := range []string{
+		filepath.Join("digests", "page.md"),
+		filepath.Join(".skills", "page.md"),
+		filepath.Join("node_modules", "package.json"),
+		"_PERMISSIONS.md",
+	} {
+		if scopedWatcher.shouldSkip(relativePath) {
+			t.Fatalf("non-root mount skipped legitimate provider descendant %q", relativePath)
+		}
+	}
+	if !scopedWatcher.shouldSkip(filepath.Join(".git", "config")) {
+		t.Fatal("non-root mount did not reserve local .git metadata")
+	}
+	exactSubtreeWatcher, err := NewFileWatcherForRemoteRoot(localDir, "/github", func(string, fsnotify.Op) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exactSubtreeWatcher.Close() })
+	if !exactSubtreeWatcher.shouldSkip(filepath.Join(".skills", "activity-summary.md")) {
+		t.Fatal("exact non-root mount did not reserve generated catalog artifact")
+	}
+	for _, relativePath := range []string{
+		filepath.Join("Digests", "page.md"),
+		filepath.Join("NODE_MODULES", "package.json"),
+	} {
+		if rootWatcher.shouldSkip(relativePath) {
+			t.Fatalf("root mount skipped case-distinct provider path %q", relativePath)
+		}
+	}
+	// Probe the same directory boundary that the watcher evaluates. Some
+	// filesystems can vary case behavior per mount/volume, so a separate
+	// temporary directory is not evidence about rootWatcher.localDir.
+	probeRoot := rootWatcher.localDir
+	if err := os.MkdirAll(probeRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(probeRoot, ".Git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, canonicalProbeErr := os.Stat(filepath.Join(probeRoot, ".git"))
+	caseInsensitive := canonicalProbeErr == nil
+	if canonicalProbeErr != nil && !errors.Is(canonicalProbeErr, os.ErrNotExist) {
+		t.Fatalf("inspect filesystem case behavior: %v", canonicalProbeErr)
+	}
+	if got := rootWatcher.shouldSkip(filepath.Join(".Git", "config")); got != caseInsensitive {
+		t.Fatalf("case-distinct infrastructure skip = %t, want filesystem case behavior %t", got, caseInsensitive)
+	}
+}
+
+func TestEphemeralAtomicSaveRelativePath(t *testing.T) {
+	for _, relativePath := range []string{
+		"src/main.go.writer-tmp-692",
+		"src/main.go.tmp-12345",
+		"src/.goutputstream-A1B2C3",
+		"src/.#main.go",
+		"src/.~lock.book.xlsx#",
+		"src/main.go___jb_tmp___",
+		"src/main.go.swp",
+		"src/main.go.tmp",
+		"src/main.go~",
+	} {
+		if !isEphemeralAtomicSaveRelativePath(relativePath) {
+			t.Errorf("expected ephemeral atomic-save path: %q", relativePath)
+		}
+	}
+	for _, relativePath := range []string{
+		"src/main.go",
+		"src/tmp-report.md",
+		"src/writer-tmp-notes.md",
+		"src/report.tmp.csv",
+	} {
+		if isEphemeralAtomicSaveRelativePath(relativePath) {
+			t.Errorf("unexpected ephemeral classification: %q", relativePath)
+		}
+	}
 }
 
 func startFileWatcher(t *testing.T, localDir string) (chan watcherEvent, context.CancelFunc, *FileWatcher) {
@@ -94,12 +191,70 @@ func TestWatcherCloseCancelsPendingDebounce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create file watcher: %v", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := watcher.Start(ctx); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+	if !watcher.Healthy() {
+		t.Fatal("started watcher should report healthy")
+	}
 
 	watcher.queueChange("notes.md", fsnotify.Write)
 	if err := watcher.Close(); err != nil {
 		t.Fatalf("close watcher: %v", err)
 	}
+	if watcher.Healthy() {
+		t.Fatal("closed watcher should report unhealthy")
+	}
 	assertNoWatcherEvents(t, events, 150*time.Millisecond)
+}
+
+func TestWatcherContextCancellationMarksWatcherUnhealthy(t *testing.T) {
+	localDir := t.TempDir()
+	watcher, err := NewFileWatcher(localDir, func(string, fsnotify.Op) {})
+	if err != nil {
+		t.Fatalf("create file watcher: %v", err)
+	}
+	defer watcher.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := watcher.Start(ctx); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+	if !watcher.Healthy() {
+		t.Fatal("started watcher should report healthy")
+	}
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for watcher.Healthy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if watcher.Healthy() {
+		t.Fatal("canceled watcher stayed healthy")
+	}
+}
+
+func TestWatcherBackendClosureMarksWatcherUnhealthy(t *testing.T) {
+	localDir := t.TempDir()
+	watcher, err := NewFileWatcher(localDir, func(string, fsnotify.Op) {})
+	if err != nil {
+		t.Fatalf("create file watcher: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := watcher.Start(ctx); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+	if err := watcher.watcher.Close(); err != nil {
+		t.Fatalf("close watcher backend: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for watcher.Healthy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if watcher.Healthy() {
+		t.Fatal("watcher stayed healthy after backend channel closure")
+	}
 }
 
 func TestWatcherStartReturnsLimitExceededWhenDirectoryBudgetExceeded(t *testing.T) {
@@ -117,6 +272,17 @@ func TestWatcherStartReturnsLimitExceededWhenDirectoryBudgetExceeded(t *testing.
 	err = watcher.Start(context.Background())
 	if !errors.Is(err, ErrWatcherLimitExceeded) {
 		t.Fatalf("expected watcher limit error, got %v", err)
+	}
+}
+
+func TestWatcherDirectoryBudgetCannotBeDisabledWithNonPositiveEnv(t *testing.T) {
+	for _, value := range []string{"0", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("RELAYFILE_MOUNT_MAX_WATCH_DIRS", value)
+			if got := watcherMaxDirsFromEnv(); got != defaultMaxWatchedDirs {
+				t.Fatalf("watcher limit for %q = %d, want safe default %d", value, got, defaultMaxWatchedDirs)
+			}
+		})
 	}
 }
 
@@ -718,6 +884,138 @@ func TestWatcherDebounce(t *testing.T) {
 	case extra := <-events:
 		t.Fatalf("expected one debounced event, got extra event: %s %s", extra.path, extra.op.String())
 	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+func TestWatcherAtomicDestinationUsesFastSettleDelay(t *testing.T) {
+	localDir := t.TempDir()
+	events := make(chan watcherEvent, 1)
+	watcher, err := NewFileWatcherForTopologyWithTimings(localDir, "/", false, FileWatcherTimings{
+		SettleDelay:       200 * time.Millisecond,
+		AtomicSettleDelay: 5 * time.Millisecond,
+	}, func(path string, op fsnotify.Op) {
+		if path == "atomic.txt" {
+			events <- watcherEvent{path: path, op: op}
+		}
+	})
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	t.Cleanup(func() { _ = watcher.Close() })
+
+	started := time.Now()
+	watcher.queueChange(".atomic.txt.tmp-1", fsnotify.Rename)
+	watcher.queueChange("atomic.txt", fsnotify.Create)
+	watcher.queueChange("atomic.txt", fsnotify.Write)
+	ev, ok := waitForWatcherEvent(t, events, 100*time.Millisecond)
+	if !ok {
+		t.Fatal("atomic destination event waited for the in-place settle window")
+	}
+	if elapsed := time.Since(started); elapsed >= 100*time.Millisecond {
+		t.Fatalf("atomic destination event took %s, want fast path", elapsed)
+	}
+	if ev.op&(fsnotify.Create|fsnotify.Write) != fsnotify.Create|fsnotify.Write {
+		t.Fatalf("atomic destination op = %s, want Create|Write", ev.op)
+	}
+}
+
+func TestWatcherRealAtomicRenameUsesFastSettleDelay(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("kqueue does not report the transient source rename; production uses polling on macOS")
+	}
+	localDir := t.TempDir()
+	parent := filepath.Join(localDir, "existing")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatalf("create watched parent: %v", err)
+	}
+	events := make(chan watcherEvent, 4)
+	watcher, err := NewFileWatcherForTopologyWithTimings(localDir, "/", false, FileWatcherTimings{
+		SettleDelay:       200 * time.Millisecond,
+		AtomicSettleDelay: 5 * time.Millisecond,
+	}, func(path string, op fsnotify.Op) {
+		if path == "existing/atomic.txt" {
+			events <- watcherEvent{path: path, op: op}
+		}
+	})
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = watcher.Close()
+	})
+	if err := watcher.Start(ctx); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+
+	temporary := filepath.Join(parent, "atomic.txt.writer-tmp-1")
+	if err := os.WriteFile(temporary, []byte("committed"), 0o644); err != nil {
+		t.Fatalf("write staging file: %v", err)
+	}
+	started := time.Now()
+	if err := os.Rename(temporary, filepath.Join(parent, "atomic.txt")); err != nil {
+		t.Fatalf("commit staging file: %v", err)
+	}
+	if _, ok := waitForWatcherEvent(t, events, 100*time.Millisecond); !ok {
+		t.Fatal("real atomic rename waited for the in-place settle window")
+	}
+	if elapsed := time.Since(started); elapsed >= 100*time.Millisecond {
+		t.Fatalf("real atomic rename took %s, want fast path", elapsed)
+	}
+}
+
+func TestWatcherInPlaceWriteKeepsConservativeSettleDelay(t *testing.T) {
+	localDir := t.TempDir()
+	events := make(chan watcherEvent, 1)
+	watcher, err := NewFileWatcherForTopologyWithTimings(localDir, "/", false, FileWatcherTimings{
+		SettleDelay:       80 * time.Millisecond,
+		AtomicSettleDelay: time.Millisecond,
+	}, func(path string, op fsnotify.Op) {
+		events <- watcherEvent{path: path, op: op}
+	})
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	t.Cleanup(func() { _ = watcher.Close() })
+
+	watcher.queueChange("streamed.txt", fsnotify.Write)
+	if _, ok := waitForWatcherEvent(t, events, 30*time.Millisecond); ok {
+		t.Fatal("in-place write escaped before its conservative settle window")
+	}
+	if ev, ok := waitForWatcherEvent(t, events, 150*time.Millisecond); !ok {
+		t.Fatal("in-place write did not arrive after its settle window")
+	} else if ev.op&fsnotify.Write == 0 {
+		t.Fatalf("in-place op = %s, want Write", ev.op)
+	}
+}
+
+func TestWatcherCoalescesOperationsAndFallsBackToSafeDelay(t *testing.T) {
+	localDir := t.TempDir()
+	events := make(chan watcherEvent, 1)
+	watcher, err := NewFileWatcherForTopologyWithTimings(localDir, "/", false, FileWatcherTimings{
+		SettleDelay:       80 * time.Millisecond,
+		AtomicSettleDelay: time.Millisecond,
+	}, func(path string, op fsnotify.Op) {
+		events <- watcherEvent{path: path, op: op}
+	})
+	if err != nil {
+		t.Fatalf("new watcher: %v", err)
+	}
+	t.Cleanup(func() { _ = watcher.Close() })
+
+	watcher.queueChange("mixed.txt", fsnotify.Create)
+	time.Sleep(5 * time.Millisecond)
+	watcher.queueChange("mixed.txt", fsnotify.Write)
+	if _, ok := waitForWatcherEvent(t, events, 30*time.Millisecond); ok {
+		t.Fatal("create+write burst incorrectly used the atomic fast path")
+	}
+	ev, ok := waitForWatcherEvent(t, events, 150*time.Millisecond)
+	if !ok {
+		t.Fatal("coalesced event not received")
+	}
+	if ev.op&(fsnotify.Create|fsnotify.Write) != fsnotify.Create|fsnotify.Write {
+		t.Fatalf("coalesced op = %s, want Create|Write", ev.op)
 	}
 }
 

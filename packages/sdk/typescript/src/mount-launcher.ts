@@ -12,28 +12,38 @@ import path from "node:path"
 import process from "node:process"
 import { RelayFileClient } from "./client.js"
 import { getRelayfileMountBinaryPath } from "./mount-path.js"
+import { assertExactMountLayout } from "./mount-layout-guard.js"
 import {
   CloudAbortError,
   MountModeUnavailableError,
+  MountMultiPathUnsupportedError,
   MountReadyTimeoutError,
   RelayfileSetupError
 } from "./setup-errors.js"
 import type {
   MountLocalLayout,
   MountLauncher,
+  CheckpointCapableMountLauncherInstance,
   MountLauncherInstance,
   MountLauncherStart,
   MountMode,
   MountSyncMode,
+  CheckpointAndSealInput,
   MountedWorkspaceStatus,
   ReadMountedWorkspaceStatusInput
 } from "./setup-types.js"
+import type { CheckpointSeal } from "./types.js"
 
 const DEFAULT_READY_POLL_INTERVAL_MS = 250
 const DEFAULT_STOP_TIMEOUT_MS = 10_000
 const LOG_ROTATION_MAX_BYTES = 10 * 1024 * 1024
 const LOG_ROTATION_FILES = 3
+const DEFAULT_CHECKPOINT_TIMEOUT_MS = 30_000
+const MAX_CHECKPOINT_OUTPUT_BYTES = 1024 * 1024
 const FUSE_UNAVAILABLE_SIGNATURE = "fuse mode is not available in this build"
+// relayfile-mount uses EX_TEMPFAIL only for the typed, resumable --once
+// bootstrap outcome. All other nonzero exits remain fatal.
+const INITIAL_BOOTSTRAP_INCOMPLETE_EXIT_CODE = 75
 
 interface DefaultMountLauncherOptions {
   spawnImpl?: typeof spawn
@@ -104,11 +114,19 @@ async function startRelayfileMount(
   input: MountLauncherStart,
   options: DefaultMountLauncherOptions
 ): Promise<MountLauncherInstance> {
-  const localDir = path.resolve(input.env.RELAYFILE_LOCAL_DIR ?? process.cwd())
+  const effectiveEnv = {
+    ...process.env,
+    ...input.env
+  }
+  assertExactMountLayout(effectiveEnv)
+  if ((effectiveEnv.RELAYFILE_MOUNT_PATHS_FILE ?? "").trim() !== "") {
+    throw new MountMultiPathUnsupportedError()
+  }
+  const localDir = path.resolve(effectiveEnv.RELAYFILE_LOCAL_DIR ?? process.cwd())
   const mountLocalDir = resolveMountLocalDir(
     localDir,
-    input.env.RELAYFILE_REMOTE_PATH,
-    input.env.RELAYFILE_MOUNT_LOCAL_LAYOUT
+    effectiveEnv.RELAYFILE_REMOTE_PATH,
+    effectiveEnv.RELAYFILE_MOUNT_LOCAL_LAYOUT
   )
   const relayDir = path.join(mountLocalDir, ".relay")
   const logPath = path.join(relayDir, "mount.log")
@@ -120,10 +138,7 @@ async function startRelayfileMount(
   const args = input.background === false ? ["--once"] : []
   const child = (options.spawnImpl ?? spawn)(command, args, {
     cwd: input.cwd ?? mountLocalDir,
-    env: {
-      ...process.env,
-      ...input.env
-    },
+    env: effectiveEnv,
     stdio: ["ignore", "pipe", "pipe"]
   })
 
@@ -142,17 +157,21 @@ async function startRelayfileMount(
     outputBuffer,
     input,
     localDir: mountLocalDir,
+    command,
+    effectiveEnv,
+    cwd: input.cwd ?? mountLocalDir,
+    spawnImpl: options.spawnImpl ?? spawn,
     now: options.now ?? Date.now,
     readyPollIntervalMs:
       options.readyPollIntervalMs ?? DEFAULT_READY_POLL_INTERVAL_MS
   })
 }
 
-class RelayfileMountProcessInstance implements MountLauncherInstance {
-  readonly pid?: number
+class RelayfileMountProcessInstance
+  implements CheckpointCapableMountLauncherInstance {
   readonly ready: Promise<void>
 
-  private readonly child: ChildProcess
+  private child: ChildProcess
   private readonly logStream: NodeJS.WritableStream
   private readonly pidPath: string
   private readonly outputBuffer: string[]
@@ -160,10 +179,20 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
   private readonly localDir: string
   private readonly now: () => number
   private readonly readyPollIntervalMs: number
+  private readonly command: string
+  private readonly effectiveEnv: NodeJS.ProcessEnv
+  private readonly cwd: string
+  private readonly spawnImpl: typeof spawn
 
   private exited = false
+  private exitCode: number | null = null
   private stopping?: Promise<void>
   private readyResolved = false
+  private checkpointPromise?: Promise<CheckpointSeal>
+
+  get stopped(): boolean {
+    return this.exited
+  }
 
   constructor(input: {
     child: ChildProcess
@@ -172,6 +201,10 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
     outputBuffer: string[]
     input: MountLauncherStart
     localDir: string
+    command: string
+    effectiveEnv: NodeJS.ProcessEnv
+    cwd: string
+    spawnImpl: typeof spawn
     now: () => number
     readyPollIntervalMs: number
   }) {
@@ -181,15 +214,20 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
     this.outputBuffer = input.outputBuffer
     this.input = input.input
     this.localDir = input.localDir
-    this.pid = input.child.pid ?? undefined
+    this.command = input.command
+    this.effectiveEnv = input.effectiveEnv
+    this.cwd = input.cwd
+    this.spawnImpl = input.spawnImpl
     this.now = input.now
     this.readyPollIntervalMs = input.readyPollIntervalMs
 
-    this.child.once("exit", () => {
-      this.exited = true
-    })
+    this.attachExitListener(input.child)
 
     this.ready = this.waitForReady()
+  }
+
+  get pid(): number | undefined {
+    return this.child.pid ?? undefined
   }
 
   async status(): Promise<MountedWorkspaceStatus> {
@@ -206,7 +244,13 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
       suggestedRefreshAt: null,
       pid: this.pid
     })
-    return this.exited ? { ...status, ready: false } : status
+    // A foreground --once child is expected to exit after publishing its
+    // final state. Preserve that ready state; daemon exits still make an
+    // otherwise-stale state unready.
+    return this.exited &&
+      (this.input.background !== false || this.exitCode !== 0)
+      ? { ...status, ready: false }
+      : status
   }
 
   async stop(): Promise<void> {
@@ -214,6 +258,63 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
       this.stopping = this.performStop()
     }
     await this.stopping
+  }
+
+  async checkpointAndSeal(input: CheckpointAndSealInput): Promise<CheckpointSeal> {
+    this.validateCheckpointPreconditions(input)
+    if (!this.checkpointPromise) {
+      this.checkpointPromise = this.performCheckpointAndSeal(input)
+    }
+    return this.checkpointPromise
+  }
+
+  private validateCheckpointPreconditions(input: CheckpointAndSealInput): void {
+    validateCheckpointInput(input)
+    if (normalizeMountMode(this.effectiveEnv.RELAYFILE_MOUNT_MODE) !== "poll") {
+      throw new RelayfileSetupError(
+        "checkpointAndSeal currently requires a poll-mode mount; a FUSE mount must remain running until daemon checkpoint IPC is available.",
+        "checkpoint_seal_mode_unavailable"
+      )
+    }
+    if (normalizeMountSyncMode(this.effectiveEnv.RELAYFILE_MOUNT_SYNC_MODE) === "pull-only") {
+      throw new RelayfileSetupError(
+        "checkpointAndSeal cannot drain a pull-only mount.",
+        "checkpoint_seal_mode_unavailable"
+      )
+    }
+    if (normalizeRemotePath(this.effectiveEnv.RELAYFILE_REMOTE_PATH ?? "/") !== "/") {
+      throw new RelayfileSetupError(
+        "checkpointAndSeal v1 requires a full-root (/) mount.",
+        "checkpoint_seal_root_unavailable"
+      )
+    }
+    const scopes = (this.effectiveEnv.RELAYFILE_MOUNT_SCOPES ?? "")
+      .split(/\s+/)
+      .map((scope) => scope.trim())
+      .filter(Boolean)
+    if (
+      !scopeGrants(scopes, "sync", "trigger") ||
+      !scopeGrants(scopes, "ops", "read") ||
+      !scopeGrantsFullRoot(scopes, "read") ||
+      !scopeGrantsFullRoot(scopes, "write")
+    ) {
+      throw new RelayfileSetupError(
+        "checkpointAndSeal requires sync:trigger, ops:read, and full-root fs:read/fs:write scopes.",
+        "checkpoint_seal_scope_unavailable"
+      )
+    }
+  }
+
+  private async performCheckpointAndSeal(input: CheckpointAndSealInput): Promise<CheckpointSeal> {
+    await this.ready
+    await this.stop()
+    return runCheckpointSealProcess({
+      command: this.command,
+      cwd: this.cwd,
+      env: this.effectiveEnv,
+      spawnImpl: this.spawnImpl,
+      input
+    })
   }
 
   private async waitForReady(): Promise<void> {
@@ -227,7 +328,15 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
       }
 
       const status = await this.status()
-      if (status.ready) {
+      // Foreground --once is authoritative only after the child exits 0. A
+      // prior run may have left a fresh-looking public state file behind, so
+      // accepting it while this attempt is still running (or after exit 75)
+      // would skip the resumable checkpoint retry contract.
+      if (
+        !this.stopping &&
+        status.ready &&
+        (this.input.background !== false || (this.exited && this.exitCode === 0))
+      ) {
         this.readyResolved = true
         return
       }
@@ -236,7 +345,54 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
         throw new MountModeUnavailableError("fuse")
       }
 
+      // A typed foreground yield is retryable only inside the caller's
+      // readiness budget. Once that budget is exhausted, report the public
+      // timeout contract and run normal shutdown cleanup instead of falling
+      // through to the generic early-exit error.
+      if (
+        !this.stopping &&
+        this.isResumableOnceExit() &&
+        this.now() >= timeoutAt
+      ) {
+        const error = new MountReadyTimeoutError(
+          this.localDir,
+          this.input.readyTimeoutMs
+        )
+        await this.stop()
+        throw error
+      }
+
       if (this.exited) {
+        if (
+          this.isResumableOnceExit() &&
+          !this.stopping &&
+          this.now() < timeoutAt
+        ) {
+          await delay(this.readyPollIntervalMs)
+          if (
+            this.stopping ||
+            this.input.signal?.aborted ||
+            this.now() >= timeoutAt
+          ) {
+            continue
+          }
+          await this.restartOnceMount()
+          continue
+        }
+        // A successful foreground --once process can exit immediately after
+        // publishing its final state. If the readiness poll overlaps that
+        // publication, give the state file the remainder of the existing
+        // readiness budget to become observable instead of reporting a false
+        // early-exit failure.
+        if (
+          this.input.background === false &&
+          this.exitCode === 0 &&
+          !this.stopping &&
+          this.now() < timeoutAt
+        ) {
+          await delay(this.readyPollIntervalMs)
+          continue
+        }
         throw this.buildEarlyExitError()
       }
 
@@ -270,6 +426,43 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
     )
   }
 
+  private isResumableOnceExit(): boolean {
+    return (
+      this.input.background === false &&
+      this.exitCode === INITIAL_BOOTSTRAP_INCOMPLETE_EXIT_CODE
+    )
+  }
+
+  private async restartOnceMount(): Promise<void> {
+    const child = this.spawnImpl(this.command, ["--once"], {
+      cwd: this.cwd,
+      env: this.effectiveEnv,
+      stdio: ["ignore", "pipe", "pipe"]
+    })
+    pipeChildOutput(child, this.logStream, this.outputBuffer, this.input)
+    this.child = child
+    this.exited = child.exitCode !== null
+    this.exitCode = child.exitCode
+    this.attachExitListener(child)
+    if (typeof child.pid === "number" && child.pid > 0) {
+      await writeAtomicFile(this.pidPath, `${child.pid}\n`)
+    }
+  }
+
+  private attachExitListener(child: ChildProcess): void {
+    if (child.exitCode !== null) {
+      this.exited = true
+      this.exitCode = child.exitCode
+    }
+    child.once("exit", (code) => {
+      // A late event from a previous resumable attempt must not mark its
+      // replacement as exited.
+      if (this.child !== child) return
+      this.exited = true
+      this.exitCode = code
+    })
+  }
+
   private async performStop(): Promise<void> {
     if (!this.exited && typeof this.child.pid === "number") {
       this.child.kill("SIGTERM")
@@ -285,6 +478,224 @@ class RelayfileMountProcessInstance implements MountLauncherInstance {
     this.logStream.end()
     await unlinkIfExists(this.pidPath)
   }
+}
+
+async function runCheckpointSealProcess(input: {
+  command: string
+  cwd: string
+  env: NodeJS.ProcessEnv
+  spawnImpl: typeof spawn
+  input: CheckpointAndSealInput
+}): Promise<CheckpointSeal> {
+  const { sessionId, generation, timeoutMs, ttlSeconds } = validateCheckpointInput(input.input)
+  const workspaceId = input.env.RELAYFILE_WORKSPACE?.trim() ?? ""
+  const root = normalizeRemotePath(input.env.RELAYFILE_REMOTE_PATH)
+
+  const args = [
+    "--checkpoint-and-seal",
+    "--checkpoint-session", sessionId,
+    "--checkpoint-generation", String(generation),
+    "--checkpoint-seal-ttl", `${ttlSeconds}s`,
+    "--timeout", `${timeoutMs}ms`
+  ]
+  const child = input.spawnImpl(input.command, args, {
+    cwd: input.cwd,
+    env: input.env,
+    stdio: ["ignore", "pipe", "pipe"]
+  })
+
+  return new Promise<CheckpointSeal>((resolve, reject) => {
+    let stdout = ""
+    let stderr = ""
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (error?: Error, seal?: CheckpointSeal): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      input.input.signal?.removeEventListener("abort", onAbort)
+      if (error) reject(error)
+      else resolve(seal!)
+    }
+    const append = (current: string, chunk: unknown): string => {
+      const next = current + (Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk))
+      if (Buffer.byteLength(next) > MAX_CHECKPOINT_OUTPUT_BYTES) {
+        child.kill("SIGKILL")
+        finish(new RelayfileSetupError("relayfile-mount checkpoint output exceeded 1 MiB.", "checkpoint_seal_invalid_output"))
+      }
+      return next
+    }
+    child.stdout?.on("data", (chunk) => { stdout = append(stdout, chunk) })
+    child.stderr?.on("data", (chunk) => { stderr = append(stderr, chunk) })
+    child.once("error", (error) => {
+      finish(new RelayfileSetupError(`relayfile-mount checkpoint failed to start: ${error.message}`, "checkpoint_seal_failed"))
+    })
+    child.once("exit", (code, signal) => {
+      if (settled) return
+      if (code !== 0) {
+        const detail = stderr.trim().slice(-2_000)
+        finish(new RelayfileSetupError(
+          `relayfile-mount checkpoint failed (${signal ?? `exit ${code ?? "unknown"}`})${detail ? `: ${detail}` : ""}`,
+          "checkpoint_seal_failed"
+        ))
+        return
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(stdout.trim())
+      } catch {
+        finish(new RelayfileSetupError("relayfile-mount returned malformed checkpoint JSON.", "checkpoint_seal_invalid_output"))
+        return
+      }
+      try {
+        finish(
+          undefined,
+          validateCheckpointSeal(parsed, workspaceId, root, sessionId, generation)
+        )
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+    const onAbort = (): void => {
+      child.kill("SIGKILL")
+      finish(new CloudAbortError("checkpointAndSeal"))
+    }
+    input.input.signal?.addEventListener("abort", onAbort, { once: true })
+    timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      finish(new RelayfileSetupError(`checkpointAndSeal timed out after ${timeoutMs}ms.`, "checkpoint_seal_timeout"))
+    }, timeoutMs)
+    timer.unref?.()
+  })
+}
+
+function validateCheckpointInput(input: CheckpointAndSealInput): {
+  sessionId: string
+  generation: number
+  timeoutMs: number
+  ttlSeconds: number
+} {
+  const sessionId =
+    typeof input.sessionId === "string" ? input.sessionId.trim() : ""
+  const generation = input.generation
+  const timeoutMs = input.timeoutMs ?? DEFAULT_CHECKPOINT_TIMEOUT_MS
+  const ttlSeconds = input.ttlSeconds ?? 60
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(sessionId)) {
+    throw new RelayfileSetupError(
+      "checkpointAndSeal requires a valid sessionId.",
+      "checkpoint_seal_invalid_input"
+    )
+  }
+  if (
+    !Number.isSafeInteger(generation) || generation <= 0 ||
+    !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 ||
+    !Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > 300
+  ) {
+    throw new RelayfileSetupError(
+      "checkpointAndSeal requires positive safe generation/timeout values and ttlSeconds <= 300.",
+      "checkpoint_seal_invalid_input"
+    )
+  }
+  if (input.signal?.aborted) {
+    throw new CloudAbortError("checkpointAndSeal")
+  }
+  return { sessionId, generation, timeoutMs, ttlSeconds }
+}
+
+function scopeGrants(
+  scopes: string[],
+  resource: string,
+  action: string
+): boolean {
+  const bare = `${resource}:${action}`
+  return scopes.some((scope) => {
+    if (scope === bare) return true
+    const [plane, grantedResource, grantedAction] = scope.split(":", 4)
+    return (
+      (plane === "relayfile" || plane === "*") &&
+      (grantedResource === resource || grantedResource === "*") &&
+      (grantedAction === action || grantedAction === "*")
+    )
+  })
+}
+
+function scopeGrantsFullRoot(
+  scopes: string[],
+  action: "read" | "write"
+): boolean {
+  const relevantNarrowScopes: string[] = []
+  for (const scope of scopes) {
+    const parsed = parseStructuredScope(scope)
+    if (!parsed) continue
+    const { plane, resource, action: grantedAction, path: scopePath } = parsed
+    const actionMatches =
+      grantedAction === action ||
+      grantedAction === "*" ||
+      grantedAction === "manage"
+    if (!actionMatches) continue
+    if (
+      (plane === "relayfile" || plane === "*") &&
+      (resource === "fs" || resource === "*")
+    ) {
+      if (scopePath === undefined || scopePath.trim() === "*") return true
+      relevantNarrowScopes.push(scopePath.trim())
+      continue
+    }
+    if (plane === "workspace") {
+      if (scopePath === undefined || scopePath.trim() === "*") return true
+      relevantNarrowScopes.push(scopePath.trim())
+    }
+  }
+  if (relevantNarrowScopes.some((scopePath) => scopePath === "/**")) {
+    return true
+  }
+  return relevantNarrowScopes.length === 0 && scopes.includes(`fs:${action}`)
+}
+
+function parseStructuredScope(scope: string): {
+  plane: string
+  resource: string
+  action: string
+  path?: string
+} | null {
+  const first = scope.indexOf(":")
+  const second = first < 0 ? -1 : scope.indexOf(":", first + 1)
+  if (first < 1 || second <= first + 1) return null
+  const third = scope.indexOf(":", second + 1)
+  return {
+    plane: scope.slice(0, first),
+    resource: scope.slice(first + 1, second),
+    action: scope.slice(second + 1, third < 0 ? undefined : third),
+    path: third < 0 ? undefined : scope.slice(third + 1)
+  }
+}
+
+function validateCheckpointSeal(
+  value: unknown,
+  workspaceId: string,
+  root: string,
+  sessionId: string,
+  generation: number
+): CheckpointSeal {
+  if (!value || typeof value !== "object") {
+    throw new RelayfileSetupError("relayfile-mount returned an invalid checkpoint seal.", "checkpoint_seal_invalid_output")
+  }
+  const seal = value as Partial<CheckpointSeal>
+  const strings = [seal.sealId, seal.sealToken, seal.workspaceId, seal.root, seal.digest, seal.workspaceRevision, seal.eventCursor, seal.issuedAt, seal.expiresAt]
+  if (
+    strings.some((field) => typeof field !== "string") ||
+    seal.sealToken!.trim() === "" ||
+    seal.workspaceId !== workspaceId ||
+    normalizeRemotePath(seal.root) !== root ||
+    seal.sessionId !== sessionId ||
+    seal.generation !== generation ||
+    !seal.digest!.startsWith("sha256:") ||
+    Number.isNaN(Date.parse(seal.issuedAt!)) ||
+    Number.isNaN(Date.parse(seal.expiresAt!))
+  ) {
+    throw new RelayfileSetupError("relayfile-mount returned an unbound or incomplete checkpoint seal.", "checkpoint_seal_invalid_output")
+  }
+  return seal as CheckpointSeal
 }
 
 function pipeChildOutput(
@@ -376,7 +787,11 @@ function normalizeMountLocalLayout(layout?: string): MountLocalLayout {
 }
 
 function normalizeMountSyncMode(mode?: string): MountSyncMode {
-  return mode === "write-only" ? "write-only" : "mirror"
+  return mode === "pull-only"
+    ? "pull-only"
+    : mode === "write-only"
+      ? "write-only"
+      : "mirror"
 }
 
 function resolveMountLocalDir(

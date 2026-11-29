@@ -12,6 +12,8 @@
  *
  *   # Against an already-running server:
  *   RELAYFILE_BASE_URL=https://your-cloud.workers.dev npx tsx scripts/conformance.ts --remote
+ *   # Set RELAYFILE_CONFORMANCE_WORKSPACE for a known tenant or
+ *   # RELAYFILE_CONFORMANCE_SEED for a deterministic generated tenant.
  *
  *   # CI mode:
  *   npx tsx scripts/conformance.ts --ci
@@ -40,8 +42,22 @@ const BASE_URL = process.env.RELAYFILE_BASE_URL || `http://127.0.0.1:${PORT}`;
 const REQUESTED_LOCAL_SERVER_BINARY = process.env.RELAYFILE_CONFORMANCE_BINARY
   ? resolve(process.env.RELAYFILE_CONFORMANCE_BINARY)
   : undefined;
-const WORKSPACE = `conformance-${Date.now()}`;
+const WORKSPACE = resolveWorkspace();
 const DISABLE_SHARED_SECRET_JWT_ENV = `RELAYFILE_VERIFIER_ACCEPT_HS${256}`;
+
+function resolveWorkspace(): string {
+  const explicit = process.env.RELAYFILE_CONFORMANCE_WORKSPACE?.trim();
+  if (explicit) return explicit;
+  const seed = process.env.RELAYFILE_CONFORMANCE_SEED?.trim();
+  if (seed) {
+    if (!/^[A-Za-z0-9._-]{1,80}$/u.test(seed) || seed === "." || seed === "..") {
+      throw new Error("RELAYFILE_CONFORMANCE_SEED must match [A-Za-z0-9._-]{1,80} and cannot be . or ..");
+    }
+    return `conformance-${seed}`;
+  }
+  if (REMOTE) return `conformance-${Date.now()}`;
+  return 'conformance-legacy-v1';
+}
 
 // ---------------------------------------------------------------------------
 // Terminal output
@@ -182,12 +198,13 @@ function errorCode(data: any): string | undefined {
   return typeof raw === 'string' ? raw : undefined;
 }
 
-class SkippedTest extends Error {}
 
 function skipCloudOnlyWebhookRoute(testName: string, response: { status: number }): boolean {
   if (response.status !== 404) return false;
-  throw new SkippedTest(`${testName} skipped: webhook subscription routes are not implemented by this server`);
+  throw new SkippedTest(`${testName}: webhook subscription routes are not implemented by this server`);
 }
+
+class SkippedTest extends Error {}
 
 // ---------------------------------------------------------------------------
 // Process management
@@ -259,7 +276,9 @@ async function startServer(): Promise<void> {
       RELAYFILE_BACKEND_PROFILE: 'memory',
       RELAYAUTH_JWKS_URL: rs256Auth?.jwksUrl ?? '',
       [DISABLE_SHARED_SECRET_JWT_ENV]: 'false',
+      RELAYFILE_INTERNAL_HMAC_SECRET: 'conformance-local-internal-secret-not-production',
       RELAYFILE_EXTERNAL_WRITEBACK: 'true',
+      E2E_TELEMETRY_DISABLED: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -336,7 +355,7 @@ async function test(name: string, fn: () => Promise<void>) {
     passed.push(name);
   } catch (err) {
     if (err instanceof SkippedTest) {
-      log('⏭️ ', err.message);
+      log('⏭️ ', `${YELLOW}${err.message}${R}`);
       skipped.push(name);
       return;
     }
@@ -652,8 +671,7 @@ async function runSuite() {
 
   await test('WebSocket upgrade and catch-up events', async () => {
     if (typeof globalThis.WebSocket === 'undefined') {
-      log('⏭️ ', 'Skipping WebSocket test (Node < 22)');
-      return;
+      throw new SkippedTest('WebSocket upgrade and catch-up events: Node < 22 has no global WebSocket');
     }
 
     // NOTE: Passing JWT in query string is a known security concern (tokens may appear
@@ -846,6 +864,8 @@ Environment:
   RELAYFILE_BASE_URL  Base URL when using --remote
   RELAYFILE_PORT      Local server port when not using --remote
   RELAYFILE_CONFORMANCE_BINARY  Optional non-existent local server binary path (never overwritten)
+  RELAYFILE_CONFORMANCE_WORKSPACE  Explicit workspace (remote otherwise creates a fresh one)
+  RELAYFILE_CONFORMANCE_SEED       Deterministic workspace suffix when no explicit workspace is set
 `);
     return;
   }
@@ -863,6 +883,7 @@ ${B}${CYAN}╔══════════════════════
   log('🌐', `Server: ${B}${BASE_URL}${R}`);
   log('🔑', `JWKS:   ${B}${rs256Auth.jwksUrl}${R}`);
   log('⚙️ ', `Mode:   ${B}${REMOTE ? 'Remote' : 'Local'} ${CI ? '(CI)' : ''}${R}`);
+  log('🗂️ ', `Workspace: ${B}${WORKSPACE}${R}`);
 
   try {
     await startServer();

@@ -3,6 +3,19 @@ import {
   type AdminSyncStatusResponse,
   type BulkWriteInput,
   type BulkWriteResponse,
+  type CheckpointSeal,
+  type CheckpointSealRetentionRecord,
+  type CheckpointSealRetentionSummary,
+  type GetAdminCheckpointSealRetentionOptions,
+  type ReconcileAdminCheckpointSealSourceInput,
+  type ConsumedCheckpointSeal,
+  type IssueCheckpointSealInput,
+  type ConsumeCheckpointSealInput,
+  type RecoverConsumedCheckpointSealInput,
+  type VerifyCheckpointSealInput,
+  type CheckpointSealOwnership,
+  type HandbackCheckpointSealInput,
+  type ResumeCheckpointSealInput,
   type BackendStatusResponse,
   type AckResponse,
   type CommitForkInput,
@@ -39,12 +52,17 @@ import {
   type ListWebhooksOptions,
   type ListDurableResourceSubscriptionsOptions,
   type ListTreeOptions,
+  type MergeConflictDetail,
+  type MergeFileInput,
+  type MergeFileResponse,
   type OperationFeedResponse,
   type OperationStatusResponse,
   type QueuedResponse,
   type ResourceAtEventResult,
   type ReadFileInput,
   type QueryFilesOptions,
+  type RebaseForkInput,
+  type RebaseForkResponse,
   type RegisterWebhookInput,
   type RegisterWebhookResponse,
   type RelayFileReadCacheOptions,
@@ -74,8 +92,15 @@ import {
 } from "./types.js";
 import type { ForkHandle } from "@relayfile/core";
 import { RelayFileSync, normalizeFilesystemEvent } from "./sync.js";
+import { createRelayfileCloudAccessTokenProvider } from "./cloud-token-provider.js";
+import {
+  createRelayauthPathTokenAccessTokenProvider,
+  isRelayauthRefreshToken
+} from "./relayauth-token-provider.js";
 import {
   InvalidStateError,
+  MergeConflictError,
+  ParentMovedError,
   PayloadTooLargeError,
   QueueFullError,
   RelayFileApiError,
@@ -89,6 +114,103 @@ import {
  * `{ workspace_id: "ws_123", agent_name: "review-bot", aud: ["relayfile"] }`
  */
 export type AccessTokenProvider = string | (() => string | Promise<string>);
+
+/**
+ * An access+refresh token pair (e.g. `RELAYFILE_ACCESS_TOKEN` +
+ * `RELAYFILE_REFRESH_TOKEN`). Pass this as `token` and the client auto-wraps it
+ * in the correct rotating provider — a RelayAuth `relay_pa` pair refreshes at
+ * RelayAuth, a Cloud device-auth pair at Cloud — so the short access token is
+ * rotated automatically.
+ *
+ * Rotation is in-memory: on refresh the refresh token rotates too and the old
+ * one is revoked, so the pair you passed here (e.g. the one in your `.env`) is
+ * spent after the first refresh. In a long-lived process this is invisible, but
+ * a process that restarts (a redeploy, a new worker) will reload the original,
+ * now-revoked pair and fail with `invalid_grant` / "refresh token revoked".
+ * Supply {@link RelayFileClientOptions.onTokens} to persist each rotated pair so
+ * the next process boots from a live credential.
+ */
+export interface RelayFileTokenPair {
+  accessToken: string;
+  refreshToken: string;
+  /** ISO expiry of the access token; derived from its `exp` claim when omitted. */
+  accessTokenExpiresAt?: string;
+  refreshTokenExpiresAt?: string;
+  /** RelayAuth base URL; derived from the refresh token's `iss` when omitted. */
+  relayauthUrl?: string;
+  /** Cloud API URL for a Cloud device-auth pair. */
+  apiUrl?: string;
+}
+
+/**
+ * Called after the client rotates the access+refresh {@link RelayFileTokenPair}.
+ * Persist the new pair (e.g. write it back to your secret store / `.env`) so a
+ * later process starts from a live credential instead of the revoked original.
+ * The callback is best-effort and retried on the next request until it succeeds;
+ * a throw is swallowed (the in-memory access token stays usable) but leaves the
+ * pair unpersisted, so make it durable.
+ */
+export type RelayFileTokenPersister = (
+  tokens: RelayFileTokenPair
+) => void | Promise<void>;
+
+// Resolve the `token` option into a concrete AccessTokenProvider. A string or
+// function is used as-is; a token PAIR is auto-wrapped in the rotating provider
+// that matches the refresh token's issuer. When `onTokens` is supplied, each
+// rotated pair is handed back so the caller can persist it across restarts.
+function resolveTokenOption(
+  token: AccessTokenProvider | RelayFileTokenPair,
+  onTokens?: RelayFileTokenPersister
+): AccessTokenProvider {
+  if (typeof token === "string" || typeof token === "function") {
+    return token;
+  }
+  if (isRelayauthRefreshToken(token.refreshToken)) {
+    return createRelayauthPathTokenAccessTokenProvider(
+      {
+        accessToken: token.accessToken,
+        refreshToken: token.refreshToken,
+        accessTokenExpiresAt: token.accessTokenExpiresAt,
+        refreshTokenExpiresAt: token.refreshTokenExpiresAt,
+        relayauthUrl: token.relayauthUrl
+      },
+      onTokens
+        ? {
+            onTokens: (rotated) =>
+              onTokens({
+                accessToken: rotated.accessToken,
+                refreshToken: rotated.refreshToken,
+                accessTokenExpiresAt: rotated.accessTokenExpiresAt,
+                refreshTokenExpiresAt: rotated.refreshTokenExpiresAt,
+                relayauthUrl: rotated.relayauthUrl
+              })
+          }
+        : undefined
+    );
+  }
+  return createRelayfileCloudAccessTokenProvider(
+    {
+      apiUrl: token.apiUrl,
+      accessToken: token.accessToken,
+      refreshToken: token.refreshToken,
+      // The cloud provider treats an unparseable expiry as "refresh now".
+      accessTokenExpiresAt: token.accessTokenExpiresAt ?? "",
+      refreshTokenExpiresAt: token.refreshTokenExpiresAt
+    },
+    onTokens
+      ? {
+          onTokens: (rotated) =>
+            onTokens({
+              accessToken: rotated.accessToken,
+              refreshToken: rotated.refreshToken,
+              accessTokenExpiresAt: rotated.accessTokenExpiresAt,
+              refreshTokenExpiresAt: rotated.refreshTokenExpiresAt,
+              apiUrl: rotated.apiUrl
+            })
+        }
+      : undefined
+  );
+}
 
 export interface RelayFileRetryOptions {
   maxRetries?: number;
@@ -117,12 +239,24 @@ export interface RelayFileClientOptions {
   /** API base URL. Defaults to https://api.relayfile.dev */
   baseUrl?: string;
   /**
-   * Bearer token or token factory for SDK requests.
+   * Bearer token, token factory, or an access+refresh {@link RelayFileTokenPair}
+   * for SDK requests. A pair is auto-wrapped in a rotating provider (RelayAuth
+   * `relay_pa` pairs refresh at RelayAuth, Cloud pairs at Cloud), so the short
+   * access token is renewed automatically.
    *
    * Relayfile-authenticated JWTs should include `workspace_id`, `agent_name`,
    * and `aud` containing `relayfile`.
    */
-  token: AccessTokenProvider;
+  token: AccessTokenProvider | RelayFileTokenPair;
+  /**
+   * Persistence hook for a rotating {@link RelayFileTokenPair}. Called with the
+   * new pair each time the access token is refreshed (the refresh token rotates
+   * too). Write it back to your secret store so a process that restarts reloads a
+   * live credential instead of the spent original — without this, a `token` pair
+   * survives only within one process lifetime. Ignored when `token` is a string
+   * or token factory (that provider owns its own rotation).
+   */
+  onTokens?: RelayFileTokenPersister;
   fetchImpl?: typeof fetch;
   userAgent?: string;
   retry?: RelayFileRetryOptions;
@@ -179,6 +313,16 @@ const DEFAULT_RETRY_OPTIONS: NormalizedRetryOptions = {
   jitterRatio: 0.2
 };
 
+/**
+ * Hard ceiling for a *server-advertised* retry delay (a 429 body's
+ * `details.retryAfterSeconds`). `maxDelayMs` bounds our OWN exponential
+ * backoff; an explicit server instruction ("retry after N seconds") is honored
+ * above that cap — truncating it just retries into the same overloaded resource
+ * and burns the retry budget — but is still bounded here so a pathological or
+ * hostile value cannot stall the client indefinitely.
+ */
+const RETRY_AFTER_MAX_MS = 30_000;
+
 const DEFAULT_CHANGE_COALESCE_MS = 200;
 const DEFAULT_CHANGE_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_CHANGE_LOG_MAX_ENTRIES = 10_000;
@@ -195,6 +339,11 @@ interface StreamStartOptions {
 interface JwtClaimsShape {
   workspace_id?: unknown;
   agent_name?: unknown;
+  // Minted delegated tokens (relay_pa_*) emit the workspace under `wks` and the
+  // agent under `sub` ("agent_<name>") rather than the canonical claim names.
+  wks?: unknown;
+  workspace?: unknown;
+  sub?: unknown;
 }
 
 interface ChangeEventWireShape {
@@ -226,48 +375,109 @@ const changeLogSettings = new WeakMap<RelayFileClient, NormalizedChangeLogOption
 const pendingChangeHydrations = new WeakMap<RelayFileClient, Map<string, Map<string, Promise<CachedChangeRecord | null>>>>();
 const fileReadCaches = new WeakMap<RelayFileClient, FileReadCache | false>();
 
-const DEFAULT_READ_CACHE_TTL_MS = 5_000;
-const DEFAULT_READ_CACHE_MAX_ENTRIES = 500;
+const DEFAULT_READ_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
-interface ReadCacheEntry {
-  value: FileReadResponse;
-  expiresAt: number;
+// Content bytes are deduplicated by (hash, encoding); everything else in a
+// read response (revision, path, semantics, ...) is per-path metadata and is
+// kept per cache key so two paths with identical bytes never swap metadata.
+interface ReadCacheObject {
+  content: string;
+  bytes: number;
+  refs: Set<string>;
 }
 
+interface ReadCachePathEntry {
+  meta: Omit<FileReadResponse, "content">;
+  objectKey: string;
+  /** Exact ETag the server returned for this path; opaque, echoed verbatim. */
+  etag: string;
+}
+
+// The ETag a read response arrived with. The server's ETag is opaque (it may
+// encode more than the content hash, e.g. the revision), so the client never
+// derives it from `contentHash`; it stores the header it was given and sends
+// it back unchanged in If-None-Match.
+const readResponseEtags = new WeakMap<FileReadResponse, string>();
+
 class FileReadCache {
-  private readonly ttlMs: number;
-  private readonly maxEntries: number;
-  private readonly entries = new Map<string, ReadCacheEntry>();
+  private readonly maxBytes: number;
+  private totalBytes = 0;
+  private readonly objects = new Map<string, ReadCacheObject>();
+  private readonly paths = new Map<string, ReadCachePathEntry>();
   private readonly inFlight = new Map<string, Promise<FileReadResponse>>();
 
   constructor(options?: RelayFileReadCacheOptions) {
-    this.ttlMs = options?.ttlMs ?? DEFAULT_READ_CACHE_TTL_MS;
-    this.maxEntries = options?.maxEntries ?? DEFAULT_READ_CACHE_MAX_ENTRIES;
+    this.maxBytes = Math.max(0, Math.floor(options?.maxBytes ?? DEFAULT_READ_CACHE_MAX_BYTES));
   }
 
-  get(key: string): FileReadResponse | undefined {
-    const entry = this.entries.get(key);
+  get(key: string): { value: FileReadResponse; etag: string } | undefined {
+    const entry = this.paths.get(key);
     if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
-      this.entries.delete(key);
+    const object = this.objects.get(entry.objectKey);
+    if (!object) {
+      this.paths.delete(key);
       return undefined;
     }
-    return entry.value;
+    this.objects.delete(entry.objectKey);
+    this.objects.set(entry.objectKey, object);
+    return { value: { ...entry.meta, content: object.content }, etag: entry.etag };
   }
 
-  set(key: string, value: FileReadResponse): void {
-    if (this.entries.size >= this.maxEntries && !this.entries.has(key)) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest !== undefined) {
-        this.entries.delete(oldest);
-      }
+  set(key: string, value: FileReadResponse, etag: string | undefined): void {
+    this.deletePath(key);
+    // Only responses carrying both a server ETag (to revalidate with
+    // If-None-Match on every read) and a content hash (to key the byte store)
+    // are retained. Anything else cannot be revalidated, so it is never served
+    // from the cache.
+    const hash = normalizeContentHash(value.contentHash);
+    if (!hash || !etag || this.maxBytes === 0) return;
+    const objectKey = `${hash}:${value.encoding ?? "utf-8"}`;
+    let object = this.objects.get(objectKey);
+    if (object) {
+      this.objects.delete(objectKey);
+    } else {
+      const bytes = value.encoding === "base64"
+        ? Math.floor(value.content.length * 3 / 4) - (value.content.endsWith("==") ? 2 : value.content.endsWith("=") ? 1 : 0)
+        : new TextEncoder().encode(value.content).byteLength;
+      object = { content: value.content, bytes, refs: new Set() };
+      this.totalBytes += bytes;
     }
-    this.entries.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+    object.refs.add(key);
+    this.objects.set(objectKey, object);
+    const { content: _content, ...meta } = value;
+    this.paths.set(key, { meta, objectKey, etag });
+    while (this.totalBytes > this.maxBytes && this.objects.size > 0) {
+      const oldest = this.objects.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteObject(oldest);
+    }
+  }
+
+  private deletePath(key: string): void {
+    const entry = this.paths.get(key);
+    if (!entry) return;
+    this.paths.delete(key);
+    const object = this.objects.get(entry.objectKey);
+    if (!object) return;
+    object.refs.delete(key);
+    if (object.refs.size === 0) this.deleteObject(entry.objectKey);
+  }
+
+  private deleteObject(objectKey: string): void {
+    const object = this.objects.get(objectKey);
+    if (!object) return;
+    this.objects.delete(objectKey);
+    this.totalBytes -= object.bytes;
+    for (const key of object.refs) this.paths.delete(key);
   }
 
   evict(workspaceId: string, path: string): void {
-    this.entries.delete(`${workspaceId}:${path}`);
-    this.inFlight.delete(`${workspaceId}:${path}`);
+    for (const key of [...this.paths.keys()]) {
+      if (key.startsWith(`${workspaceId}:`) && key.endsWith(`:${path}`)) this.deletePath(key);
+    }
+    for (const key of this.inFlight.keys()) {
+      if (key.startsWith(`${workspaceId}:`) && key.endsWith(`:${path}`)) this.inFlight.delete(key);
+    }
   }
 
   getInFlight(key: string): Promise<FileReadResponse> | undefined {
@@ -280,7 +490,7 @@ class FileReadCache {
       (result) => {
         if (this.inFlight.get(key) === promise) {
           this.inFlight.delete(key);
-          this.set(key, result);
+          this.set(key, result, readResponseEtags.get(result));
         }
       },
       () => {
@@ -292,10 +502,40 @@ class FileReadCache {
   }
 }
 
+function normalizeContentHash(hash: string | undefined): string | undefined {
+  const value = hash?.trim().replace(/^sha256:/i, "").toLowerCase();
+  return value && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+}
+
 function getFileReadCache(client: RelayFileClient): FileReadCache | false {
   const cached = fileReadCaches.get(client);
   if (cached !== undefined) return cached;
   return false;
+}
+
+async function withFileReadCacheInvalidated<T>(
+  client: RelayFileClient,
+  workspaceId: string,
+  paths: readonly string[],
+  attempt: () => Promise<T>
+): Promise<T> {
+  const cache = getFileReadCache(client);
+  if (cache === false) return attempt();
+
+  const evict = () => {
+    for (const path of paths) {
+      cache.evict(workspaceId, path);
+    }
+  };
+
+  // The attempt itself invalidates our knowledge, before its outcome is known.
+  evict();
+  try {
+    return await attempt();
+  } finally {
+    // A concurrent read can repopulate while the request is in flight.
+    evict();
+  }
 }
 
 function initFileReadCache(client: RelayFileClient, options: RelayFileClientOptions): void {
@@ -486,7 +726,10 @@ class RelayFileWebSocketConnection implements WebSocketConnection {
     });
 
     socket.addEventListener("error", (event) => {
-      const errorEvent = event instanceof ErrorEvent && event.error instanceof Error ? event.error : event;
+      const errorEvent =
+        typeof ErrorEvent !== "undefined" && event instanceof ErrorEvent && event.error instanceof Error
+          ? event.error
+          : event;
       for (const handler of this.handlers.error) {
         handler(errorEvent);
       }
@@ -628,7 +871,13 @@ class RelayFileChangeSubscription {
     private readonly options?: SubscribeOptions
   ) {
     this.globPatterns = globs.map((pattern) => normalizeChangePattern(pattern));
-    this.pathScopes = options?.pathScope?.length ? options.pathScope.map((pattern) => normalizeChangePattern(pattern)) : null;
+    // A wildcard-free pathScope entry (e.g. "/ramp/transactions") is a DIRECTORY
+    // SUBTREE scope: expand it into the exact path plus its "/**" subtree filter
+    // so it matches the directory and everything under it. A bare path is never
+    // exact-file; use a glob for that. See expandDirectoryScope for the rule.
+    this.pathScopes = options?.pathScope?.length
+      ? options.pathScope.flatMap((pattern) => expandDirectoryScope(normalizeChangePattern(pattern)))
+      : null;
     this.shouldCoalesce = (options?.coalesce ?? "fire-once") !== "none";
     this.coalesceMs = Math.max(0, Math.floor(options?.coalesceMs ?? DEFAULT_CHANGE_COALESCE_MS));
   }
@@ -1005,6 +1254,46 @@ function normalizeChangePattern(pattern: string): string[] {
   return segments;
 }
 
+/**
+ * A wildcard-free `pathScope` entry is DEFINED as a DIRECTORY SUBTREE scope: it
+ * matches the path itself AND everything under it. To scope to an exact file,
+ * pass that exact path as a glob in the first `subscribe(globs, ...)` argument
+ * (the `globs` list is matched exactly unless an entry has a `*`/`**` wildcard);
+ * a bare `pathScope` path is never exact-file. This is a deliberate API-design
+ * choice (Option A), not an
+ * accident of the server matcher: it makes the common "watch this directory"
+ * intent Just Work and avoids a silent zero-event foot-gun.
+ *
+ * Why it MUST be subtree, and why "exact-file" is not a safe alternative:
+ * Relayfile creates descendants under file-looking paths (e.g.
+ * `/linear/issues/ENG-1.json/replies/draft.json`), so a bare path can never be
+ * assumed to name a leaf. Treating a wildcard-free entry as directory-scope is
+ * the only consistent rule.
+ *
+ * The data plane (see `webSocketPathMatches` in internal/httpapi/websocket.go)
+ * matches a `path=` filter against an event path with these semantics:
+ *   - exact match: `path` == the event path, OR
+ *   - trailing `**`: `/ramp/transactions/**` matches any STRICT descendant, OR
+ *   - per-segment `*` wildcards, requiring equal segment counts otherwise.
+ * A bare directory prefix like `/ramp/transactions` (no wildcard) would
+ * therefore match ONLY an event whose path is exactly `/ramp/transactions` —
+ * ZERO children — so a caller scoping to `["/ramp/transactions"]` opens a WS
+ * that silently receives no events (proven: `path=/ramp/transactions` -> 0
+ * events; `/**` -> 6). The same count-must-match rule in `matchChangeSegments`
+ * makes the client-side filter agree, so the miss would be doubly silent.
+ *
+ * Implementation: for a wildcard-free entry, emit BOTH the exact path AND the
+ * `.../**` subtree filter — the union matches the directory node itself plus its
+ * entire subtree. Entries that already contain a `*`/`**` wildcard are honored
+ * verbatim — an intentionally precise glob is never broadened.
+ */
+function expandDirectoryScope(segments: string[]): string[][] {
+  if (segments.some((segment) => segment === "*" || segment === "**")) {
+    return [segments];
+  }
+  return [segments, [...segments, "**"]];
+}
+
 function normalizeChangePath(path: string): string[] {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const trimmed = normalized.replace(/\/+$/, "");
@@ -1050,7 +1339,14 @@ function getWorkspaceIdFromToken(token: string): string | undefined {
   }
   try {
     const parsed = JSON.parse(decodeBase64Url(parts[1] ?? "")) as JwtClaimsShape;
-    return typeof parsed.workspace_id === "string" && parsed.workspace_id.length > 0 ? parsed.workspace_id : undefined;
+    // Prefer the canonical `workspace_id` claim; fall back to the `wks` claim
+    // minted delegated tokens (relay_pa_*) actually carry, then `workspace`.
+    for (const candidate of [parsed.workspace_id, parsed.wks, parsed.workspace]) {
+      if (typeof candidate === "string" && candidate.length > 0) {
+        return candidate;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -1063,7 +1359,15 @@ function getAgentIdFromToken(token: string): string | undefined {
   }
   try {
     const parsed = JSON.parse(decodeBase64Url(parts[1] ?? "")) as JwtClaimsShape;
-    return typeof parsed.agent_name === "string" && parsed.agent_name.length > 0 ? parsed.agent_name : undefined;
+    if (typeof parsed.agent_name === "string" && parsed.agent_name.length > 0) {
+      return parsed.agent_name;
+    }
+    // Minted delegated tokens omit `agent_name` and carry the agent as the JWT
+    // subject, e.g. sub: "agent_gil-ramp-bookkeeper".
+    if (typeof parsed.sub === "string" && parsed.sub.startsWith("agent_") && parsed.sub.length > "agent_".length) {
+      return parsed.sub.slice("agent_".length);
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -1451,7 +1755,7 @@ export class RelayFileClient {
 
   constructor(options: RelayFileClientOptions) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_RELAYFILE_BASE_URL).replace(/\/+$/, "");
-    this.tokenProvider = options.token;
+    this.tokenProvider = resolveTokenOption(options.token, options.onTokens);
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
     this.userAgent = options.userAgent;
     this.retryOptions = normalizeRetryOptions(options.retry);
@@ -1520,22 +1824,32 @@ export class RelayFileClient {
     const cacheRaw = getFileReadCache(this);
     // Skip cache for fork-scoped reads (isolated state) and when cache is disabled.
     const cache: FileReadCache | undefined = cacheRaw !== false ? cacheRaw : undefined;
-    const cacheKey = (cache && !input.forkId) ? `${input.workspaceId}:${input.path}` : undefined;
+    const cacheKey = cache ? `${input.workspaceId}:${input.forkId ?? ""}:${input.path}` : undefined;
 
     if (cache && cacheKey) {
-      const hit = cache.get(cacheKey);
-      if (hit) return hit;
       const pending = cache.getInFlight(cacheKey);
       if (pending) return pending;
     }
 
     const query = buildQuery({ path: input.path, forkId: input.forkId });
-    const fetch = this.request<FileReadResponse>({
+    const cached = cache && cacheKey ? cache.get(cacheKey) : undefined;
+    const fetch = this.performRequest({
       method: "GET",
       path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/file${query}`,
+      headers: cached ? { "If-None-Match": cached.etag } : undefined,
       correlationId: input.correlationId,
       signal: input.signal,
-      tokenOverride: (input as ReadFileInput & { token?: string }).token
+      tokenOverride: (input as ReadFileInput & { token?: string }).token,
+      allowNotModified: Boolean(cached)
+    }).then(async (response) => {
+      const etag = response.headers.get("ETag") ?? undefined;
+      if (response.status === 304 && cached) {
+        readResponseEtags.set(cached.value, etag ?? cached.etag);
+        return cached.value;
+      }
+      const value = await this.readPayload(response) as FileReadResponse;
+      if (etag && value && typeof value === "object") readResponseEtags.set(value, etag);
+      return value;
     });
 
     if (cache && cacheKey) {
@@ -1574,63 +1888,194 @@ export class RelayFileClient {
   async writeFile(input: WriteFileInput): Promise<WriteQueuedResponse> {
     const { workspaceId, path, correlationId, baseRevision, content, contentType, encoding, contentIdentity, signal } = input;
     const query = buildQuery({ path, forkId: input.forkId });
-    const result = await this.request<WriteQueuedResponse>({
-      method: "PUT",
-      path: `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/file${query}`,
-      correlationId,
-      headers: {
-        "If-Match": baseRevision
-      },
-      // Single-file PUT expects the target path in the query string, not the JSON body.
-      body: {
-        contentType: contentType ?? "text/markdown",
-        content,
-        encoding,
-        semantics: input.semantics,
-        ...(contentIdentity ? { contentIdentity } : {})
-      },
-      signal
-    });
-    const cache = getFileReadCache(this);
-    if (cache !== false) cache.evict(workspaceId, path);
-    return result;
+    return withFileReadCacheInvalidated(this, workspaceId, [path], () =>
+      this.request<WriteQueuedResponse>({
+        method: "PUT",
+        path: `/v1/workspaces/${encodeURIComponent(workspaceId)}/fs/file${query}`,
+        correlationId,
+        headers: {
+          "If-Match": baseRevision
+        },
+        // Single-file PUT expects the target path in the query string, not the JSON body.
+        body: {
+          contentType: contentType ?? "text/markdown",
+          content,
+          encoding,
+          semantics: input.semantics,
+          ...(contentIdentity ? { contentIdentity } : {})
+        },
+        signal
+      })
+    );
+  }
+
+  async mergeFile(input: MergeFileInput): Promise<MergeFileResponse> {
+    const query = buildQuery({ path: input.path });
+    return withFileReadCacheInvalidated(this, input.workspaceId, [input.path], () =>
+      this.request<MergeFileResponse>({
+        method: "POST",
+        path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/merge${query}`,
+        correlationId: input.correlationId,
+        body: {
+          strategy: input.strategy,
+          content: input.content,
+          baseRevision: input.baseRevision,
+          baseContent: input.baseContent,
+          // Default per-strategy: go-top-level-functions-v1 is Go-only, so
+          // existing callers that omit contentType must keep getting
+          // "text/x-go" (changing this would silently rewrite their file's
+          // stored content type and provider-writeback metadata on every
+          // merge). three-way-lines-v1 has no language restriction, so
+          // "text/plain" is the right neutral default there.
+          contentType: input.contentType ?? (input.strategy === "go-top-level-functions-v1" ? "text/x-go" : "text/plain"),
+          contentIdentity: input.contentIdentity
+        },
+        signal: input.signal
+      })
+    );
   }
 
   async bulkWrite(input: BulkWriteInput): Promise<BulkWriteResponse> {
     const query = buildQuery({ forkId: input.forkId });
-    const response = await this.performRequest({
+    return withFileReadCacheInvalidated(
+      this,
+      input.workspaceId,
+      input.files.map((file) => file.path),
+      async () => {
+        const response = await this.performRequest({
+          method: "POST",
+          path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/bulk${query}`,
+          correlationId: input.correlationId,
+          body: {
+            files: input.files
+          },
+          signal: input.signal
+        });
+        return await (this.readPayload(response) as Promise<BulkWriteResponse>);
+      }
+    );
+  }
+
+  async issueCheckpointSeal(input: IssueCheckpointSealInput): Promise<CheckpointSeal> {
+    return this.request<CheckpointSeal>({
       method: "POST",
-      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/bulk${query}`,
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals`,
       correlationId: input.correlationId,
       body: {
-        files: input.files
+        root: input.root,
+        sessionId: input.sessionId,
+        generation: input.generation,
+        expectedDigest: input.expectedDigest,
+        issuanceIdempotencyKey: input.issuanceIdempotencyKey,
+        ttlSeconds: input.ttlSeconds
       },
       signal: input.signal
     });
-    const result = await (this.readPayload(response) as Promise<BulkWriteResponse>);
-    const cache = getFileReadCache(this);
-    if (cache !== false) {
-      for (const file of input.files) {
-        cache.evict(input.workspaceId, file.path);
-      }
-    }
-    return result;
+  }
+
+  async consumeCheckpointSeal(input: ConsumeCheckpointSealInput): Promise<ConsumedCheckpointSeal> {
+    return this.request<ConsumedCheckpointSeal>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals/consume`,
+      correlationId: input.correlationId,
+      body: {
+        sealToken: input.sealToken,
+        root: input.root,
+        sessionId: input.sessionId,
+        generation: input.generation,
+        consumerIdempotencyKey: input.consumerIdempotencyKey
+      },
+      signal: input.signal
+    });
+  }
+
+  async recoverConsumedCheckpointSeal(input: RecoverConsumedCheckpointSealInput): Promise<ConsumedCheckpointSeal> {
+    return this.request<ConsumedCheckpointSeal>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals/recover-consume`,
+      correlationId: input.correlationId,
+      body: {
+        root: input.root,
+        sessionId: input.sessionId,
+        generation: input.generation,
+        consumerIdempotencyKey: input.consumerIdempotencyKey
+      },
+      signal: input.signal
+    });
+  }
+
+  async verifyCheckpointSeal(input: VerifyCheckpointSealInput): Promise<ConsumedCheckpointSeal> {
+    const receipt = input.receipt;
+    return this.request<ConsumedCheckpointSeal>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals/verify`,
+      correlationId: input.correlationId,
+      body: {
+        sealId: receipt.sealId,
+        root: receipt.root,
+        sessionId: receipt.sessionId,
+        generation: receipt.generation,
+        digest: receipt.digest,
+        workspaceRevision: receipt.workspaceRevision,
+        eventCursor: receipt.eventCursor,
+        issuedAt: receipt.issuedAt,
+        expiresAt: receipt.expiresAt,
+        consumedAt: receipt.consumedAt
+      },
+      signal: input.signal
+    });
+  }
+
+  async handbackCheckpointSeal(input: HandbackCheckpointSealInput): Promise<CheckpointSealOwnership> {
+    const receipt = input.receipt;
+    return this.request<CheckpointSealOwnership>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals/handback`,
+      correlationId: input.correlationId,
+      body: {
+        phase: input.phase,
+        sealId: receipt.sealId,
+        root: receipt.root,
+        sessionId: receipt.sessionId,
+        generation: receipt.generation,
+        consumedAt: receipt.consumedAt,
+        consumerIdempotencyKey: input.consumerIdempotencyKey,
+        handbackIdempotencyKey: input.handbackIdempotencyKey,
+        expectedDigest: input.expectedDigest
+      },
+      signal: input.signal
+    });
+  }
+
+  async resumeCheckpointSeal(input: ResumeCheckpointSealInput): Promise<CheckpointSealOwnership> {
+    return this.request<CheckpointSealOwnership>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/sync/checkpoint-seals/resume`,
+      correlationId: input.correlationId,
+      body: {
+        sealToken: input.sealToken,
+        root: input.root,
+        sessionId: input.sessionId,
+        generation: input.generation,
+        resumeIdempotencyKey: input.resumeIdempotencyKey
+      },
+      signal: input.signal
+    });
   }
 
   async deleteFile(input: DeleteFileInput): Promise<WriteQueuedResponse> {
     const query = buildQuery({ path: input.path, forkId: input.forkId });
-    const result = await this.request<WriteQueuedResponse>({
-      method: "DELETE",
-      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/file${query}`,
-      correlationId: input.correlationId,
-      headers: {
-        "If-Match": input.baseRevision
-      },
-      signal: input.signal
-    });
-    const cache = getFileReadCache(this);
-    if (cache !== false) cache.evict(input.workspaceId, input.path);
-    return result;
+    return withFileReadCacheInvalidated(this, input.workspaceId, [input.path], () =>
+      this.request<WriteQueuedResponse>({
+        method: "DELETE",
+        path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/fs/file${query}`,
+        correlationId: input.correlationId,
+        headers: {
+          "If-Match": input.baseRevision
+        },
+        signal: input.signal
+      })
+    );
   }
 
   async createFork(input: CreateForkInput): Promise<ForkHandle> {
@@ -1662,6 +2107,15 @@ export class RelayFileClient {
     return this.request<CommitForkResponse>({
       method: "POST",
       path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/forks/${encodeURIComponent(input.forkId)}/commit`,
+      correlationId: input.correlationId,
+      signal: input.signal
+    });
+  }
+
+  async rebaseFork(input: RebaseForkInput): Promise<RebaseForkResponse> {
+    return this.request<RebaseForkResponse>({
+      method: "POST",
+      path: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/forks/${encodeURIComponent(input.forkId)}/rebase`,
       correlationId: input.correlationId,
       signal: input.signal
     });
@@ -2053,6 +2507,38 @@ export class RelayFileClient {
     });
   }
 
+  async getAdminCheckpointSealRetention(
+    options: GetAdminCheckpointSealRetentionOptions = {}
+  ): Promise<CheckpointSealRetentionSummary> {
+    const query = buildQuery({ workspaceId: options.workspaceId });
+    return this.request<CheckpointSealRetentionSummary>({
+      method: "GET",
+      path: `/v1/admin/checkpoint-seals${query}`,
+      correlationId: options.correlationId,
+      signal: options.signal
+    });
+  }
+
+  async reconcileAdminCheckpointSealSource(
+    input: ReconcileAdminCheckpointSealSourceInput
+  ): Promise<CheckpointSealRetentionRecord> {
+    return this.request<CheckpointSealRetentionRecord>({
+      method: "POST",
+      path: `/v1/admin/checkpoint-seals/${encodeURIComponent(input.sealId)}/reconcile-source`,
+      correlationId: input.correlationId,
+      body: {
+        workspaceId: input.workspaceId,
+        root: input.root,
+        sessionId: input.sessionId,
+        generation: input.generation,
+        expectedOwnershipStatus: input.expectedOwnershipStatus,
+        reconciliationIdempotencyKey: input.reconciliationIdempotencyKey,
+        confirmSourceReady: input.confirmSourceReady
+      },
+      signal: input.signal
+    });
+  }
+
   async getSyncStatus(workspaceId: string, options: GetSyncStatusOptions = {}): Promise<SyncStatusResponse> {
     const query = buildQuery({ provider: options.provider });
     return this.request<SyncStatusResponse>({
@@ -2435,6 +2921,7 @@ export class RelayFileClient {
     signal?: AbortSignal;
     accept?: string;
     tokenOverride?: string;
+    allowNotModified?: boolean;
   }): Promise<Response> {
     const existingCorrelationId = getHeaderValue(params.headers, "X-Correlation-Id");
     const correlationId = existingCorrelationId ?? params.correlationId ?? generateCorrelationId();
@@ -2483,14 +2970,24 @@ export class RelayFileClient {
         throw error;
       }
 
-      if (response.ok) {
+      if (response.ok || (params.allowNotModified && response.status === 304)) {
         return response;
       }
 
       const payload = await this.readPayload(response);
       if (this.shouldRetryStatus(response.status, retries, params.signal)) {
         retries += 1;
-        await this.sleep(this.computeRetryDelayMs(retries, response.headers.get("retry-after")), params.signal);
+        await this.sleep(
+          this.computeRetryDelayMs(
+            retries,
+            response.headers.get("retry-after"),
+            // `details.retryAfterSeconds` is a 429-only backpressure signal
+            // (`workspace_busy` / `queue_full`). Only consult the body on a 429
+            // so a 5xx body can never bypass `maxDelayMs` via this path.
+            response.status === 429 ? payload : undefined,
+          ),
+          params.signal,
+        );
         continue;
       }
 
@@ -2518,16 +3015,50 @@ export class RelayFileClient {
     return retries < this.retryOptions.maxRetries;
   }
 
-  private computeRetryDelayMs(retryAttempt: number, retryAfterHeader: string | null): number {
-    const retryAfterMs = this.parseRetryAfterMs(retryAfterHeader);
-    if (retryAfterMs !== null) {
-      return Math.min(this.retryOptions.maxDelayMs, retryAfterMs);
-    }
+  private computeRetryDelayMs(
+    retryAttempt: number,
+    retryAfterHeader: string | null,
+    payload?: unknown,
+  ): number {
+    // A server-advertised `Retry-After` HEADER is the standard, explicit
+    // signal and takes precedence: parse it first and leave its handling
+    // unchanged (bounded by our own `maxDelayMs`). Only when the header is
+    // absent or unparseable do we consult the body below, so a body hint never
+    // silently overrides a shorter, explicit header the server already sent.
+    const retryAfterMs = this.parseRetryAfterMs(retryAfterHeader)
+      ?? this.parseRetryAfterSecondsFromBody(payload);
+    // With no usable header, a 429 body can still advertise an explicit
+    // backpressure delay as `details.retryAfterSeconds` (e.g. `workspace_busy`
+    // when the workspace durable object is overloaded, or `queue_full`). Honor
+    // it as an instruction, bounded only by RETRY_AFTER_MAX_MS — NOT truncated
+    // to `maxDelayMs`, which governs our own exponential backoff. Truncating it
+    // (maxDelayMs defaults to 2s vs. a typical 5s advertised delay) retries
+    // into the still-busy resource and exhausts the retry budget.
     const backoff = this.retryOptions.baseDelayMs * Math.pow(2, Math.max(0, retryAttempt - 1));
     const capped = Math.min(this.retryOptions.maxDelayMs, backoff);
-    const jitter = this.retryOptions.jitterRatio;
-    const factor = 1 + (Math.random() * 2 - 1) * jitter;
-    return Math.max(0, Math.round(capped * factor));
+    const jittered = Math.round(Math.random() * capped);
+    return Math.max(retryAfterMs ?? 0, jittered);
+  }
+
+  /**
+   * Extract a server-advertised retry delay from a parsed 429 error body.
+   * Relayfile advertises backpressure delays as `details.retryAfterSeconds`
+   * (in seconds) on `workspace_busy` / `queue_full` responses. Returns
+   * milliseconds, or null when absent/malformed.
+   */
+  private parseRetryAfterSecondsFromBody(payload: unknown): number | null {
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    const details = (payload as { details?: unknown }).details;
+    if (!details || typeof details !== "object") {
+      return null;
+    }
+    const seconds = (details as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0) {
+      return seconds * 1000;
+    }
+    return null;
   }
 
   private parseRetryAfterMs(retryAfterHeader: string | null): number | null {
@@ -2587,8 +3118,30 @@ export class RelayFileClient {
       expectedRevision?: string;
       currentRevision?: string;
       currentContentPreview?: string;
+      conflicts?: MergeConflictDetail[];
     };
     const details = normalizeErrorDetails(rawData, data.details);
+
+    if (status === 409 && data.code === "merge_conflict") {
+      const currentRevision = typeof data.currentRevision === "string"
+        ? data.currentRevision
+        : typeof details?.currentRevision === "string"
+          ? details.currentRevision
+          : "";
+      const conflicts = Array.isArray(data.conflicts)
+        ? data.conflicts
+        : Array.isArray(details?.conflicts)
+          ? details.conflicts as MergeConflictDetail[]
+          : [];
+      throw new MergeConflictError(status, {
+        code: data.code,
+        message: data.message ?? "Merge conflict",
+        correlationId: data.correlationId,
+        details,
+        currentRevision,
+        conflicts
+      });
+    }
 
     if (
       status === 409 &&
@@ -2612,6 +3165,21 @@ export class RelayFileClient {
         message: data.message ?? "Invalid resource state",
         correlationId: data.correlationId,
         details
+      });
+    }
+
+    if (status === 409 && data.code === "parent_moved") {
+      const currentRevision = typeof data.currentRevision === "string"
+        ? data.currentRevision
+        : typeof details?.currentRevision === "string"
+          ? details.currentRevision
+          : "";
+      throw new ParentMovedError(status, {
+        code: data.code,
+        message: data.message ?? "Parent moved",
+        correlationId: data.correlationId,
+        details,
+        currentRevision
       });
     }
 
@@ -2640,6 +3208,15 @@ export class RelayFileClient {
       throw new PayloadTooLargeError(status, {
         code: data.code ?? "payload_too_large",
         message: data.message ?? "Request payload exceeds configured limit",
+        correlationId: data.correlationId,
+        details
+      });
+    }
+
+    if (data.code === "merge_base_unavailable" || data.code === "merge_ineligible") {
+      throw new RelayFileApiError(status, {
+        code: data.code,
+        message: data.message ?? (data.code === "merge_base_unavailable" ? "Merge base unavailable" : "Merge ineligible"),
         correlationId: data.correlationId,
         details
       });

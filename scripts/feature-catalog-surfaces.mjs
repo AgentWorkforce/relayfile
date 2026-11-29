@@ -4,59 +4,17 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import ts from 'typescript';
 
-const CLI_LEAVES = [
-  'help',
-  'version',
-  'setup',
-  'login',
-  'logout',
-  'workspace create',
-  'workspace join',
-  'workspace use',
-  'workspace list',
-  'workspace current',
-  'workspace status',
-  'workspace delete',
-  'integration connect',
-  'integration available',
-  'integration search',
-  'integration list',
-  'integration disconnect',
-  'integration adopt',
-  'integration set-metadata',
-  'integration bind',
-  'integration resolve-path',
-  'integration unbind',
-  'integration writeback-secret',
-  'ops list',
-  'ops replay',
-  'writeback list',
-  'writeback push',
-  'writeback update',
-  'writeback delete',
-  'writeback status',
-  'writeback retry',
-  'writeback skip-stuck',
-  'writeback sweep-drafts',
-  'digest rebuild',
-  'pull',
-  'mount',
-  'restart',
-  'supervisor install',
-  'supervisor uninstall',
-  'supervisor status',
-  'tree',
-  'read',
-  'seed',
-  'export',
-  'status',
-  'stop',
-  'logs',
-  'observer',
-  'listen',
-  'control-plane serve',
-  'dev',
-];
+function cliLeaves(root) {
+  const commands = JSON.parse(readFileSync(join(root, 'packages/sdk/typescript/src/relay-cli/command-spec.json'), 'utf8'));
+  function leaves(commands, prefix = '') {
+    return commands.flatMap((command) => {
+      const name = prefix + command.name;
+      return command.subcommands?.length ? leaves(command.subcommands, name + ' ') : [name];
+    });
+  }
+  // The native dispatcher also accepts these commands without a subcommand.
+  return ['help', 'version', 'mount', ...leaves(commands)];
+}
 
 const CLI_ALIASES = [
   '-h=>help',
@@ -82,30 +40,20 @@ const HOSTED_HTTP = [
   'DELETE /v1/workspaces/{workspaceId}/webhooks/{subscriptionId}',
   'GET /v1/workspaces/{workspaceId}/webhooks/dlq',
   'POST /v1/workspaces/{workspaceId}/webhooks/dlq/{id}/replay',
+  'DELETE /api/v1/workspaces/{workspaceId}/integrations/{provider}/status',
   'POST /api/v1/workspaces',
   'POST /api/v1/workspaces/{workspaceId}/join',
-  'POST /api/v1/workspaces/{workspaceId}/delegated-token',
-  'POST /api/v1/workspaces/{workspaceId}/mount-sessions',
+  'POST /api/v1/workspaces/{workspaceId}/relayfile/delegated-token',
+  'POST /api/v1/workspaces/{workspaceId}/relayfile/mount-session',
   'GET /api/v1/integrations/catalog',
-  'POST /api/v1/integrations/connect-session',
-  'GET /api/v1/integrations/status',
-  'POST /api/v1/integrations/adopt',
-  'GET /api/v1/integrations/access-resources',
-  'POST /api/v1/integrations/metadata',
+  'POST /api/v1/workspaces/{workspaceId}/integrations/connect-session',
+  'GET /api/v1/workspaces/{workspaceId}/integrations/{provider}/status',
+  'POST /api/v1/workspaces/{workspaceId}/integrations/{provider}/adopt',
+  'GET /api/v1/workspaces/{workspaceId}/integrations/{provider}/accessible-resources',
+  'PUT /api/v1/workspaces/{workspaceId}/integrations/{provider}/metadata',
 ];
 
 const SDK_METHODS = {
-  'relayfile-client': [
-    'getToken', 'getBaseUrl', 'listTree', 'readFile', 'queryFiles', 'writeFile', 'bulkWrite',
-    'deleteFile', 'createFork', 'discardFork', 'commitFork', 'getEvents', 'subscribe', 'open',
-    'getResourceAtEvent', 'listChangesSince', 'listLastNChanges', 'exportWorkspace',
-    'connectWebSocket', 'getOp', 'listOps', 'replayOp', 'replayAdminEnvelope', 'replayAdminOp',
-    'getBackendStatus', 'getAdminIngressStatus', 'getAdminSyncStatus', 'getSyncStatus',
-    'waitForData', 'getSyncIngressStatus', 'getSyncDeadLetters', 'getSyncDeadLetter',
-    'replaySyncDeadLetter', 'ackSyncDeadLetter', 'triggerSyncRefresh', 'ingestWebhook',
-    'registerWebhook', 'listWebhooks', 'deleteWebhook', 'getWebhookDeadLetters',
-    'replayWebhookDeadLetter', 'listPendingWritebacks', 'ackWriteback', 'sweepWritebackDrafts',
-  ],
   setup: [
     'login', 'fromCloudTokens', 'createWorkspace', 'joinWorkspace', 'mountWorkspace',
     'ensureMountedWorkspace', 'getCloudApiUrl', 'client', 'connectIntegration', 'connectNotion',
@@ -142,7 +90,7 @@ const ENVIRONMENT = {
     'RELAYFILE_CLOUD_TOKEN', 'RELAYFILE_DELEGATED_CREDENTIALS_FILE', 'RELAYFILE_SOCK',
     'RELAYFILE_BIN', 'RELAYFILE_REQUIRE_DAEMON', 'XDG_RUNTIME_DIR', 'AGENT_RELAY_BIN',
     'RELAYCAST_API_KEY', 'RELAYCAST_BASE_URL', 'RELAY_API_KEY', 'RELAY_BASE_URL',
-    'RELAYFILE_OBSERVER_URL', 'RELAYFILE_SDK_DEBUG',
+    'RELAYFILE_SDK_DEBUG',
   ],
   mount: [
     'RELAYFILE_LOCAL_DIR', 'RELAYFILE_REMOTE_PATH', 'RELAYFILE_MOUNT_CREDS_FILE',
@@ -165,10 +113,7 @@ const ENVIRONMENT = {
   ],
   agents: [
     'CLOUD_API_ACCESS_TOKEN', 'CLOUD_API_REFRESH_TOKEN', 'CLOUD_API_ACCESS_TOKEN_EXPIRES_AT',
-    'CLOUD_API_URL', 'CLOUD_WORKSPACE_ID', 'FILE_OBSERVER_BASE_PATH',
-    'NEXT_PUBLIC_FILE_OBSERVER_BASE_PATH', 'NEXT_PUBLIC_RELAYFILE_BASE_URL',
-    'NEXT_PUBLIC_RELAYFILE_TOKEN', 'NEXT_PUBLIC_RELAYFILE_WORKSPACE_ID',
-    'NEXT_PUBLIC_RELAYFILE_WORKSPACE_IDS',
+    'CLOUD_API_URL', 'CLOUD_WORKSPACE_ID',
   ],
   automation: [
     'CI', 'RELAYFILE_PORT', 'RELAYFILE_WEBHOOK_RECEIVER_URL', 'RELAYFILE_TEST_POSTGRES_DSN',
@@ -227,7 +172,7 @@ const IMPLEMENTATION_SURFACES = [
 
 const OBSERVABILITY_SURFACES = [
   'dashboard', 'admin-backends', 'admin-ingress', 'admin-sync', 'cli-status', 'cli-logs',
-  'cli-observer', 'mount-state', 'pprof', 'memory-log', 'http-status-log', 'file-observer-ui',
+  'mount-state', 'pprof', 'memory-log', 'http-status-log',
   'eval-reports',
 ];
 
@@ -276,8 +221,8 @@ function packageSurfaces(root, surfaces) {
     if (!pkg.exports && (pkg.main || pkg.module || pkg.types)) surfaces.add(`package-export:${name}:.`);
     for (const key of Object.keys(pkg.bin ?? {})) surfaces.add(`package-bin:${name}:${key}`);
   }
-  for (const platform of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
-    const pkg = JSON.parse(readFileSync(join(root, `packages/mount-${platform}/package.json`), 'utf8'));
+  for (const name of readdirSync(join(root, 'packages')).filter((name) => /^(mount|cli)-(darwin|linux|win32)-/.test(name))) {
+    const pkg = JSON.parse(readFileSync(join(root, 'packages', name, 'package.json'), 'utf8'));
     for (const key of Object.keys(pkg.bin ?? {})) surfaces.add(`package-bin:${pkg.name}:${key}`);
     if ((pkg.files ?? []).includes('bin')) surfaces.add(`package-artifact:${pkg.name}:bin`);
   }
@@ -342,7 +287,7 @@ function typescriptConfigSurfaces(root, surfaces) {
 
 export function collectPublicSurfaces(root) {
   const surfaces = new Set();
-  add(surfaces, 'cli:relayfile ', CLI_LEAVES);
+  add(surfaces, 'cli:relayfile ', cliLeaves(root));
   add(surfaces, 'cli-alias:', CLI_ALIASES);
   surfaces.add('executable:relayfile-server');
   surfaces.add('executable:relayfile-mount');
@@ -350,6 +295,15 @@ export function collectPublicSurfaces(root) {
   openApiSurfaces(root, 'openapi/relayfile-control-plane-v1.openapi.yaml', 'control', surfaces);
   surfaces.add('http:data:GET /dashboard');
   add(surfaces, 'http:hosted:', HOSTED_HTTP);
+  const clientPath = join(root, 'packages/sdk/typescript/src/client.ts');
+  const source = ts.createSourceFile(clientPath, readFileSync(clientPath, 'utf8'), ts.ScriptTarget.Latest, true);
+  const client = source.statements.find((node) => ts.isClassDeclaration(node) && node.name?.text === 'RelayFileClient');
+  if (!client) throw new Error('RelayFileClient declaration missing');
+  for (const member of client.members) {
+    if (ts.isMethodDeclaration(member) && !member.modifiers?.some((modifier) =>
+      modifier.kind === ts.SyntaxKind.PrivateKeyword || modifier.kind === ts.SyntaxKind.ProtectedKeyword
+    )) surfaces.add(`sdk-ts:relayfile-client:${member.name.getText(source)}`);
+  }
   for (const [owner, methods] of Object.entries(SDK_METHODS)) {
     add(surfaces, `sdk-ts:${owner}:`, methods);
   }
@@ -371,7 +325,7 @@ export function collectPublicSurfaces(root) {
 }
 
 export const catalogSurfaceInventory = {
-  cliLeaves: CLI_LEAVES,
+  cliLeaves,
   cliAliases: CLI_ALIASES,
   environment: ENVIRONMENT,
   configFields: CONFIG_FIELDS,

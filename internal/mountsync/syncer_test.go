@@ -3,6 +3,7 @@ package mountsync
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -13,26 +14,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/agentworkforce/relayfile/internal/httpapi"
+	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/relayfile"
 	"github.com/fsnotify/fsnotify"
 )
 
 func boolPtr(value bool) *bool {
+	return &value
+}
+
+func eventCursorPtr(value string) *string {
 	return &value
 }
 
@@ -56,16 +66,100 @@ func TestHTTPClientRetryDelayHonorsRetryAfter(t *testing.T) {
 	if got := client.retryDelay(1, "30"); got != 30*time.Second {
 		t.Fatalf("expected Retry-After 30s, got %s", got)
 	}
-	if got := client.retryDelay(1, "999"); got != defaultRetryAfterMaxDelay {
-		t.Fatalf("expected Retry-After cap %s, got %s", defaultRetryAfterMaxDelay, got)
+	if got := client.retryDelay(1, "999"); got != 999*time.Second {
+		t.Fatalf("expected Retry-After floor 999s, got %s", got)
+	}
+}
+
+func TestSyncerLogfRedactsWebSocketTokenFromWrappedDialError(t *testing.T) {
+	const secret = "eyJhbGciOiJSUzI1NiJ9.super-secret.signature"
+	logger := &captureLogger{}
+	syncer := &Syncer{logger: logger}
+	dialErr := webSocketDialError{err: fmt.Errorf(
+		`failed to WebSocket dial: failed to send handshake request: Get "http://127.0.0.1:18081/v1/workspaces/ws/fs/ws?cursor=evt_7&token=%s&mode=poll": dial tcp 127.0.0.1:18081: connect: connection refused`,
+		secret,
+	)}
+
+	syncer.logf("websocket unavailable; using polling sync: %v", dialErr)
+
+	if len(logger.lines) != 1 {
+		t.Fatalf("log lines = %d, want 1", len(logger.lines))
+	}
+	got := logger.lines[0]
+	if strings.Contains(got, secret) {
+		t.Fatalf("log leaked websocket bearer token: %s", got)
+	}
+	for _, want := range []string{
+		"websocket unavailable; using polling sync",
+		"cursor=evt_7",
+		"token=[REDACTED]",
+		"mode=poll",
+		"connect: connection refused",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("redacted log %q does not contain %q", got, want)
+		}
+	}
+}
+
+func TestWebSocketDialErrorRedactsTokenForExternalCallers(t *testing.T) {
+	const secret = "external-caller-secret"
+	err := webSocketDialError{err: fmt.Errorf(
+		`Get "ws://example.test/fs/ws?token=%s": connection refused`,
+		secret,
+	)}
+
+	got := err.Error()
+	if strings.Contains(got, secret) {
+		t.Fatalf("websocket dial error leaked token: %s", got)
+	}
+	if !strings.Contains(got, "token=[REDACTED]") {
+		t.Fatalf("websocket dial error did not preserve a redaction marker: %s", got)
+	}
+}
+
+func TestRedactSensitiveLogQueryValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "token",
+			input: `Get "wss://example.test/fs/ws?token=secret.jwt": EOF`,
+			want:  `Get "wss://example.test/fs/ws?token=[REDACTED]": EOF`,
+		},
+		{
+			name:  "multiple sensitive values and safe query",
+			input: `https://example.test/ws?api_key=first&cursor=7&ACCESS_TOKEN=second`,
+			want:  `https://example.test/ws?api_key=[REDACTED]&cursor=7&ACCESS_TOKEN=[REDACTED]`,
+		},
+		{
+			name:  "ordinary error unchanged",
+			input: "dial tcp 127.0.0.1:18081: connect: connection refused",
+			want:  "dial tcp 127.0.0.1:18081: connect: connection refused",
+		},
+		{
+			name:  "similarly named key unchanged",
+			input: "https://example.test/ws?not_token=public&cursor=7",
+			want:  "https://example.test/ws?not_token=public&cursor=7",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redactSensitiveLogQueryValues(tt.input); got != tt.want {
+				t.Fatalf("redacted value = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
 func TestWebSocketReconnectDelayBounds(t *testing.T) {
-	if got := websocketReconnectDelay(1); got < defaultWebSocketReconnectBase || got > defaultWebSocketReconnectBase+defaultWebSocketReconnectJitter {
+	if got := websocketReconnectDelay(1); got < 0 || got > defaultWebSocketReconnectBase {
 		t.Fatalf("first reconnect delay out of bounds: %s", got)
 	}
-	if got := websocketReconnectDelay(20); got < defaultWebSocketReconnectMax-defaultWebSocketReconnectJitter || got > defaultWebSocketReconnectMax {
+	if got := websocketReconnectDelay(20); got < 0 || got > defaultWebSocketReconnectMax {
 		t.Fatalf("capped reconnect delay out of bounds: %s", got)
 	}
 }
@@ -84,6 +178,241 @@ func TestWebSocketConnectDueRespectsScheduledBackoff(t *testing.T) {
 	syncer.wsConnecting = true
 	if syncer.websocketConnectDueLocked(now) {
 		t.Fatal("expected websocket connect to wait while another dial is in progress")
+	}
+}
+
+func TestScanLocalFilesIncludesBasenameNamedDescendantForNonRootMount(t *testing.T) {
+	localRoot := filepath.Join(t.TempDir(), "Docs")
+	for _, relativePath := range []string{
+		filepath.Join("Docs", "page.md"),
+		filepath.Join("digests", "page.md"),
+		filepath.Join(".skills", "page.md"),
+		filepath.Join("node_modules", "page.md"),
+		"_PERMISSIONS.md",
+	} {
+		localPath := filepath.Join(localRoot, relativePath)
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(localPath, []byte("draft"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, infrastructureRoot := range mountscope.InfrastructureTopLevelNames() {
+		metadataPath := filepath.Join(localRoot, infrastructureRoot, "credential-bearing-config")
+		if err := os.MkdirAll(filepath.Dir(metadataPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metadataPath, []byte("https://token@example.test/repo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncer, err := NewSyncer(
+		NewHTTPClient("http://127.0.0.1", "test-token", http.DefaultClient),
+		SyncerOptions{
+			WorkspaceID: "ws_scoped",
+			RemoteRoot:  "/notion/Docs",
+			LocalRoot:   localRoot,
+			ScopedChild: true,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncer.state.WorkspaceID != "ws_scoped" ||
+		syncer.state.RemoteRoot != "/notion/Docs" ||
+		syncer.state.LocalRoot != localRoot {
+		t.Fatalf("private state identity = %#v", syncer.state)
+	}
+
+	files, err := syncer.scanLocalFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, remotePath := range []string{
+		"/notion/Docs/Docs/page.md",
+		"/notion/Docs/digests/page.md",
+		"/notion/Docs/.skills/page.md",
+		"/notion/Docs/node_modules/page.md",
+		"/notion/Docs/_PERMISSIONS.md",
+	} {
+		if _, ok := files[remotePath]; !ok {
+			t.Fatalf("scoped provider descendant %s missing from scan: %#v", remotePath, files)
+		}
+	}
+	for _, infrastructureRoot := range mountscope.InfrastructureTopLevelNames() {
+		remotePath := "/notion/Docs/" + infrastructureRoot + "/credential-bearing-config"
+		if _, ok := files[remotePath]; ok {
+			t.Fatalf("local infrastructure metadata %s entered scoped provider scan: %#v", remotePath, files)
+		}
+	}
+}
+
+func TestScanLocalFilesPreservesCaseDistinctTopLevelNames(t *testing.T) {
+	localRoot := t.TempDir()
+	for _, relativePath := range []string{
+		filepath.Join("Digests", "page.md"),
+		filepath.Join("NODE_MODULES", "package.json"),
+		filepath.Join(".Git", "config"),
+	} {
+		localPath := filepath.Join(localRoot, relativePath)
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(localPath, []byte("provider content"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_case_distinct",
+		RemoteRoot:  "/",
+		LocalRoot:   localRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := syncer.scanLocalFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, remotePath := range []string{"/Digests/page.md", "/NODE_MODULES/package.json"} {
+		if _, ok := files[remotePath]; !ok {
+			t.Fatalf("case-distinct provider path %s missing from scan: %#v", remotePath, files)
+		}
+	}
+	_, canonicalGitErr := os.Stat(filepath.Join(localRoot, ".git"))
+	_, scannedCaseVariant := files["/.Git/config"]
+	if canonicalGitErr == nil {
+		if scannedCaseVariant {
+			t.Fatalf("filesystem-equivalent .Git alias bypassed .git infrastructure exclusion: %#v", files)
+		}
+	} else if !errors.Is(canonicalGitErr, os.ErrNotExist) {
+		t.Fatalf("inspect filesystem case identity: %v", canonicalGitErr)
+	} else if !scannedCaseVariant {
+		t.Fatalf("case-distinct provider path /.Git/config missing on a case-sensitive filesystem: %#v", files)
+	}
+}
+
+func TestRemoteHydrationCannotModifyLocalInfrastructure(t *testing.T) {
+	localRoot := t.TempDir()
+	metadataPath := filepath.Join(localRoot, ".git", "config")
+	if err := os.MkdirAll(filepath.Dir(metadataPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const localMetadata = "[remote \"origin\"]\n\turl = https://local-token@example.test/repo.git\n"
+	if err := os.WriteFile(metadataPath, []byte(localMetadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_remote_infrastructure",
+		RemoteRoot:  "/notion/Docs",
+		LocalRoot:   localRoot,
+		ScopedChild: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remotePath := "/notion/Docs/.git/config"
+	syncer.state.Files[remotePath] = trackedFile{
+		Hash: hashBytes([]byte(localMetadata)),
+	}
+
+	if err := syncer.applyRemoteFile(remotePath, RemoteFile{
+		Path:        remotePath,
+		Revision:    "rev_remote",
+		ContentType: "text/plain",
+		Content:     "[remote \"origin\"]\n\turl = https://remote-token@example.test/repo.git\n",
+	}, nil); err != nil {
+		t.Fatalf("apply excluded remote infrastructure file: %v", err)
+	}
+	if err := syncer.applyRemoteDelete(remotePath, nil); err != nil {
+		t.Fatalf("apply excluded remote infrastructure delete: %v", err)
+	}
+
+	got, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatalf("read preserved local infrastructure: %v", err)
+	}
+	if string(got) != localMetadata {
+		t.Fatalf("remote hydration changed local infrastructure: %q", got)
+	}
+	if _, tracked := syncer.state.Files[remotePath]; tracked {
+		t.Fatalf("excluded infrastructure remained in tracked remote state")
+	}
+}
+
+func TestRemoteHydrationUsesFilesystemIdentityForAbsentCaseFoldedInfrastructure(t *testing.T) {
+	localRoot := t.TempDir()
+	probeRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(probeRoot, ".Git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, canonicalProbeErr := os.Stat(filepath.Join(probeRoot, ".git"))
+	caseInsensitive := canonicalProbeErr == nil
+	if canonicalProbeErr != nil && !errors.Is(canonicalProbeErr, os.ErrNotExist) {
+		t.Fatalf("inspect filesystem case behavior: %v", canonicalProbeErr)
+	}
+	if !mountscope.IsInfrastructureTopLevelIdentity(".Git") {
+		t.Fatal("case-folded infrastructure identity is not recognized")
+	}
+	if got := mountscope.IsInfrastructureTopLevelAt(localRoot, ".Git"); got != caseInsensitive {
+		t.Fatalf("absent infrastructure identity at %q = %t, want filesystem case behavior %t", localRoot, got, caseInsensitive)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_remote_folded_infrastructure",
+		RemoteRoot:  "/",
+		LocalRoot:   localRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remotePath := "/.Git/config"
+	if err := syncer.applyRemoteFile(remotePath, RemoteFile{
+		Path:        remotePath,
+		Revision:    "rev_remote",
+		ContentType: "text/plain",
+		Content:     "[remote \"origin\"]\n\turl = https://remote-token@example.test/repo.git\n",
+	}, nil); err != nil {
+		t.Fatalf("apply case-folded remote infrastructure file: %v", err)
+	}
+	content, readErr := os.ReadFile(filepath.Join(localRoot, ".Git", "config"))
+	if caseInsensitive {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("remote hydration created case-folded infrastructure on insensitive filesystem: %v", readErr)
+		}
+		return
+	}
+	if readErr != nil {
+		t.Fatalf("remote hydration dropped case-distinct user content on sensitive filesystem: %v", readErr)
+	}
+	if !strings.Contains(string(content), "remote-token") {
+		t.Fatalf("unexpected hydrated case-distinct content: %q", content)
+	}
+}
+
+func TestScanLocalFilesKeepsGeneratedArtifactsReservedForExactSubtree(t *testing.T) {
+	localRoot := t.TempDir()
+	generatedPath := filepath.Join(localRoot, ".skills", "activity-summary.md")
+	if err := os.MkdirAll(filepath.Dir(generatedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(generatedPath, []byte("generated skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_exact_subtree",
+		RemoteRoot:  "/github",
+		LocalRoot:   localRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := syncer.scanLocalFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := files["/github/.skills/activity-summary.md"]; ok {
+		t.Fatalf("generated artifact entered exact-subtree scan: %#v", files)
 	}
 }
 
@@ -270,8 +599,9 @@ func TestSyncOnceWriteOnlySkipsRemotePullButPushesLocalFiles(t *testing.T) {
 		t.Fatalf("expected write-only mount to keep dead-letter feedback dir: %v", err)
 	}
 	var public struct {
-		Mode     string `json:"mode"`
-		SyncMode string `json:"syncMode"`
+		Mode          string              `json:"mode"`
+		SyncMode      string              `json:"syncMode"`
+		EventListener eventListenerHealth `json:"eventListener"`
 	}
 	data, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
 	if err != nil {
@@ -283,8 +613,354 @@ func TestSyncOnceWriteOnlySkipsRemotePullButPushesLocalFiles(t *testing.T) {
 	if public.Mode != "poll" || public.SyncMode != "write-only" {
 		t.Fatalf("expected public state mode poll/write-only, got %+v", public)
 	}
+	if public.EventListener.Mode != "disabled" || public.EventListener.Status != "disabled" {
+		t.Fatalf("expected write-only listener health to be disabled, got %+v", public.EventListener)
+	}
 	if _, err := os.Stat(filepath.Join(localDir, "history.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("write-only sync mirrored provider history, stat err=%v", err)
+	}
+}
+
+func TestSyncOncePullOnlyPullsRemoteWithoutAnyWriteback(t *testing.T) {
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "pull-only",
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial pull-only sync failed: %v", err)
+	}
+
+	localFile := filepath.Join(localDir, "Docs", "A.md")
+	assertLocalFileContent(t, localFile, "# A")
+	if client.listTreeCalls == 0 || client.readFileCalls == 0 {
+		t.Fatalf("pull-only sync did not pull remote records; tree=%d read=%d", client.listTreeCalls, client.readFileCalls)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(localFile)
+		if err != nil {
+			t.Fatalf("stat mirrored file: %v", err)
+		}
+		if got := info.Mode().Perm() & 0o222; got != 0 {
+			t.Fatalf("pull-only mirrored file has write bits %#o, want none", got)
+		}
+	}
+
+	// Simulate a local process bypassing the read-only mode bits. Neither the
+	// watcher entry point nor a later reconcile may send that edit upstream.
+	if err := os.Chmod(localFile, 0o644); err != nil {
+		t.Fatalf("make local file editable for test: %v", err)
+	}
+	if err := os.WriteFile(localFile, []byte("# local edit"), 0o644); err != nil {
+		t.Fatalf("write local edit: %v", err)
+	}
+	if err := syncer.HandleLocalChange(context.Background(), "Docs/A.md", fsnotify.Write); err != nil {
+		t.Fatalf("pull-only watcher event failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "local-draft.md"), []byte("draft"), 0o644); err != nil {
+		t.Fatalf("write local draft: %v", err)
+	}
+
+	// A pending record from a previous mirror-mode run must stay durable and
+	// must not leak through the pull-only cycle.
+	record := outboxRecord{
+		CommandID:     "cmd_stale_before_pull_only",
+		WorkspaceID:   "ws_pull_only",
+		RemotePath:    "/notion/Docs/stale.md",
+		ContentType:   "text/markdown",
+		Content:       "stale",
+		Status:        outboxStatusPending,
+		FirstSeenAt:   time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano),
+		NextAttemptAt: time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
+	}
+	if err := syncer.saveOutboxRecord(record); err != nil {
+		t.Fatalf("save stale outbox record: %v", err)
+	}
+
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("second pull-only sync failed: %v", err)
+	}
+	if client.writeFileCalls != 0 || client.bulkWriteCalls != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("pull-only sync wrote remotely: writes=%d bulk=%d deletes=%d", client.writeFileCalls, client.bulkWriteCalls, len(client.deleteCalls))
+	}
+	if got := client.files["/notion/Docs/A.md"].Content; got != "# A" {
+		t.Fatalf("pull-only sync changed remote content to %q", got)
+	}
+	if _, err := os.Stat(syncer.pendingOutboxPath(record.CommandID)); err != nil {
+		t.Fatalf("pull-only sync consumed stale outbox record: %v", err)
+	}
+	if err := syncer.FlushOutboxOnce(context.Background()); err == nil {
+		t.Fatal("pull-only outbox flush unexpectedly succeeded")
+	}
+	if err := syncer.PushLocalAndFlushOnce(context.Background()); err == nil {
+		t.Fatal("pull-only local push unexpectedly succeeded")
+	}
+
+	private := loadPersistedState(t, localDir)
+	if private.SyncMode != "pull-only" || !private.BootstrapComplete {
+		t.Fatalf("private state did not persist completed pull-only mode: %+v", private)
+	}
+	public := readPublicStateFile(t, localDir)
+	if public.SyncMode != "pull-only" {
+		t.Fatalf("public state syncMode = %q, want pull-only", public.SyncMode)
+	}
+}
+
+func TestSyncOncePullOnlyTransitionRoundTripRestoresScopeDerivedPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits are not enforced on Windows")
+	}
+
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+			"/notion/Docs/B.md": {
+				Path:        "/notion/Docs/B.md",
+				Revision:    "rev_2",
+				ContentType: "text/markdown",
+				Content:     "# B",
+			},
+		},
+		revisionCounter: 2,
+	}
+	localDir := t.TempDir()
+	webSocket := false
+	scopes := []string{"relayfile:fs:write:/notion/Docs/A.md"}
+	mirror, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only_transition",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "mirror",
+		WebSocket:   &webSocket,
+		Scopes:      scopes,
+	})
+	if err != nil {
+		t.Fatalf("new mirror syncer failed: %v", err)
+	}
+	if err := mirror.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial mirror sync failed: %v", err)
+	}
+
+	writableFile := filepath.Join(localDir, "Docs", "A.md")
+	readOnlyFile := filepath.Join(localDir, "Docs", "B.md")
+	info, err := os.Stat(writableFile)
+	if err != nil {
+		t.Fatalf("stat mirrored file: %v", err)
+	}
+	if got := info.Mode().Perm() & 0o222; got == 0 {
+		t.Fatalf("mirror file unexpectedly has no write bits: mode=%#o", info.Mode().Perm())
+	}
+	info, err = os.Stat(readOnlyFile)
+	if err != nil {
+		t.Fatalf("stat scope-read-only mirror file: %v", err)
+	}
+	if got := info.Mode().Perm() & 0o222; got != 0 {
+		t.Fatalf("scope-read-only mirror file has write bits %#o, want none", got)
+	}
+	// Model a mature mirror whose persisted cursor is already at the event
+	// feed tip. The pull-only transition must chmod its existing files even
+	// though the next incremental probe has no changed content to apply.
+	client.events = append(client.events, FilesystemEvent{EventID: "evt_tip"})
+	mirror.state.EventsCursor = "evt_tip"
+	if err := mirror.saveState(); err != nil {
+		t.Fatalf("persist usable events cursor: %v", err)
+	}
+	readsBeforeTransition := client.requestedReadCalls()
+
+	pullOnly, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only_transition",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "pull-only",
+		WebSocket:   &webSocket,
+		Scopes:      scopes,
+	})
+	if err != nil {
+		t.Fatalf("new pull-only syncer failed: %v", err)
+	}
+	if err := pullOnly.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("quiet pull-only transition failed: %v", err)
+	}
+
+	info, err = os.Stat(writableFile)
+	if err != nil {
+		t.Fatalf("stat transitioned file: %v", err)
+	}
+	if got := info.Mode().Perm() & 0o222; got != 0 {
+		t.Fatalf("transitioned file has write bits %#o, want none", got)
+	}
+	if got := client.requestedReadCalls(); got != readsBeforeTransition {
+		t.Fatalf("quiet transition fetched unchanged remote content: reads=%d, want %d", got, readsBeforeTransition)
+	}
+	state := loadPersistedState(t, localDir)
+	if state.SyncMode != "pull-only" || !state.Files["/notion/Docs/A.md"].ReadOnly {
+		t.Fatalf("transition state did not persist pull-only permissions: %+v", state)
+	}
+
+	mirrorAgain, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only_transition",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "mirror",
+		WebSocket:   &webSocket,
+		Scopes:      scopes,
+	})
+	if err != nil {
+		t.Fatalf("new resumed mirror syncer failed: %v", err)
+	}
+	if err := mirrorAgain.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("quiet transition back to mirror failed: %v", err)
+	}
+
+	info, err = os.Stat(writableFile)
+	if err != nil {
+		t.Fatalf("stat restored writable file: %v", err)
+	}
+	if got := info.Mode().Perm() & 0o222; got == 0 {
+		t.Fatalf("write-scoped file stayed read-only after returning to mirror: mode=%#o", info.Mode().Perm())
+	}
+	info, err = os.Stat(readOnlyFile)
+	if err != nil {
+		t.Fatalf("stat restored scope-read-only file: %v", err)
+	}
+	if got := info.Mode().Perm() & 0o222; got != 0 {
+		t.Fatalf("scope-read-only file became writable after returning to mirror: mode=%#o", info.Mode().Perm())
+	}
+	state = loadPersistedState(t, localDir)
+	if state.SyncMode != "mirror" || state.Files["/notion/Docs/A.md"].ReadOnly || !state.Files["/notion/Docs/B.md"].ReadOnly {
+		t.Fatalf("mirror transition did not restore scope-derived state: %+v", state)
+	}
+
+	if err := os.WriteFile(writableFile, []byte("# local after mirror"), 0o644); err != nil {
+		t.Fatalf("edit restored writable file: %v", err)
+	}
+	if err := mirrorAgain.HandleLocalChange(context.Background(), "Docs/A.md", fsnotify.Write); err != nil {
+		t.Fatalf("write back after returning to mirror: %v", err)
+	}
+	if got := client.files["/notion/Docs/A.md"].Content; got != "# local after mirror" {
+		t.Fatalf("restored mirror did not write local edit remotely: %q", got)
+	}
+}
+
+func TestSyncOncePullOnlyTransitionSkipsNonRegularTrackedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink and POSIX mode behavior differs on Windows")
+	}
+
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/directory.md": {Path: "/notion/Docs/directory.md", Revision: "rev_1", Content: "directory replacement"},
+			"/notion/Docs/symlink.md":   {Path: "/notion/Docs/symlink.md", Revision: "rev_2", Content: "symlink replacement"},
+			"/notion/Docs/healthy.md":   {Path: "/notion/Docs/healthy.md", Revision: "rev_3", Content: "healthy"},
+		},
+		revisionCounter: 3,
+	}
+	localDir := t.TempDir()
+	webSocket := false
+	mirror, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only_non_regular",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "mirror",
+		WebSocket:   &webSocket,
+	})
+	if err != nil {
+		t.Fatalf("new mirror syncer failed: %v", err)
+	}
+	if err := mirror.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial mirror sync failed: %v", err)
+	}
+
+	directoryPath := filepath.Join(localDir, "Docs", "directory.md")
+	symlinkPath := filepath.Join(localDir, "Docs", "symlink.md")
+	healthyPath := filepath.Join(localDir, "Docs", "healthy.md")
+	if err := os.Remove(directoryPath); err != nil {
+		t.Fatalf("remove tracked file for directory replacement: %v", err)
+	}
+	if err := os.Mkdir(directoryPath, 0o755); err != nil {
+		t.Fatalf("replace tracked file with directory: %v", err)
+	}
+	if err := os.Remove(symlinkPath); err != nil {
+		t.Fatalf("remove tracked file for symlink replacement: %v", err)
+	}
+	externalFile := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(externalFile, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("write external symlink target: %v", err)
+	}
+	if err := os.Symlink(externalFile, symlinkPath); err != nil {
+		t.Fatalf("replace tracked file with symlink: %v", err)
+	}
+	client.events = append(client.events, FilesystemEvent{EventID: "evt_tip"})
+	mirror.state.EventsCursor = "evt_tip"
+	if err := mirror.saveState(); err != nil {
+		t.Fatalf("persist usable events cursor: %v", err)
+	}
+
+	pullOnly, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pull_only_non_regular",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		SyncMode:    "pull-only",
+		WebSocket:   &webSocket,
+	})
+	if err != nil {
+		t.Fatalf("new pull-only syncer failed: %v", err)
+	}
+	if err := pullOnly.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("pull-only transition with non-regular paths failed: %v", err)
+	}
+
+	if info, err := os.Lstat(directoryPath); err != nil || !info.IsDir() {
+		t.Fatalf("directory replacement changed during transition: info=%v err=%v", info, err)
+	}
+	if info, err := os.Lstat(symlinkPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink replacement changed during transition: info=%v err=%v", info, err)
+	}
+	if info, err := os.Stat(externalFile); err != nil {
+		t.Fatalf("stat external symlink target: %v", err)
+	} else if got := info.Mode().Perm() & 0o222; got == 0 {
+		t.Fatalf("transition followed symlink and changed external permissions: mode=%#o", info.Mode().Perm())
+	}
+	if info, err := os.Stat(healthyPath); err != nil {
+		t.Fatalf("stat healthy tracked file: %v", err)
+	} else if got := info.Mode().Perm() & 0o222; got != 0 {
+		t.Fatalf("healthy tracked file has write bits %#o, want none", got)
+	}
+}
+
+func TestOneShotStatusUpdatesDoNotRefreshListenerHeartbeat(t *testing.T) {
+	baseline := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+	syncer := &Syncer{listenerHeartbeatAt: baseline}
+
+	syncer.markSyncSuccess()
+	if !syncer.listenerHeartbeatAt.Equal(baseline) {
+		t.Fatalf("one-shot success refreshed listener heartbeat to %s", syncer.listenerHeartbeatAt)
+	}
+	syncer.markSyncError(errors.New("writeback failed"))
+	if !syncer.listenerHeartbeatAt.Equal(baseline) {
+		t.Fatalf("one-shot error refreshed listener heartbeat to %s", syncer.listenerHeartbeatAt)
 	}
 }
 
@@ -1509,7 +2185,7 @@ func TestHandleLocalChangeSkipsNestedMountRuntimeState(t *testing.T) {
 	}
 }
 
-func TestReconcileUsesExportSnapshotForInitialPull(t *testing.T) {
+func TestReconcileUsesBoundedTreeForFreshScopedInitialPull(t *testing.T) {
 	base := &fakeClient{
 		files: map[string]RemoteFile{
 			"/github/repos/demo/README.md": {
@@ -1541,18 +2217,271 @@ func TestReconcileUsesExportSnapshotForInitialPull(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	if client.exportCalls != 1 {
-		t.Fatalf("expected one export snapshot call, got %d", client.exportCalls)
+	if client.exportCalls != 0 {
+		t.Fatalf("fresh scoped bootstrap must skip atomic export, got %d calls", client.exportCalls)
 	}
-	if base.listTreeCalls != 0 {
-		t.Fatalf("expected export bootstrap to avoid list tree, got %d calls", base.listTreeCalls)
+	if base.listTreeCalls == 0 {
+		t.Fatal("fresh scoped bootstrap did not use bounded tree traversal")
 	}
-	if client.readFileCalls != 0 {
-		t.Fatalf("expected export bootstrap to avoid per-file reads, got %d calls", client.readFileCalls)
+	if client.readFileCalls == 0 {
+		t.Fatal("fresh scoped bootstrap did not read its bounded tree results")
 	}
 	assertLocalFileContent(t, filepath.Join(localDir, "repos", "demo", "README.md"), "# Demo")
 	if _, err := os.Stat(filepath.Join(localDir, "notion", "Docs", "A.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected remote root filter to exclude notion file, stat err=%v", err)
+	}
+}
+
+func TestBootstrapCompleteFullRepullPreservesUntouchedSnapshotFilesAfterAgentEdit(t *testing.T) {
+	const (
+		workspaceID  = "ws_complete_snapshot_export"
+		contentsRoot = "/github/repos/AgentWorkforce/cloud/contents"
+		headSHA      = "head123"
+		editedRel    = "src/app.ts"
+	)
+	remotePath := func(rel string) string {
+		return contentsRoot + "/" + rel + "@" + headSHA + ".json"
+	}
+	initial := map[string]string{
+		"README.md":     "# Cloud\n",
+		"docs/guide.md": "# Guide\n",
+		editedRel:       "export const answer = 41;\n",
+		"src/config.ts": "export const enabled = true;\n",
+	}
+	const agentEdit = "export const answer = 42;\n"
+
+	newMountedSnapshot := func(t *testing.T) (*Syncer, *fakeJSONExportClient, string) {
+		t.Helper()
+		base := &fakeClient{
+			files:           make(map[string]RemoteFile, len(initial)),
+			revisionCounter: len(initial),
+		}
+		client := &fakeJSONExportClient{fakeClient: base}
+		localDir := t.TempDir()
+		syncer, err := NewSyncer(client, SyncerOptions{
+			WorkspaceID:   workspaceID,
+			RemoteRoot:    contentsRoot,
+			LocalRoot:     localDir,
+			WebSocket:     boolPtr(false),
+			FullPullEvery: -1,
+		})
+		if err != nil {
+			t.Fatalf("NewSyncer: %v", err)
+		}
+		syncer.githubWorkingTree.HeadSHA = headSHA
+		syncer.state.GithubWorkingTreeHeadSHA = headSHA
+		syncer.state.BootstrapComplete = true
+		syncer.state.LastAppliedRevision = "rev_4"
+
+		rels := make([]string, 0, len(initial))
+		for rel := range initial {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for index, rel := range rels {
+			content := initial[rel]
+			path := remotePath(rel)
+			revision := fmt.Sprintf("rev_%d", index+1)
+			base.files[path] = RemoteFile{
+				Path:        path,
+				Revision:    revision,
+				ContentType: detectContentType(rel),
+				Content:     content,
+				ContentHash: hashString(content),
+			}
+			localPath := filepath.Join(localDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(localPath, []byte(content), 0o644); err != nil {
+				t.Fatalf("seed %s: %v", rel, err)
+			}
+			syncer.state.Files[path] = trackedFile{
+				Revision:    revision,
+				ContentType: detectContentType(rel),
+				Hash:        hashString(content),
+			}
+		}
+		if err := syncer.saveState(); err != nil {
+			t.Fatalf("persist bootstrap-complete snapshot state: %v", err)
+		}
+
+		editedPath := filepath.Join(localDir, filepath.FromSlash(editedRel))
+		if err := os.WriteFile(editedPath, []byte(agentEdit), 0o644); err != nil {
+			t.Fatalf("write agent edit: %v", err)
+		}
+		if err := syncer.HandleLocalChange(context.Background(), editedRel, fsnotify.Write); err != nil {
+			t.Fatalf("push agent edit: %v", err)
+		}
+		if got := base.files[remotePath(editedRel)].Content; got != agentEdit {
+			t.Fatalf("agent edit was not written through before re-pull: got %q", got)
+		}
+		return syncer, client, localDir
+	}
+
+	t.Run("complete format=json export preserves every untouched file", func(t *testing.T) {
+		syncer, client, localDir := newMountedSnapshot(t)
+
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("full re-pull: %v", err)
+		}
+
+		if client.exportCalls != 1 || len(client.exportPaths) != 1 || client.exportPaths[0] != contentsRoot {
+			t.Fatalf("full re-pull did not use one ExportFiles format=json snapshot for %s: calls=%d paths=%v", contentsRoot, client.exportCalls, client.exportPaths)
+		}
+		if client.listTreeCalls != 0 {
+			t.Fatalf("full re-pull unexpectedly used tree fallback: calls=%d", client.listTreeCalls)
+		}
+		if got := len(syncer.state.Files); got != len(initial) {
+			t.Fatalf("tracked files after complete export = %d, want %d", got, len(initial))
+		}
+		for rel, content := range initial {
+			want := content
+			if rel == editedRel {
+				want = agentEdit
+			}
+			localPath := filepath.Join(localDir, filepath.FromSlash(rel))
+			assertLocalFileContent(t, localPath, want)
+			if _, err := os.Stat(syncer.tombstoneFile(remotePath(rel))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("complete export created a delete tombstone for %s: %v", rel, err)
+			}
+		}
+	})
+
+	t.Run("incomplete format=json export would delete an omitted untouched file", func(t *testing.T) {
+		syncer, client, localDir := newMountedSnapshot(t)
+		omittedRel := "docs/guide.md"
+		omittedRemote := remotePath(omittedRel)
+		client.omitPaths = map[string]struct{}{omittedRemote: {}}
+
+		advanceExportRevision := func(revision string) {
+			readmeRemote := remotePath("README.md")
+			readme := client.files[readmeRemote]
+			readme.Revision = revision
+			client.files[readmeRemote] = readme
+		}
+		advanceExportRevision("rev_6")
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("first incomplete full re-pull: %v", err)
+		}
+		omittedLocal := filepath.Join(localDir, filepath.FromSlash(omittedRel))
+		if _, err := os.Stat(omittedLocal); err != nil {
+			t.Fatalf("first incomplete observation must retain %s pending confirmation: %v", omittedRel, err)
+		}
+		pending, err := syncer.loadTombstone(omittedRemote)
+		if err != nil || pending == nil || pending.Attempts != 1 {
+			t.Fatalf("first incomplete export did not record one pending delete observation: tombstone=%+v err=%v", pending, err)
+		}
+
+		advanceExportRevision("rev_7")
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("second incomplete full re-pull: %v", err)
+		}
+		if _, tracked := syncer.state.Files[omittedRemote]; tracked {
+			t.Fatalf("omitted snapshot file remained tracked after confirmed incomplete exports")
+		}
+		if _, err := os.Stat(omittedLocal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("two advancing incomplete exports should demonstrate deletion of omitted %s; stat err=%v", omittedRel, err)
+		}
+		assertLocalFileContent(t, filepath.Join(localDir, filepath.FromSlash(editedRel)), agentEdit)
+	})
+}
+
+func TestReconcileSkipsAtomicExportForWorkspaceRoot(t *testing.T) {
+	base := &fakeClient{
+		files: map[string]RemoteFile{
+			"/README.md": {
+				Path:        "/README.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# Root",
+			},
+		},
+	}
+	client := &fakeExportClient{fakeClient: base}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_root",
+		RemoteRoot:  "/",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if client.exportCalls != 0 {
+		t.Fatalf("root bootstrap must skip non-resumable export, got %d calls", client.exportCalls)
+	}
+	if base.listTreeCalls == 0 || client.readFileCalls == 0 {
+		t.Fatalf("root bootstrap did not use resumable tree/read path: tree=%d read=%d", base.listTreeCalls, client.readFileCalls)
+	}
+}
+
+func TestReconcileSkipsAtomicExportWhenTreeCheckpointExists(t *testing.T) {
+	base := &fakeClient{
+		files: map[string]RemoteFile{
+			"/github/README.md": {
+				Path:        "/github/README.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# GitHub",
+			},
+		},
+	}
+	client := &fakeExportClient{fakeClient: base}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_resume",
+		RemoteRoot:  "/github",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	syncer.state.BootstrapDirectories = []string{"/github"}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if client.exportCalls != 0 {
+		t.Fatalf("resumed bootstrap must not restart atomic export, got %d calls", client.exportCalls)
+	}
+	if base.listTreeCalls == 0 {
+		t.Fatal("resumed bootstrap did not continue bounded tree traversal")
+	}
+}
+
+func TestReconcileSkipsAtomicExportWhenOnlyTreeCursorCheckpointExists(t *testing.T) {
+	base := &fakeClient{
+		files: map[string]RemoteFile{
+			"/github/README.md": {
+				Path:        "/github/README.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# GitHub",
+			},
+		},
+	}
+	client := &fakeExportClient{fakeClient: base}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_cursor_resume",
+		RemoteRoot:  "/github",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	syncer.state.BootstrapCursor = "/github/README.md"
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if client.exportCalls != 0 {
+		t.Fatalf("cursor-only resume must not restart atomic export, got %d calls", client.exportCalls)
+	}
+	if base.listTreeCalls == 0 {
+		t.Fatal("cursor-only resume did not continue bounded tree traversal")
 	}
 }
 
@@ -1580,6 +2509,7 @@ func TestReconcileFallsBackToTreeWhenExportJSONTruncated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree after truncated export: %v", err)
@@ -1625,6 +2555,7 @@ func TestReconcileFallsBackToTreeWhenExportDurableObjectOverloaded(t *testing.T)
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree after DO overload: %v", err)
@@ -1698,6 +2629,7 @@ func TestReconcileFallsBackToTreeWhenExportPayloadTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree after 413: %v", err)
@@ -1743,6 +2675,7 @@ func TestReconcileFallsBackToTreeWhenExportExceedsSubDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree after export sub-deadline: %v", err)
@@ -1792,6 +2725,7 @@ func TestReconcileFallsBackToTreeWhenExportExceedsHardBootstrapCap(t *testing.T)
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree before hard bootstrap cap: %v", err)
@@ -1840,6 +2774,7 @@ func TestReconcileFallsBackToTreeWhenExportWorkspaceBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err != nil {
 		t.Fatalf("reconcile should fall back to tree after 429 workspace_busy: %v", err)
@@ -1875,6 +2810,7 @@ func TestExportEmptyButPopulatedTreeRecoversViaTreePull(t *testing.T) {
 	localDir := t.TempDir()
 	stateFile := filepath.Join(localDir, ".relayfile-mount-state.json")
 	if err := writeMountState(stateFile, mountState{
+		BootstrapComplete: true,
 		Files: map[string]trackedFile{
 			"/notion/Docs/A.md": {Revision: "rev_1", ContentType: "text/markdown", Hash: hashString("# A")},
 		},
@@ -1907,12 +2843,9 @@ func TestExportEmptyButPopulatedTreeRecoversViaTreePull(t *testing.T) {
 	}
 }
 
-// TestFailedExportDoesNotAdvanceCursorOrCompleteBootstrap pins the pivotal
-// cursor-safety property: a propagated export failure (a transient 5xx that is
-// retried as an export, not a fall-through) must not advance EventsCursor nor
-// mark the bootstrap complete, so the next cycle re-attempts cleanly instead of
-// short-circuiting past unsynced content.
-func TestFailedExportDoesNotAdvanceCursorOrCompleteBootstrap(t *testing.T) {
+// TestFailedPostBootstrapExportDoesNotAdvanceCursor pins the cursor-safety
+// property for the remaining audit-export path.
+func TestFailedPostBootstrapExportDoesNotAdvanceCursor(t *testing.T) {
 	base := &fakeClient{
 		files: map[string]RemoteFile{
 			"/notion/Docs/A.md": {
@@ -1936,6 +2869,7 @@ func TestFailedExportDoesNotAdvanceCursorOrCompleteBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	if err := syncer.Reconcile(context.Background()); err == nil {
 		t.Fatalf("expected a propagated 502 export error, got nil")
@@ -1949,8 +2883,8 @@ func TestFailedExportDoesNotAdvanceCursorOrCompleteBootstrap(t *testing.T) {
 	if strings.TrimSpace(syncer.state.EventsCursor) != "" {
 		t.Fatalf("failed export must not advance the events cursor, got %q", syncer.state.EventsCursor)
 	}
-	if syncer.state.BootstrapComplete {
-		t.Fatalf("failed export must not mark bootstrap complete")
+	if !syncer.state.BootstrapComplete {
+		t.Fatalf("failed post-bootstrap export must not clear bootstrap completion")
 	}
 }
 
@@ -2126,7 +3060,7 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 					Path:        sentinelPath,
 					Revision:    "rev_1",
 					ContentType: "application/json",
-					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main"}`,
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
 				},
 				readmeRemote: {
 					Path:        readmeRemote,
@@ -2170,6 +3104,12 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 	if client.tarCalls != 1 {
 		t.Fatalf("expected github tar export to be used once, got %d", client.tarCalls)
 	}
+	if client.lastTarSeed.SourceProfile != "complete-v1" {
+		t.Fatalf("expected complete source profile on tar export, got %q", client.lastTarSeed.SourceProfile)
+	}
+	if !client.lastTarSeed.SourceArchive || client.lastTarSeed.Gzip {
+		t.Fatalf("expected source archive request with raw (gzip=0) generated tar, got %+v", client.lastTarSeed)
+	}
 	gotReadme, err := os.ReadFile(filepath.Join(localDir, "README.md"))
 	if err != nil {
 		t.Fatalf("read seeded README: %v", err)
@@ -2192,6 +3132,898 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 	if got := syncer.localRelativeToRemotePath("src/app.ts"); got != appRemote {
 		t.Fatalf("local write path should map back to content object with head sha: got %q want %q", got, appRemote)
 	}
+
+	client.files[sentinelPath] = RemoteFile{
+		Path:        sentinelPath,
+		Revision:    "rev_4",
+		ContentType: "application/json",
+		Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":3}`,
+	}
+	client.events = append(client.events, FilesystemEvent{
+		EventID: "evt_4", Type: "file.updated", Path: sentinelPath, Revision: "rev_4",
+	})
+	mismatchDir := t.TempDir()
+	mismatchSyncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_count_mismatch",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     mismatchDir,
+		StateFile:     filepath.Join(mismatchDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer for count mismatch failed: %v", err)
+	}
+	err = mismatchSyncer.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "tree listed 2 entries, clone manifest expected 3") {
+		t.Fatalf("expected strict clone manifest count mismatch, got %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("count mismatch must fail before tar export; got %d total tar calls", client.tarCalls)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedToleratesAclFilteredCount(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	app := []byte("export const ok = true;\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	appRemote := contentsRoot + "/src/app.ts@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// The manifest counted 3 files but the workspace ACL hides one
+	// (credentials.ts) from this caller — the same shape production hit when a
+	// root `/.relayfile.acl` denied `**/credentials*` reads on the import
+	// workspace.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":3}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Content:     "deny:scope:workspace:noop:read:/**/credentials*",
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+				appRemote: {
+					Path:        appRemote,
+					Revision:    "rev_3",
+					ContentType: "application/json",
+					Content:     string(app),
+					ContentHash: hashBytes(app),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		// The merged tar export is ACL-filtered server-side, so it matches the
+		// caller-visible tree exactly (2 of 3 manifest files).
+		tarFiles: map[string][]byte{
+			"README.md":  readme,
+			"src/app.ts": app,
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_acl_filtered",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed with ACL-filtered view: %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export to be used once, got %d", client.tarCalls)
+	}
+	gotReadme, err := os.ReadFile(filepath.Join(localDir, "README.md"))
+	if err != nil {
+		t.Fatalf("read seeded README: %v", err)
+	}
+	if !bytes.Equal(gotReadme, readme) {
+		t.Fatalf("unexpected README content: %q", string(gotReadme))
+	}
+	if got := client.readFileCallsByPath[markerPath]; got != 1 {
+		t.Fatalf("expected one ancestor ACL marker probe, got %d", got)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedRejectsUndercountWithoutAclMarkers(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	// No ACL markers anywhere: the missing file must stay a hard failure so a
+	// broken server projection cannot silently materialize a partial tree.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_no_acl",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	err = syncer.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "tree listed 1 entries, clone manifest expected 2") {
+		t.Fatalf("expected strict count mismatch without ACL markers, got %v", err)
+	}
+	if client.tarCalls != 0 {
+		t.Fatalf("tar export must not run after the count check fails, got %d calls", client.tarCalls)
+	}
+}
+
+func TestAclMarkerDeniesReadUnder(t *testing.T) {
+	const root = "/github/repos/AgentWorkforce/cloud/contents"
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"read deny wildcard", "deny:scope:workspace:noop:read:/**/*.key", true},
+		{"read deny covering subtree", "deny:scope:relayfile:fs:read:" + root + "/private/**", true},
+		{"read deny unrelated subtree", "deny:scope:relayfile:fs:read:/other/repo/**", false},
+		{"write deny only", "deny:scope:workspace:noop:write:/**/*.key", false},
+		{"allow rule", "allow:scope:workspace:noop:read:/**/*.key", false},
+		{"agent deny", "deny:agent:code-agent", false},
+		{"fs shorthand read", "deny:scope:fs:read", true},
+		{"json semantics blob", `{"semantics":{"permissions":["deny:scope:workspace:noop:read:/**/*.pem"]}}`, true},
+		{"json semantics write-only", `{"semantics":{"permissions":["deny:scope:workspace:noop:write:/**"]}}`, false},
+		{"empty", "", false},
+		{"multiline mixed", "# comment\nallow:public\ndeny:scope:workspace:noop:read:/**/secret/*\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aclMarkerDeniesReadUnder(tc.content, root); got != tc.want {
+				t.Fatalf("aclMarkerDeniesReadUnder(%q, %q) = %v, want %v", tc.content, root, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedRejectsUndercountWithWriteOnlyMarker(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// A marker exists but denies only writes — it cannot explain the missing
+	// file, so the undercount must still fail closed.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Content:     "deny:scope:workspace:noop:write:/**",
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_write_marker",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	err = syncer.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "tree listed 1 entries, clone manifest expected 2") {
+		t.Fatalf("expected strict count mismatch for write-only marker, got %v", err)
+	}
+	if client.tarCalls != 0 {
+		t.Fatalf("tar export must not run after the count check fails, got %d calls", client.tarCalls)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedToleratesAclFilteredCountWithSemanticsMarker(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// Production markers keep rules in structured semantics; the body is not
+	// guaranteed to contain them.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Semantics: &RemoteFileSemantics{
+						Permissions: []string{"deny:scope:workspace:noop:read:/**/credentials*"},
+					},
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_semantics_marker",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed with semantics-only ACL marker: %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export to be used once, got %d", client.tarCalls)
+	}
+}
+
+type descendingManifestEventClient struct {
+	*fakeClient
+	feeds            []EventFeed
+	requestedCursors []string
+}
+
+func (c *descendingManifestEventClient) ListEventsDescending(_ context.Context, _, _ string, cursor string, _ int) (EventFeed, error) {
+	c.requestedCursors = append(c.requestedCursors, cursor)
+	if len(c.feeds) == 0 {
+		return EventFeed{}, errors.New("descending event feed exhausted")
+	}
+	feed := c.feeds[0]
+	c.feeds = c.feeds[1:]
+	return feed, nil
+}
+
+func TestResolveGithubCloneManifestCursorSearchesNewestEventsFirst(t *testing.T) {
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	older := "older-page"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{
+				Events: []FilesystemEvent{
+					{EventID: "evt_500", Path: "/github/repos/AgentWorkforce/other/.relayfile/clone.json"},
+					{EventID: "evt_499", Path: sentinelPath, Revision: "rev_newer"},
+				},
+				NextCursor: &older,
+			},
+			{
+				Events: []FilesystemEvent{
+					{EventID: "evt_498", Path: sentinelPath, Revision: "rev_manifest"},
+				},
+			},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	cursor, err := syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path:     sentinelPath,
+		Revision: "rev_manifest",
+	})
+	if err != nil {
+		t.Fatalf("resolveGithubCloneManifestCursor failed: %v", err)
+	}
+	if cursor != "evt_498" {
+		t.Fatalf("cursor = %q, want evt_498", cursor)
+	}
+	if len(client.requestedCursors) != 2 || client.requestedCursors[0] != "" || client.requestedCursors[1] != older {
+		t.Fatalf("descending cursors = %#v, want tip then %q", client.requestedCursors, older)
+	}
+	if client.listEventsCalls != 0 {
+		t.Fatalf("legacy oldest-first feed was called %d time(s)", client.listEventsCalls)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorRejectsRepeatedDescendingCursor(t *testing.T) {
+	repeated := "repeat"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{NextCursor: &repeated},
+			{NextCursor: &repeated},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_cycle",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	_, err = syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path:     "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json",
+		Revision: "rev_manifest",
+	})
+	var paginationErr *MalformedPaginationError
+	if !errors.As(err, &paginationErr) {
+		t.Fatalf("error = %v, want MalformedPaginationError", err)
+	}
+	if len(client.requestedCursors) != 2 {
+		t.Fatalf("descending cursors = %#v, want two bounded requests", client.requestedCursors)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorWithoutRevisionUsesLatestLegacyMatch(t *testing.T) {
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{events: []FilesystemEvent{
+			{EventID: "evt_1", Path: sentinelPath, Revision: "rev_1"},
+			{EventID: "evt_2", Path: sentinelPath, Revision: "rev_2"},
+		}},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_no_revision",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	cursor, err := syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{Path: sentinelPath})
+	if err != nil {
+		t.Fatalf("resolveGithubCloneManifestCursor failed: %v", err)
+	}
+	if cursor != "evt_2" {
+		t.Fatalf("cursor = %q, want latest legacy match evt_2", cursor)
+	}
+	if len(client.requestedCursors) != 0 {
+		t.Fatalf("descending feed used without an exact manifest revision: %#v", client.requestedCursors)
+	}
+	if client.listEventsCalls != 1 {
+		t.Fatalf("legacy feed calls = %d, want 1", client.listEventsCalls)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorRejectsRepeatedLegacyCursor(t *testing.T) {
+	repeated := "repeat"
+	client := &scriptedEventFeedClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{NextCursor: &repeated},
+			{NextCursor: &repeated},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_legacy_cycle",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	_, err = syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path: "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json",
+	})
+	var paginationErr *MalformedPaginationError
+	if !errors.As(err, &paginationErr) {
+		t.Fatalf("error = %v, want MalformedPaginationError", err)
+	}
+	if len(client.requestedCursors) != 2 {
+		t.Fatalf("legacy cursors = %#v, want two bounded requests", client.requestedCursors)
+	}
+}
+
+func TestPullRemoteFullGithubWorkingTreeTarSeedFallsBackToTree(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	app := []byte("export const ok = true;\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	appRemote := contentsRoot + "/src/app.ts@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+				appRemote: {
+					Path:        appRemote,
+					Revision:    "rev_3",
+					ContentType: "application/json",
+					Content:     string(app),
+					ContentHash: hashBytes(app),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarErr: errors.New("transient github tar seed export failure"),
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_fallback",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile should fall back to tree after tar seed failure: %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export to be attempted once, got %d", client.tarCalls)
+	}
+	if client.listTreeCalls == 0 {
+		t.Fatal("expected fallback tree traversal after tar seed failure")
+	}
+	gotReadme, err := os.ReadFile(filepath.Join(localDir, "README.md"))
+	if err != nil {
+		t.Fatalf("read README from tree fallback: %v", err)
+	}
+	if !bytes.Equal(gotReadme, readme) {
+		t.Fatalf("unexpected README content from tree fallback: %q", string(gotReadme))
+	}
+	if got := syncer.state.EventsCursor; got != "evt_2" {
+		t.Fatalf("expected events cursor to advance after tree fallback, got %q", got)
+	}
+	if tracked := syncer.state.Files[appRemote]; tracked.Hash != hashBytes(app) || tracked.Revision != "rev_3" {
+		t.Fatalf("unexpected tracked app state after tree fallback: %+v", tracked)
+	}
+}
+
+type unsupportedGithubTreeClient struct{ *fakeClient }
+
+func (c *unsupportedGithubTreeClient) ListTree(context.Context, string, string, int, string) (TreeResponse, error) {
+	return TreeResponse{Entries: []TreeEntry{{Path: "/github/repos/o/r/contents/device", Type: "fifo"}}}, nil
+}
+
+func TestGithubWorkingTreeSnapshotRejectsUnsupportedCompleteEntry(t *testing.T) {
+	localDir := t.TempDir()
+	client := &unsupportedGithubTreeClient{fakeClient: &fakeClient{}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_unsupported_tree", RemoteRoot: "/github/repos/o/r/contents",
+		LocalRoot: localDir, StateFile: filepath.Join(localDir, ".state.json"), WebSocket: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	_, _, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
+	if err == nil || !strings.Contains(err.Error(), `unsupported entry type "fifo"`) {
+		t.Fatalf("unsupported complete-v1 entry error = %v", err)
+	}
+}
+
+type repeatedGithubTreeCursorClient struct {
+	*fakeClient
+	requestedCursors []string
+}
+
+func (c *repeatedGithubTreeCursorClient) ListTree(_ context.Context, _, _ string, _ int, cursor string) (TreeResponse, error) {
+	c.requestedCursors = append(c.requestedCursors, cursor)
+	next := "page-2"
+	return TreeResponse{NextCursor: &next}, nil
+}
+
+func TestGithubWorkingTreeSnapshotRejectsRepeatedCursor(t *testing.T) {
+	localDir := t.TempDir()
+	client := &repeatedGithubTreeCursorClient{fakeClient: &fakeClient{}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_repeated_github_cursor", RemoteRoot: "/github/repos/o/r/contents",
+		LocalRoot: localDir, StateFile: filepath.Join(localDir, ".state.json"), WebSocket: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	_, _, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
+	var paginationErr *MalformedPaginationError
+	if !errors.As(err, &paginationErr) {
+		t.Fatalf("error = %v, want MalformedPaginationError", err)
+	}
+	if !errors.Is(err, ErrMalformedPagination) {
+		t.Fatalf("error = %v, want ErrMalformedPagination", err)
+	}
+	if paginationErr.Feed != "github working-tree" || paginationErr.Cursor != "page-2" || paginationErr.NextCursor != "page-2" {
+		t.Fatalf("unexpected pagination error: %#v", paginationErr)
+	}
+	if got, want := client.requestedCursors, []string{"", "page-2"}; !slices.Equal(got, want) {
+		t.Fatalf("ListTree cursors = %#v, want %#v", got, want)
+	}
+}
+
+type repeatedGithubSnapshotCursorClient struct {
+	*fakeExportClient
+	snapshotCursors []string
+}
+
+func (c *repeatedGithubSnapshotCursorClient) ListTree(ctx context.Context, workspaceID, path string, depth int, cursor string) (TreeResponse, error) {
+	if depth == 200 {
+		c.snapshotCursors = append(c.snapshotCursors, cursor)
+		next := "page-2"
+		return TreeResponse{Path: path, NextCursor: &next}, nil
+	}
+	return c.fakeClient.ListTree(ctx, workspaceID, path, depth, cursor)
+}
+
+func TestReconcileFallsBackToBoundedTreeWhenGithubSnapshotCursorRepeats(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	base := &fakeExportClient{fakeClient: &fakeClient{files: map[string]RemoteFile{
+		sentinelPath: {
+			Path: sentinelPath, Revision: "rev_1", ContentType: "application/json",
+			Content: `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":1,"eventsCursor":"evt_1"}`,
+		},
+		readmeRemote: {
+			Path: readmeRemote, Revision: "rev_2", ContentType: "application/json",
+			Content: string(readme), ContentHash: hashBytes(readme),
+		},
+	}}}
+	client := &repeatedGithubSnapshotCursorClient{fakeExportClient: base}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_repeated_github_cursor_fallback", RemoteRoot: contentsRoot,
+		LocalRoot: localDir, StateFile: filepath.Join(localDir, ".state.json"),
+		WebSocket: boolPtr(false), FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile should fall back to bounded tree traversal: %v", err)
+	}
+	if got, want := client.snapshotCursors, []string{"", "page-2"}; !slices.Equal(got, want) {
+		t.Fatalf("snapshot ListTree cursors = %#v, want %#v", got, want)
+	}
+	if client.tarCalls != 0 {
+		t.Fatalf("tar export must not run after its verification snapshot fails, got %d calls", client.tarCalls)
+	}
+	if base.listTreeCalls == 0 {
+		t.Fatal("bounded tree fallback did not run")
+	}
+	if !syncer.state.BootstrapComplete {
+		t.Fatal("bounded tree fallback did not complete bootstrap")
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "README.md"), string(readme))
+}
+
+func TestValidateSymlinkTargetAcceptsInRootSymlinkChain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires developer mode or elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# rules\n"), 0o644); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+	gemini := filepath.Join(root, "GEMINI.md")
+	// The verdict must not depend on materialization order: validate the
+	// chain both before and after its intermediate link exists locally.
+	if err := validateSymlinkTarget(root, gemini, "CLAUDE.md"); err != nil {
+		t.Fatalf("chain rejected before the intermediate link exists: %v", err)
+	}
+	if err := os.Symlink("AGENTS.md", filepath.Join(root, "CLAUDE.md")); err != nil {
+		t.Fatalf("create CLAUDE.md link: %v", err)
+	}
+	if err := validateSymlinkTarget(root, gemini, "CLAUDE.md"); err != nil {
+		t.Fatalf("in-root symlink chain rejected: %v", err)
+	}
+}
+
+func TestValidateSymlinkTargetRejectsChainWhoseNextHopEscapes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires developer mode or elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "secret"), filepath.Join(root, "CLAUDE.md")); err != nil {
+		t.Fatalf("create escaping link: %v", err)
+	}
+	if err := validateSymlinkTarget(root, filepath.Join(root, "GEMINI.md"), "CLAUDE.md"); err == nil {
+		t.Fatal("chain whose next hop escapes the mount was accepted")
+	}
+	if err := os.Remove(filepath.Join(root, "CLAUDE.md")); err != nil {
+		t.Fatalf("remove escaping link: %v", err)
+	}
+	if err := os.Symlink("../"+filepath.Base(outside)+"/secret", filepath.Join(root, "CLAUDE.md")); err != nil {
+		t.Fatalf("create relative escaping link: %v", err)
+	}
+	if err := validateSymlinkTarget(root, filepath.Join(root, "GEMINI.md"), "CLAUDE.md"); err == nil {
+		t.Fatal("chain whose relative next hop escapes the mount was accepted")
+	}
+}
+
+func TestValidateSymlinkTargetRejectsSymlinkCycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires developer mode or elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	if err := os.Symlink("b", filepath.Join(root, "a")); err != nil {
+		t.Fatalf("create a: %v", err)
+	}
+	if err := os.Symlink("a", filepath.Join(root, "b")); err != nil {
+		t.Fatalf("create b: %v", err)
+	}
+	if err := validateSymlinkTarget(root, filepath.Join(root, "c"), "a"); err == nil {
+		t.Fatal("symlink cycle accepted")
+	}
+}
+
+func TestGithubWorkingTreeTarSeedMaterializesInRootSymlinkChain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires developer mode or elevated privileges on Windows")
+	}
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/relay/contents"
+	headSHA := "head-chain"
+	agentsBody := []byte("# rules\n")
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_tar_chain",
+		RemoteRoot:  contentsRoot,
+		LocalRoot:   localDir,
+		StateFile:   filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	syncer.githubWorkingTree.HeadSHA = headSHA
+
+	// Relay's own tree: GEMINI.md -> CLAUDE.md -> AGENTS.md, in git's tar
+	// order, so CLAUDE.md is already a local link when GEMINI.md arrives.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "AGENTS.md", Mode: 0o644, Size: int64(len(agentsBody)), Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatalf("write AGENTS.md header: %v", err)
+	}
+	if _, err := tw.Write(agentsBody); err != nil {
+		t.Fatalf("write AGENTS.md body: %v", err)
+	}
+	for _, link := range []struct{ name, target string }{{"CLAUDE.md", "AGENTS.md"}, {"GEMINI.md", "CLAUDE.md"}} {
+		if err := tw.WriteHeader(&tar.Header{
+			Name: link.name, Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: link.target,
+		}); err != nil {
+			t.Fatalf("write %s header: %v", link.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeed(
+		GithubWorkingTreeTar{
+			Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+		},
+		map[string]githubTreeFile{
+			"AGENTS.md": {
+				RemotePath: contentsRoot + "/AGENTS.md@" + headSHA + ".json", Revision: "rev_1",
+				ContentHash: hashBytes(agentsBody), Type: remoteTypeFile, Mode: 0o644,
+			},
+			"CLAUDE.md": {
+				RemotePath: contentsRoot + "/CLAUDE.md@" + headSHA + ".json", Revision: "rev_2",
+				ContentHash: hashBytes([]byte("AGENTS.md")), Type: remoteTypeSymlink, Target: "AGENTS.md", Mode: 0o777,
+			},
+			"GEMINI.md": {
+				RemotePath: contentsRoot + "/GEMINI.md@" + headSHA + ".json", Revision: "rev_3",
+				ContentHash: hashBytes([]byte("CLAUDE.md")), Type: remoteTypeSymlink, Target: "CLAUDE.md", Mode: 0o777,
+			},
+		},
+		nil,
+		bootstrapProgress{},
+	)
+	if err != nil {
+		t.Fatalf("apply tar seed with in-root symlink chain: %v", err)
+	}
+	if len(remotePaths) != 3 {
+		t.Fatalf("expected 3 materialized paths, got %d", len(remotePaths))
+	}
+	for name, want := range map[string]string{"CLAUDE.md": "AGENTS.md", "GEMINI.md": "CLAUDE.md"} {
+		got, err := os.Readlink(filepath.Join(localDir, name))
+		if err != nil || got != want {
+			t.Fatalf("%s link = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(localDir, "GEMINI.md"))
+	if err != nil || !bytes.Equal(data, agentsBody) {
+		t.Fatalf("reading through the chain = %q, %v; want %q", data, err, agentsBody)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedPreservesSymlinkAndExecutableMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires developer mode or elevated privileges on Windows")
+	}
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head-metadata"
+	runBody := []byte("#!/bin/sh\n")
+	runRemote := contentsRoot + "/bin/run@" + headSHA + ".json"
+	linkRemote := contentsRoot + "/current@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_tar_metadata",
+		RemoteRoot:  contentsRoot,
+		LocalRoot:   localDir,
+		StateFile:   filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	syncer.githubWorkingTree.HeadSHA = headSHA
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "bin/run", Mode: 0o755, Size: int64(len(runBody)), Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatalf("write executable header: %v", err)
+	}
+	if _, err := tw.Write(runBody); err != nil {
+		t.Fatalf("write executable body: %v", err)
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "current", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "bin/run",
+	}); err != nil {
+		t.Fatalf("write symlink header: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeed(
+		GithubWorkingTreeTar{
+			Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+		},
+		map[string]githubTreeFile{
+			"bin/run": {
+				RemotePath: runRemote, Revision: "rev_1", ContentHash: hashBytes(runBody),
+				Type: remoteTypeFile, Mode: 0o755,
+			},
+			"current": {
+				RemotePath: linkRemote, Revision: "rev_2", ContentHash: hashBytes([]byte("bin/run")),
+				Type: remoteTypeSymlink, Target: "bin/run", Mode: 0o777,
+			},
+		},
+		nil,
+		bootstrapProgress{},
+	)
+	if err != nil {
+		t.Fatalf("apply tar seed: %v", err)
+	}
+	if len(remotePaths) != 2 {
+		t.Fatalf("expected 2 materialized paths, got %d", len(remotePaths))
+	}
+	info, err := os.Stat(filepath.Join(localDir, "bin", "run"))
+	if err != nil {
+		t.Fatalf("stat executable: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("expected executable mode 0755, got %04o", info.Mode().Perm())
+	}
+	if target, err := os.Readlink(filepath.Join(localDir, "current")); err != nil || target != "bin/run" {
+		t.Fatalf("expected current -> bin/run, target=%q err=%v", target, err)
+	}
+	if tracked := syncer.state.Files[linkRemote]; tracked.Type != remoteTypeSymlink || tracked.Target != "bin/run" {
+		t.Fatalf("unexpected tracked symlink state: %+v", tracked)
+	}
 }
 
 func TestParseGithubCloneManifestAcceptsSnakeCaseCursor(t *testing.T) {
@@ -2199,7 +4031,9 @@ func TestParseGithubCloneManifestAcceptsSnakeCaseCursor(t *testing.T) {
 		"head_sha": "head123",
 		"default_branch": "main",
 		"events_cursor": "evt_cursor",
-		"event_id": "evt_id"
+		"event_id": "evt_id",
+		"source_profile": "complete-v1",
+		"files_expected": 42
 	}`))
 	if !ok {
 		t.Fatalf("expected snake_case clone manifest to parse")
@@ -2212,6 +4046,12 @@ func TestParseGithubCloneManifestAcceptsSnakeCaseCursor(t *testing.T) {
 	}
 	if manifest.EventID != "evt_id" {
 		t.Fatalf("unexpected event id %q", manifest.EventID)
+	}
+	if manifest.SourceProfile != "complete-v1" {
+		t.Fatalf("unexpected source profile %q", manifest.SourceProfile)
+	}
+	if manifest.FilesExpected == nil || *manifest.FilesExpected != 42 {
+		t.Fatalf("unexpected files expected %#v", manifest.FilesExpected)
 	}
 }
 
@@ -2239,6 +4079,73 @@ func TestGithubWorkingTreeLocalMappingPrefersCurrentHeadSHA(t *testing.T) {
 
 	if got := syncer.localRelativeToRemotePath("src/app.ts"); got != newRemote {
 		t.Fatalf("local write path should prefer current head object: got %q want %q", got, newRemote)
+	}
+}
+
+func TestCompleteGithubTreeStrictTraversalIgnoresStaleHeadRecords(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	currentApp := []byte("export const ok = true;\n")
+	staleApp := []byte("export const ok = false;\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	currentAppRemote := contentsRoot + "/src/app.ts@" + headSHA + ".json"
+	staleAppRemote := contentsRoot + "/src/app.ts@oldsha.json"
+	client := &fakeClient{files: map[string]RemoteFile{
+		readmeRemote: {
+			Path:        readmeRemote,
+			Revision:    "rev_1",
+			Content:     string(readme),
+			ContentHash: hashBytes(readme),
+		},
+		currentAppRemote: {
+			Path:        currentAppRemote,
+			Revision:    "rev_2",
+			Content:     string(currentApp),
+			ContentHash: hashBytes(currentApp),
+		},
+		staleAppRemote: {
+			Path:        staleAppRemote,
+			Revision:    "rev_999",
+			Content:     string(staleApp),
+			ContentHash: hashBytes(staleApp),
+		},
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_complete_strict_stale_head",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	syncer.githubWorkingTree.HeadSHA = headSHA
+	expected := 2
+	syncer.state.GithubWorkingTreeSourceProfile = "complete-v1"
+	syncer.state.GithubWorkingTreeFilesExpected = &expected
+
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("strict complete-v1 traversal should ignore stale head records: %v", err)
+	}
+	if !syncer.state.BootstrapComplete {
+		t.Fatal("strict complete-v1 traversal did not complete")
+	}
+	if _, tracked := syncer.state.Files[staleAppRemote]; tracked {
+		t.Fatalf("stale head record was tracked in mount state")
+	}
+	if got := len(syncer.state.Files); got != expected {
+		t.Fatalf("tracked file count=%d, want %d", got, expected)
+	}
+	gotApp, err := os.ReadFile(filepath.Join(localDir, "src", "app.ts"))
+	if err != nil {
+		t.Fatalf("read app.ts: %v", err)
+	}
+	if !bytes.Equal(gotApp, currentApp) {
+		t.Fatalf("app.ts content = %q, want current head content %q", string(gotApp), string(currentApp))
 	}
 }
 
@@ -2289,6 +4196,541 @@ func TestGithubWorkingTreeTarSeedRejectsDuplicateEntries(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "duplicate file README.md") {
 		t.Fatalf("expected duplicate tar entry error, got %v", err)
 	}
+}
+
+func TestGithubWorkingTreeSourceArchiveStripsTopLevelDirectory(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	body := []byte("# Cloud\n")
+	remotePath := contentsRoot + "/README.md@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_source_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "pax_global_header", Typeflag: tar.TypeXGlobalHeader,
+		PAXRecords: map[string]string{"comment": headSHA},
+	}); err != nil {
+		t.Fatalf("write pax global header: %v", err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "cloud-head123/README.md", Mode: 0, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar", StripComponents: 1,
+	}, map[string]githubTreeFile{
+		"README.md": {RemotePath: remotePath, Revision: "rev_1", ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply source archive: %v", err)
+	}
+	if _, ok := remotePaths[remotePath]; !ok {
+		t.Fatalf("source archive did not materialize %s", remotePath)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "README.md"), string(body))
+	info, err := os.Stat(filepath.Join(localDir, "README.md"))
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("zero remote mode should publish with default 0644, info=%v err=%v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(localDir, "cloud-head123")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("top-level archive directory leaked into mount: %v", err)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedStagesBeforePublishing(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	firstBody := []byte("first\n")
+	secondBody := []byte("corrupt\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_staged_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"cloud-head123/first.txt", firstBody}, {"cloud-head123/second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar", StripComponents: 1,
+	}, map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(firstBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes([]byte("expected\n")), Type: remoteTypeFile, Mode: 0o644},
+	}, nil, bootstrapProgress{}, true)
+	if err == nil || !strings.Contains(err.Error(), "contentHash mismatch for second.txt") {
+		t.Fatalf("expected late hash mismatch, got %v", err)
+	}
+	for _, name := range []string{"first.txt", "second.txt"} {
+		if _, statErr := os.Stat(filepath.Join(localDir, name)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s became visible before archive verification completed: %v", name, statErr)
+		}
+	}
+	if len(syncer.state.Files) != 0 {
+		t.Fatalf("mount state changed before archive verification completed: %#v", syncer.state.Files)
+	}
+	stages, err := filepath.Glob(filepath.Join(filepath.Dir(localDir), ".relayfile-github-tar-stage-*"))
+	if err != nil {
+		t.Fatalf("glob staging directories: %v", err)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("failed archive left staging directories: %v", stages)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedReclaimsAbandonedPerMountStage(t *testing.T) {
+	localDir := t.TempDir()
+	stagingRoot := filepath.Join(
+		filepath.Dir(localDir),
+		".relayfile-github-tar-stage-"+hashString(filepath.Clean(localDir))[:16],
+	)
+	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
+		t.Fatalf("create abandoned stage: %v", err)
+	}
+	marker := filepath.Join(stagingRoot, "abandoned.txt")
+	if err := os.WriteFile(marker, []byte("old partial tree"), 0o600); err != nil {
+		t.Fatalf("write abandoned stage marker: %v", err)
+	}
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	body := []byte("fresh\n")
+	remotePath := contentsRoot + "/fresh.txt@head123.json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_reclaim_stage", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "fresh.txt", Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+	}, map[string]githubTreeFile{
+		"fresh.txt": {RemotePath: remotePath, Revision: "rev_1", ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0o644},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply archive after abandoned stage: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned staging marker survived restart cleanup: %v", err)
+	}
+	if _, err := os.Stat(stagingRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging root survived successful publish: %v", err)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "fresh.txt"), string(body))
+}
+
+func TestGithubWorkingTreeTarSeedPreservesEditThatBecomesDirtyAfterStaging(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale remote\n")
+	localBody := []byte("unsent local edit\n")
+	secondBody := []byte("second remote\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_dirty_during_stage", RemoteRoot: contentsRoot, LocalRoot: localDir,
+		SyncMode: "pull-only",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstPath := filepath.Join(localDir, "first.txt")
+	syncer.state.Files[firstRemote] = trackedFile{
+		Revision: "rev_old", Hash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644,
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", staleBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	secondEntryBlocked := make(chan struct{})
+	releaseSecondEntry := make(chan struct{})
+	body := &blockingOffsetReader{
+		reader: bytes.NewReader(buf.Bytes()), remaining: 1024,
+		blocked: secondEntryBlocked, release: releaseSecondEntry,
+	}
+	tree := map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644},
+	}
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+			Body: io.NopCloser(body), ContentType: "application/x-tar",
+		}, tree, nil, bootstrapProgress{}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	select {
+	case <-secondEntryBlocked:
+	case <-time.After(time.Second):
+		t.Fatal("archive did not block after staging first entry")
+	}
+	if err := os.WriteFile(firstPath, localBody, 0o644); err != nil {
+		t.Fatalf("write concurrent local edit: %v", err)
+	}
+	syncer.mu.Lock()
+	tracked := syncer.state.Files[firstRemote]
+	tracked.Hash = hashBytes(localBody)
+	tracked.Dirty = true
+	syncer.state.Files[firstRemote] = tracked
+	syncer.mu.Unlock()
+	close(releaseSecondEntry)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+
+	assertLocalFileContent(t, firstPath, string(localBody))
+	if tracked := syncer.state.Files[firstRemote]; !tracked.Dirty || tracked.Hash != hashBytes(localBody) || !tracked.ReadOnly {
+		t.Fatalf("pending local edit state was overwritten: %+v", tracked)
+	}
+	if info, err := os.Stat(firstPath); err != nil || info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("dirty skipped path did not receive pull-only permissions: mode=%v err=%v", info, err)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+}
+
+func TestGithubWorkingTreeTarSeedPreservesEditBeforeWatcherMarksDirty(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale remote\n")
+	updatedBody := bytes.Repeat([]byte("updated remote body\n"), 256)
+	localBody := []byte("edit still inside watcher debounce\n")
+	secondBody := []byte("second remote\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_edit_before_dirty", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstPath := filepath.Join(localDir, "first.txt")
+	if err := os.WriteFile(firstPath, staleBody, 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer.state.Files[firstRemote] = trackedFile{
+		Revision: "rev_old", Hash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644,
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", updatedBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	secondEntryBlocked := make(chan struct{})
+	releaseSecondEntry := make(chan struct{})
+	body := &blockingOffsetReader{
+		reader: bytes.NewReader(buf.Bytes()), remaining: 1024,
+		blocked: secondEntryBlocked, release: releaseSecondEntry,
+	}
+	tree := map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(updatedBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644},
+	}
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+			Body: io.NopCloser(body), ContentType: "application/x-tar",
+		}, tree, nil, bootstrapProgress{}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	select {
+	case <-secondEntryBlocked:
+	case <-time.After(time.Second):
+		t.Fatal("archive did not block after staging first entry")
+	}
+	if err := os.WriteFile(firstPath, localBody, 0o644); err != nil {
+		t.Fatalf("write concurrent local edit: %v", err)
+	}
+	// Deliberately do not update syncer.state: this is the watcher debounce
+	// window where the disk has changed but the tracked entry is still clean.
+	close(releaseSecondEntry)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+
+	assertLocalFileContent(t, firstPath, string(localBody))
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+}
+
+func TestGithubWorkingTreeTarSeedSkipsUnreadableChangedPathAndPublishesOthers(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale local\n")
+	updatedBody := []byte("updated remote\n")
+	secondBody := []byte("second remote\n")
+	firstPath := filepath.Join(localDir, "first.txt")
+	if err := os.WriteFile(firstPath, staleBody, 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_unreadable_publish_fence", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstReads := 0
+	syncer.readLocalSnapshotFn = func(localPath string, includeContent bool) (localSnapshot, error) {
+		if localPath == firstPath {
+			firstReads++
+			if firstReads > 1 {
+				return localSnapshot{}, errors.New("transient editor replacement")
+			}
+		}
+		return readLocalSnapshotLimitedUnderRoot(localDir, localPath, includeContent, maxWritebackBytes())
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", updatedBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+	}, map[string]githubTreeFile{
+		"first.txt": {
+			RemotePath: contentsRoot + "/first.txt@" + headSHA + ".json", Revision: "rev_1",
+			ContentHash: hashBytes(updatedBody), Type: remoteTypeFile, Mode: 0o644,
+		},
+		"second.txt": {
+			RemotePath: contentsRoot + "/second.txt@" + headSHA + ".json", Revision: "rev_2",
+			ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644,
+		},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("unreadable changed path aborted archive publish: %v", err)
+	}
+	assertLocalFileContent(t, firstPath, string(staleBody))
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	retry, ok := syncer.state.SkippedMaterializations[firstRemote]
+	if !ok || retry.AttemptCount != 1 || retry.Operation != "github source archive final snapshot" {
+		t.Fatalf("unreadable path retry record = %+v, exists=%v", retry, ok)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedPreScanYieldsAndTouchesProgress(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	body := []byte("remote body\n")
+	localPath := filepath.Join(localDir, "file.txt")
+	if err := os.WriteFile(localPath, []byte("local body\n"), 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_prescan_yield", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var tarBytes bytes.Buffer
+	tw := tar.NewWriter(&tarBytes)
+	if err := tw.WriteHeader(&tar.Header{Name: "file.txt", Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	bodyStarted := make(chan struct{})
+	releaseBody := make(chan struct{})
+	reader := &blockingOffsetReader{
+		reader: bytes.NewReader(tarBytes.Bytes()), remaining: 0,
+		blocked: bodyStarted, release: releaseBody,
+	}
+	lastProgress := &atomic.Int64{}
+	lastProgress.Store(1)
+	lockHeld := make(chan struct{})
+	startApply := make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		close(lockHeld)
+		<-startApply
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+			Body: io.NopCloser(reader), ContentType: "application/x-tar",
+		}, map[string]githubTreeFile{
+			"file.txt": {
+				RemotePath: contentsRoot + "/file.txt@head123.json", Revision: "rev_1",
+				ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0o644,
+			},
+		}, nil, bootstrapProgress{last: lastProgress}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	<-lockHeld
+	lockYielded := make(chan struct{})
+	go func() {
+		syncer.mu.Lock()
+		close(lockYielded)
+		syncer.mu.Unlock()
+	}()
+	close(startApply)
+	select {
+	case <-bodyStarted:
+	case <-time.After(time.Second):
+		close(releaseBody)
+		t.Fatal("archive body read did not start")
+	}
+	yieldedBeforeBody := false
+	select {
+	case <-lockYielded:
+		yieldedBeforeBody = true
+	default:
+	}
+	touchedBeforeBody := lastProgress.Load() > 1
+	close(releaseBody)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+	if !yieldedBeforeBody {
+		t.Fatal("pre-scan did not yield the full-pull state lock before reading the archive")
+	}
+	if !touchedBeforeBody {
+		t.Fatal("pre-scan did not touch bootstrap progress before reading the archive")
+	}
+}
+
+func TestGithubWorkingTreeSourceArchiveMaterializesRealisticTree(t *testing.T) {
+	const fileCount = 5_884
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head-realistic"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_realistic_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	tree := make(map[string]githubTreeFile, fileCount)
+	for index := 0; index < fileCount; index++ {
+		rel := fmt.Sprintf("src/file-%04d.txt", index)
+		body := []byte(fmt.Sprintf("content-%04d\n", index))
+		if err := tw.WriteHeader(&tar.Header{
+			Name: "cloud-head-realistic/" + rel, Mode: 0o644, Size: int64(len(body)),
+		}); err != nil {
+			t.Fatalf("write tar header %d: %v", index, err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write tar body %d: %v", index, err)
+		}
+		tree[rel] = githubTreeFile{
+			RemotePath: contentsRoot + "/" + rel + "@" + headSHA + ".json",
+			Revision:   fmt.Sprintf("rev_%d", index+1), ContentHash: hashBytes(body),
+			Type: remoteTypeFile, Mode: 0o644,
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeedStrict(GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/gzip", StripComponents: 1,
+	}, tree, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply realistic source archive: %v", err)
+	}
+	if len(remotePaths) != fileCount || len(syncer.state.Files) != fileCount {
+		t.Fatalf("materialized=%d tracked=%d, want %d", len(remotePaths), len(syncer.state.Files), fileCount)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "src", "file-0000.txt"), "content-0000\n")
+	assertLocalFileContent(t, filepath.Join(localDir, "src", "file-5883.txt"), "content-5883\n")
 }
 
 func TestReconcileBootstrapSkipsMatchingKeptMirrorBeforePushLocal(t *testing.T) {
@@ -3088,9 +5530,11 @@ func TestOutboxAcksOnlyAfterWritebackOperationSucceeded(t *testing.T) {
 		Provider: "slack",
 		Status:   "succeeded",
 	}
-	forcePendingOutboxDueForTest(t, localDir)
-	if err := syncer.SyncOnce(context.Background()); err != nil {
-		t.Fatalf("sync after op success failed: %v", err)
+	// A healthy WebSocket/watcher mount skips full reconciliation. Its
+	// lightweight heartbeat must still poll this durable receipt to terminal
+	// state instead of leaving writeback-pending indefinitely.
+	if err := syncer.RefreshRealtimeStateWithContext(context.Background()); err != nil {
+		t.Fatalf("real-time heartbeat after op success failed: %v", err)
 	}
 	if client.bulkWriteCalls != 1 {
 		t.Fatalf("expected success polling to avoid re-upload, got %d bulk calls", client.bulkWriteCalls)
@@ -3170,6 +5614,7 @@ func TestFullPullDoesNotStarveLocalDraftAdmissionOrReceiptSettlement(t *testing.
 	if err != nil {
 		t.Fatalf("NewSyncer: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	pullDone := make(chan error, 1)
 	go func() { pullDone <- syncer.SyncOnce(context.Background()) }()
@@ -3392,6 +5837,7 @@ func TestTreeFullPullDoesNotStarveOrClobberConcurrentWriteback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSyncer: %v", err)
 	}
+	syncer.state.BootstrapComplete = true
 
 	pullDone := make(chan error, 1)
 	go func() { pullDone <- syncer.SyncOnce(context.Background()) }()
@@ -4036,8 +6482,16 @@ func TestFlushOutboxOnceFlushesPendingWithoutMirrorScan(t *testing.T) {
 	if state.Status != "ready" || state.States.HasPendingWriteback || state.PendingWriteback != 0 || state.Outbox.Pending != 0 || state.Outbox.NeedsAttention != 0 {
 		t.Fatalf("expected drained public state without scanning untracked local file, got %+v", state)
 	}
-	if !state.LowMemory || state.Files != nil {
-		t.Fatalf("expected flush public state to be written without per-file mirror scan, got lowMemory=%v files=%d", state.LowMemory, len(state.Files))
+	if state.LowMemory {
+		t.Fatal("expected no-scan flush to preserve the configured full-state representation")
+	}
+	if len(state.Files) != 1 {
+		t.Fatalf("expected no-scan flush to preserve one tracked file, got %+v", state.Files)
+	}
+	for remotePath := range state.Files {
+		if strings.HasSuffix(remotePath, "/untracked-local.txt") {
+			t.Fatalf("no-scan flush unexpectedly discovered untracked local file %q", remotePath)
+		}
 	}
 }
 
@@ -4886,7 +7340,7 @@ func TestBulkWrite_ChunksBySerializedRequestSize(t *testing.T) {
 	}
 }
 
-func TestPushLocalRequiresDirtyForTrackedHashDrift(t *testing.T) {
+func TestPushLocalRecoversTrackedHashDriftWithoutWatcherEvent(t *testing.T) {
 	client := &fakeClient{
 		files: map[string]RemoteFile{
 			"/notion/Docs/A.md": {
@@ -4915,21 +7369,247 @@ func TestPushLocalRequiresDirtyForTrackedHashDrift(t *testing.T) {
 	if err := os.WriteFile(localFile, []byte("# local drift"), 0o644); err != nil {
 		t.Fatalf("write local drift failed: %v", err)
 	}
+
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_hash_drift_no_push",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer failed: %v", err)
+	}
 	client.bulkWriteCalls = 0
 	client.bulkWriteBatches = nil
-	if err := syncer.SyncOnce(context.Background()); err != nil {
+	if err := restarted.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("sync after local drift failed: %v", err)
 	}
 
-	if client.bulkWriteCalls != 0 {
-		t.Fatalf("expected tracked hash drift without Dirty state not to write back, got %d bulk calls", client.bulkWriteCalls)
+	if client.bulkWriteCalls == 0 {
+		t.Fatal("expected tracked hash drift to be recovered when the watcher missed the edit")
 	}
-	if got := client.files["/notion/Docs/A.md"].Content; got != "# A" {
-		t.Fatalf("expected remote content to remain unchanged, got %q", got)
+	if got := client.files["/notion/Docs/A.md"].Content; got != "# local drift" {
+		t.Fatalf("expected remote content to contain recovered local drift, got %q", got)
 	}
 }
 
-func TestRemotePullOverwritesUnmarkedLocalDrift(t *testing.T) {
+func TestPushLocalDoesNotPromoteSteadyStateTrackedHashDrift(t *testing.T) {
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_steady_state_hash_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	remotePath := "/notion/Docs/A.md"
+	tracked := syncer.state.Files[remotePath]
+	tracked.Hash = hashString("# stale tracked hash")
+	tracked.Dirty = false
+	tracked.DeletePending = false
+	syncer.state.Files[remotePath] = tracked
+
+	client.bulkWriteCalls = 0
+	client.bulkWriteBatches = nil
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("steady-state sync after tracked hash drift failed: %v", err)
+	}
+
+	if client.bulkWriteCalls != 0 {
+		t.Fatalf("expected steady-state tracked hash drift without Dirty not to write back, got %d bulk calls", client.bulkWriteCalls)
+	}
+	if got := client.files[remotePath].Content; got != "# A" {
+		t.Fatalf("remote content = %q, want unchanged server content", got)
+	}
+	if got := syncer.state.Files[remotePath]; got.Dirty {
+		t.Fatalf("steady-state tracked hash drift was promoted to Dirty: %+v", got)
+	}
+}
+
+func TestFreshProcessDriftRecoverySkipsReadOnlyFiles(t *testing.T) {
+	disableWebSocket := false
+	token := mustMountsyncTestJWT(t, "dev-secret", "ws_readonly_startup_drift", "MountSync", []string{"relayfile:fs:read:/readonly/notes.md"}, time.Now().Add(time.Hour))
+	localDir := t.TempDir()
+	server := newMockMountsyncServer(t, map[string]RemoteFile{
+		"/notion/readonly/notes.md": {
+			Path:        "/notion/readonly/notes.md",
+			Revision:    "rev_1",
+			ContentType: "text/markdown",
+			Content:     "# readonly",
+		},
+	}, nil, map[string]struct{}{"/notion/readonly/notes.md": {}})
+	defer server.Close()
+
+	client := NewHTTPClient(server.URL, token, server.Client())
+	first, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_readonly_startup_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		WebSocket:   &disableWebSocket,
+	})
+	if err != nil {
+		t.Fatalf("new first syncer failed: %v", err)
+	}
+	if err := first.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial pull failed: %v", err)
+	}
+
+	// Simulate a chmod-bypass tamper made while no daemon process was
+	// running to catch it via the watcher or the readonly-revert path.
+	localPath := filepath.Join(localDir, "readonly", "notes.md")
+	if err := os.Chmod(localPath, 0o644); err != nil {
+		t.Fatalf("chmod writable for tamper failed: %v", err)
+	}
+	if err := os.WriteFile(localPath, []byte("# tampered while offline"), 0o644); err != nil {
+		t.Fatalf("tamper local file failed: %v", err)
+	}
+
+	// A fresh process (recoverStartupDrift=true) must still treat this
+	// drift as a chmod-bypass tamper to revert, not a local edit to push —
+	// read-only status takes priority over startup-drift recovery.
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_readonly_startup_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		WebSocket:   &disableWebSocket,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer failed: %v", err)
+	}
+	if err := restarted.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("restart sync failed: %v", err)
+	}
+
+	assertLocalFileContent(t, localPath, "# readonly")
+	mode, err := os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat local file failed: %v", err)
+	}
+	if mode.Mode().Perm() != 0o444 {
+		t.Fatalf("expected reverted readonly file mode 0444, got %o", mode.Mode().Perm())
+	}
+	if got := restarted.state.Files["/notion/readonly/notes.md"]; got.Dirty {
+		t.Fatalf("reverted readonly file left Dirty after startup drift recovery: %+v", got)
+	}
+}
+
+func TestReadOnlySymlinkReplacementCannotOverwriteOutsideMount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink privileges are unavailable in the Windows test environment")
+	}
+	localDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsidePath := filepath.Join(outsideDir, "victim.txt")
+	if err := os.WriteFile(outsidePath, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("seed outside file: %v", err)
+	}
+	remotePath := "/notion/readonly.txt"
+	client := &fakeClient{files: map[string]RemoteFile{
+		remotePath: {Path: remotePath, Revision: "rev_1", ContentType: "text/plain", Content: "server"},
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_readonly_symlink_replace",
+		RemoteRoot:    "/notion",
+		LocalRoot:     localDir,
+		Scopes:        []string{"fs:read"},
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial pull: %v", err)
+	}
+	localPath := filepath.Join(localDir, "readonly.txt")
+	if err := os.Chmod(localPath, 0o644); err != nil {
+		t.Fatalf("make local path writable: %v", err)
+	}
+	if err := os.Remove(localPath); err != nil {
+		t.Fatalf("remove local path: %v", err)
+	}
+	if err := os.Symlink(outsidePath, localPath); err != nil {
+		t.Fatalf("replace with symlink: %v", err)
+	}
+	if err := syncer.PushLocalAndFlushOnce(context.Background()); err != nil {
+		t.Fatalf("readonly restore: %v", err)
+	}
+	if got, err := os.ReadFile(outsidePath); err != nil || string(got) != "outside" {
+		t.Fatalf("outside target was modified: content=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(localPath); err != nil || string(got) != "server" {
+		t.Fatalf("readonly path was not restored safely: content=%q err=%v", got, err)
+	}
+}
+
+func TestRestartRecoversTrackedHashDriftWrittenWhileOffline(t *testing.T) {
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	first, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_offline_hash_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new first syncer failed: %v", err)
+	}
+	if err := first.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	localFile := filepath.Join(localDir, "Docs", "A.md")
+	if err := os.WriteFile(localFile, []byte("# offline local edit"), 0o644); err != nil {
+		t.Fatalf("write offline local edit failed: %v", err)
+	}
+
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_offline_hash_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer failed: %v", err)
+	}
+	if err := restarted.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("restart sync failed: %v", err)
+	}
+
+	if client.bulkWriteCalls == 0 {
+		t.Fatal("expected restart to durably upload the offline local edit before pulling")
+	}
+	if got := client.files["/notion/Docs/A.md"].Content; got != "# offline local edit" {
+		t.Fatalf("remote content = %q, want recovered offline edit", got)
+	}
+	if got := restarted.state.Files["/notion/Docs/A.md"]; got.Dirty {
+		t.Fatalf("recovered file remained dirty after acknowledged write: %+v", got)
+	}
+}
+
+func TestRemotePullPreservesUnmarkedLocalDriftInConflictArtifact(t *testing.T) {
 	client := &fakeClient{
 		files: map[string]RemoteFile{
 			"/notion/Docs/A.md": {
@@ -4972,18 +7652,47 @@ func TestRemotePullOverwritesUnmarkedLocalDrift(t *testing.T) {
 		Content:     "# remote v2",
 	}
 	client.appendEvent("file.updated", "/notion/Docs/A.md", "rev_2")
+
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_remote_overwrites_unmarked_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer failed: %v", err)
+	}
 	client.bulkWriteCalls = 0
 	client.bulkWriteBatches = nil
+	client.bulkWriteResponseFunc = func(_ context.Context, _ string, files []BulkWriteFile) (BulkWriteResponse, error) {
+		if len(files) != 1 {
+			t.Fatalf("expected one recovered drift write, got %d", len(files))
+		}
+		return BulkWriteResponse{
+			Errors: []BulkWriteError{{
+				Path:    "/notion/Docs/A.md",
+				Code:    "conflict",
+				Message: "expected revision rev_1 but current revision is rev_2",
+			}},
+		}, nil
+	}
 
-	if err := syncer.SyncOnce(context.Background()); err != nil {
+	if err := restarted.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("sync after remote update failed: %v", err)
 	}
 
-	if client.bulkWriteCalls != 0 {
-		t.Fatalf("expected remote pull not to write back unmarked local drift, got %d bulk calls", client.bulkWriteCalls)
+	if client.bulkWriteCalls == 0 {
+		t.Fatal("expected unmarked local drift to be submitted before the remote pull")
 	}
 	assertLocalFileContent(t, localFile, "# remote v2")
-	if syncer.state.Files["/notion/Docs/A.md"].Dirty {
+	artifact := conflictArtifactPath(restarted.conflictsDir, "/notion/Docs/A.md", "rev_1")
+	artifactBytes, err := os.ReadFile(artifact)
+	if err != nil {
+		t.Fatalf("read preserved local drift artifact: %v", err)
+	}
+	if got := string(artifactBytes); got != "# local drift" {
+		t.Fatalf("conflict artifact = %q, want local drift", got)
+	}
+	if restarted.state.Files["/notion/Docs/A.md"].Dirty {
 		t.Fatalf("expected remote pull to keep tracked file clean")
 	}
 }
@@ -5026,6 +7735,180 @@ func TestMissingTrackedFileRequiresDeletePending(t *testing.T) {
 	}
 	if _, exists := client.files["/notion/Docs/A.md"]; !exists {
 		t.Fatalf("expected remote file to remain after unmarked local removal")
+	}
+}
+
+func TestPollingDeleteRequiresTwoConsecutiveMissingScans(t *testing.T) {
+	remotePath := "/notion/Docs/A.md"
+	content := []byte("# A")
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			remotePath: {
+				Path:        remotePath,
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     string(content),
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	localPath := filepath.Join(localDir, "Docs", "A.md")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatalf("mkdir local file: %v", err)
+	}
+	if err := os.WriteFile(localPath, content, 0o644); err != nil {
+		t.Fatalf("write local file: %v", err)
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_polling_confirm_delete",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	syncer.recoverStartupDrift = false
+	syncer.EnablePollingLocalChangeDetection()
+	syncer.state.Files[remotePath] = trackedFile{
+		Revision:    "rev_1",
+		ContentType: "text/markdown",
+		Hash:        hashBytes(content),
+	}
+
+	var disappearOnce atomic.Bool
+	disappearOnce.Store(true)
+	syncer.readLocalSnapshotFn = func(path string, includeContent bool) (localSnapshot, error) {
+		if path == localPath && disappearOnce.CompareAndSwap(true, false) {
+			return localSnapshot{}, os.ErrNotExist
+		}
+		return readLocalSnapshot(path, includeContent)
+	}
+	if _, err := syncer.pushLocal(context.Background()); err != nil {
+		t.Fatalf("poll through transient disappearance: %v", err)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("transient read disappearance deleted remote file: %+v", client.deleteCalls)
+	}
+	if got := syncer.state.Files[remotePath].MissingPolls; got != 1 {
+		t.Fatalf("missing polls after transient disappearance = %d, want 1", got)
+	}
+
+	if _, err := syncer.pushLocal(context.Background()); err != nil {
+		t.Fatalf("poll after replacement appeared: %v", err)
+	}
+	if got := syncer.state.Files[remotePath].MissingPolls; got != 0 {
+		t.Fatalf("missing polls after file reappeared = %d, want 0", got)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("replacement recovery deleted remote file: %+v", client.deleteCalls)
+	}
+
+	if err := os.Remove(localPath); err != nil {
+		t.Fatalf("remove local file: %v", err)
+	}
+	if _, err := syncer.pushLocal(context.Background()); err != nil {
+		t.Fatalf("first confirmed-missing poll: %v", err)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("first missing poll deleted remote file: %+v", client.deleteCalls)
+	}
+	if _, err := syncer.pushLocal(context.Background()); err != nil {
+		t.Fatalf("second confirmed-missing poll: %v", err)
+	}
+	if len(client.deleteCalls) != 1 || client.deleteCalls[0].Path != remotePath {
+		t.Fatalf("consecutive missing scans did not produce one delete: %+v", client.deleteCalls)
+	}
+}
+
+func TestPollingLocalChangeDetectionPushesHashDrift(t *testing.T) {
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_polling_hash_drift",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	syncer.EnablePollingLocalChangeDetection()
+	client.bulkWriteCalls = 0
+
+	localFile := filepath.Join(localDir, "Docs", "A.md")
+	if err := os.WriteFile(localFile, []byte("# polling edit"), 0o644); err != nil {
+		t.Fatalf("write polling edit failed: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("polling sync failed: %v", err)
+	}
+
+	if client.bulkWriteCalls != 1 {
+		t.Fatalf("bulk write calls = %d, want 1", client.bulkWriteCalls)
+	}
+	if got := client.files["/notion/Docs/A.md"].Content; got != "# polling edit" {
+		t.Fatalf("remote content = %q, want polling edit", got)
+	}
+}
+
+func TestPollingLocalChangeDetectionPushesDeletion(t *testing.T) {
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:        "/notion/Docs/A.md",
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Content:     "# A",
+			},
+		},
+		revisionCounter: 1,
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_mount_polling_delete",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	syncer.EnablePollingLocalChangeDetection()
+
+	localFile := filepath.Join(localDir, "Docs", "A.md")
+	if err := os.Remove(localFile); err != nil {
+		t.Fatalf("remove local file failed: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("first polling sync failed: %v", err)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("first missing scan must defer deletion, got %+v", client.deleteCalls)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("second polling sync failed: %v", err)
+	}
+
+	if len(client.deleteCalls) != 1 || client.deleteCalls[0].Path != "/notion/Docs/A.md" {
+		t.Fatalf("delete calls = %+v, want /notion/Docs/A.md", client.deleteCalls)
+	}
+	if _, exists := client.files["/notion/Docs/A.md"]; exists {
+		t.Fatal("remote file remained after polling deletion")
 	}
 }
 
@@ -5507,15 +8390,38 @@ func TestSyncOnceUsesWebSocketForRealtimeUpdatesAndSkipsPollingWhileConnected(t 
 	writeMountsyncRemoteFile(t, api.Client(), api.URL, token, workspaceID, "/notion/Docs/A.md", "0", "# A")
 
 	localDir := t.TempDir()
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	client := NewHTTPClient(api.URL, token, api.Client())
 	syncer, err := NewSyncer(client, SyncerOptions{
 		WorkspaceID: workspaceID,
 		RemoteRoot:  "/notion",
 		LocalRoot:   localDir,
+		RootCtx:     rootCtx,
 	})
 	if err != nil {
+		cancelRoot()
 		t.Fatalf("new syncer failed: %v", err)
 	}
+	defer func() {
+		// SyncOnce leaves the realtime listener running under RootCtx. Stop it
+		// and wait for its final state checkpoint before t.TempDir removes the
+		// mount; otherwise the checkpoint can recreate a file during cleanup.
+		cancelRoot()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			syncer.mu.Lock()
+			stopped := syncer.wsConn == nil && !syncer.wsConnecting
+			syncer.mu.Unlock()
+			if stopped {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Error("websocket listener did not stop before temporary mount cleanup")
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -5531,8 +8437,20 @@ func TestSyncOnceUsesWebSocketForRealtimeUpdatesAndSkipsPollingWhileConnected(t 
 	if err != nil {
 		t.Fatalf("read seeded remote file failed: %v", err)
 	}
-	writeMountsyncRemoteFile(t, api.Client(), api.URL, token, workspaceID, "/notion/Docs/A.md", remoteFile.Revision, "# A websocket")
-	waitForLocalContent(t, filepath.Join(localDir, "Docs", "A.md"), "# A websocket")
+	// Use the maximum inline file size with bytes that encoding/json expands to
+	// six-byte escapes. This exceeds 2 MiB on the wire and pins the transport
+	// limit to the server's encoded 1 MiB inline-content contract.
+	websocketContent := strings.Repeat("<", 1<<20)
+	if _, err := store.WriteFile(relayfile.WriteRequest{
+		WorkspaceID: workspaceID,
+		Path:        "/notion/Docs/A.md",
+		IfMatch:     remoteFile.Revision,
+		ContentType: "text/markdown",
+		Content:     websocketContent,
+	}); err != nil {
+		t.Fatalf("write maximum escaped inline event: %v", err)
+	}
+	waitForLocalContent(t, filepath.Join(localDir, "Docs", "A.md"), websocketContent)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
@@ -6456,6 +9374,51 @@ func TestApplyRemoteFile_QuarantinesPathCollision(t *testing.T) {
 	}
 }
 
+func TestApplyRemoteFileQuarantinesAncestorSwapDuringLocalRead(t *testing.T) {
+	localDir := t.TempDir()
+	parent := filepath.Join(localDir, "parent")
+	if err := os.Mkdir(parent, 0o755); err != nil {
+		t.Fatalf("create parent fixture: %v", err)
+	}
+	localPath := filepath.Join(parent, "child.txt")
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_remote_apply_ancestor_swap",
+		RemoteRoot:  "/",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	syncer.readLocalSnapshotFn = func(path string, includeContent bool) (localSnapshot, error) {
+		if path != localPath || !includeContent {
+			return readLocalSnapshot(path, includeContent)
+		}
+		if removeErr := os.Remove(parent); removeErr != nil {
+			t.Fatalf("remove parent during read: %v", removeErr)
+		}
+		if writeErr := os.WriteFile(parent, []byte("replacement"), 0o644); writeErr != nil {
+			t.Fatalf("replace parent during read: %v", writeErr)
+		}
+		return localSnapshot{}, syscall.ENOTDIR
+	}
+
+	remotePath := "/parent/child.txt"
+	if err := syncer.applyRemoteFile(remotePath, RemoteFile{
+		Path: remotePath, Revision: "rev_1", Type: remoteTypeFile, Mode: 0o644, Content: "remote",
+	}, nil); err != nil {
+		t.Fatalf("ancestor swap should quarantine, got: %v", err)
+	}
+	if got := syncer.state.Counters.PathCollisionQuarantined; got != 1 {
+		t.Fatalf("path collisions quarantined = %d, want 1", got)
+	}
+	if info, statErr := os.Stat(parent); statErr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("replacement ancestor changed: info=%v err=%v", info, statErr)
+	}
+	if _, tracked := syncer.state.Files[remotePath]; tracked {
+		t.Fatal("quarantined descendant was recorded as materialized")
+	}
+}
+
 func TestApplyRemoteFile_NestedIndexAndLayout(t *testing.T) {
 	t.Parallel()
 
@@ -7041,7 +10004,7 @@ func TestApplyWebSocketEvent_DirectoryCreatedTriggersProviderLayout(t *testing.T
 	}
 }
 
-func TestScanLocalFilesSkipsSymlinkedDirectories(t *testing.T) {
+func TestScanLocalFilesIncludesSymlinkedDirectoriesAsLinks(t *testing.T) {
 	t.Parallel()
 
 	localDir := t.TempDir()
@@ -7075,8 +10038,12 @@ func TestScanLocalFilesSkipsSymlinkedDirectories(t *testing.T) {
 	if got := files["/note.md"]; len(got.RawContent) != 0 || got.WireContent != "" {
 		t.Fatalf("expected scanLocalFiles to defer content reads, got raw=%d wire=%q", len(got.RawContent), got.WireContent)
 	}
-	if _, ok := files["/node_modules_link"]; ok {
-		t.Fatalf("expected symlinked directory to be skipped")
+	link, ok := files["/node_modules_link"]
+	if !ok {
+		t.Fatalf("expected symlinked directory to be scanned as a link")
+	}
+	if link.Type != remoteTypeSymlink || link.Target != targetDir {
+		t.Fatalf("symlink snapshot = type %q target %q, want link to %q", link.Type, link.Target, targetDir)
 	}
 }
 
@@ -7262,6 +10229,797 @@ func TestAtomicTempPatternHidesTempForDotPrefixedTarget(t *testing.T) {
 	}
 }
 
+func TestCheckpointAndSealDetectsConcurrentAppendBeforeIssuance(t *testing.T) {
+	client := &fakeClient{}
+	syncer, localPath := newManagedCheckpointSyncer(t, client)
+	mutated := false
+	syncer.checkpointTestHook = func(stage string) {
+		if stage == "after-first-scan" && !mutated {
+			mutated = true
+			if err := os.WriteFile(localPath, []byte("turn one\nturn two\n"), 0o644); err != nil {
+				t.Fatalf("concurrent append: %v", err)
+			}
+		}
+	}
+	_, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-append", Generation: 1})
+	if !errors.Is(err, ErrCheckpointConcurrentMutation) {
+		t.Fatalf("checkpoint error = %v, want concurrent mutation", err)
+	}
+	if client.checkpointIssueCalls != 0 {
+		t.Fatalf("server seal was issued before local stability: %d calls", client.checkpointIssueCalls)
+	}
+}
+
+func TestCheckpointAndSealDetectsConcurrentAppendAfterIssuance(t *testing.T) {
+	client := &fakeClient{}
+	syncer, localPath := newManagedCheckpointSyncer(t, client)
+	syncer.checkpointTestHook = func(stage string) {
+		if stage == "after-issue" {
+			if err := os.WriteFile(localPath, []byte("turn one\nlate append\n"), 0o644); err != nil {
+				t.Fatalf("late concurrent append: %v", err)
+			}
+		}
+	}
+	_, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-late", Generation: 2})
+	if !errors.Is(err, ErrCheckpointConcurrentMutation) {
+		t.Fatalf("checkpoint error = %v, want concurrent mutation", err)
+	}
+	if client.checkpointIssueCalls != 1 {
+		t.Fatalf("server issue calls = %d, want 1", client.checkpointIssueCalls)
+	}
+}
+
+func TestCheckpointAndSealHonorsDeadlineAndRemoteNonConvergence(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		client := &fakeClient{checkpointIssueFunc: func(ctx context.Context, _ string, _ CheckpointSealRequest) (CheckpointSeal, error) {
+			<-ctx.Done()
+			return CheckpointSeal{}, ctx.Err()
+		}}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		_, err := syncer.CheckpointAndSeal(ctx, CheckpointAndSealOptions{SessionID: "thread-timeout", Generation: 3})
+		if !errors.Is(err, ErrCheckpointNonConverged) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("deadline error = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("checkpoint ignored deadline: %s", elapsed)
+		}
+	})
+
+	t.Run("server divergence", func(t *testing.T) {
+		client := &fakeClient{checkpointIssueFunc: func(context.Context, string, CheckpointSealRequest) (CheckpointSeal, error) {
+			return CheckpointSeal{}, &HTTPError{StatusCode: http.StatusConflict, Code: "checkpoint_diverged", Message: "server digest differs"}
+		}}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		_, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-diverged", Generation: 4})
+		if !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "checkpoint_diverged") {
+			t.Fatalf("divergence error = %v", err)
+		}
+	})
+}
+
+func TestCheckpointAndSealRejectsUnmanagedOrMismatchedRoot(t *testing.T) {
+	localRoot := t.TempDir()
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{WorkspaceID: "ws_unmanaged", RemoteRoot: "/sessions", LocalRoot: localRoot, StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("new unmanaged syncer: %v", err)
+	}
+	if _, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-unmanaged", Generation: 1}); !errors.Is(err, ErrCheckpointUnmanagedRoot) {
+		t.Fatalf("unmanaged root error = %v", err)
+	}
+
+	managed, _ := newManagedCheckpointSyncer(t, &fakeClient{})
+	payload, err := os.ReadFile(managed.publicStatePath)
+	if err != nil {
+		t.Fatalf("read public state: %v", err)
+	}
+	var public map[string]any
+	if err := json.Unmarshal(payload, &public); err != nil {
+		t.Fatalf("decode public state: %v", err)
+	}
+	public["workspaceId"] = "ws_other"
+	payload, err = json.Marshal(public)
+	if err != nil {
+		t.Fatalf("encode altered public state: %v", err)
+	}
+	if err := os.WriteFile(managed.publicStatePath, payload, 0o600); err != nil {
+		t.Fatalf("write altered public state: %v", err)
+	}
+	if _, err := managed.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-mismatch", Generation: 1}); !errors.Is(err, ErrCheckpointUnmanagedRoot) {
+		t.Fatalf("mismatched root error = %v", err)
+	}
+}
+
+func TestCheckpointAndSealReturnsBoundAuthoritativeSeal(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	seal, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-success", Generation: 9, TTLSeconds: 45})
+	if err != nil {
+		t.Fatalf("checkpoint and seal: %v", err)
+	}
+	if seal.WorkspaceID != "ws_checkpoint" || seal.Root != "/" || seal.SessionID != "thread-success" || seal.Generation != 9 || seal.SealToken == "" || !strings.HasPrefix(seal.Digest, "sha256:") {
+		t.Fatalf("bound seal = %+v", seal)
+	}
+	if len(client.checkpointIssueRequests) != 1 || !checkpointSessionPattern.MatchString(client.checkpointIssueRequests[0].IssuanceIdempotencyKey) {
+		t.Fatalf("checkpoint request lacks stable issuance identity: %+v", client.checkpointIssueRequests)
+	}
+	wantKey := checkpointIssuanceIdempotencyKey("ws_checkpoint", "/", "thread-success", 9, seal.Digest, 45)
+	if client.checkpointIssueRequests[0].IssuanceIdempotencyKey != wantKey {
+		t.Fatalf("issuance key = %q, want %q", client.checkpointIssueRequests[0].IssuanceIdempotencyKey, wantKey)
+	}
+}
+
+func TestCheckpointAndSealRejectsInvalidIdentityBeforeDraining(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	for name, options := range map[string]CheckpointAndSealOptions{
+		"bad session":     {SessionID: "bad session", Generation: 1},
+		"zero generation": {SessionID: "thread-valid"},
+		"negative ttl":    {SessionID: "thread-valid", Generation: 1, TTLSeconds: -1},
+		"oversize ttl":    {SessionID: "thread-valid", Generation: 1, TTLSeconds: 301},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := syncer.CheckpointAndSeal(context.Background(), options); !errors.Is(err, ErrCheckpointNonConverged) {
+				t.Fatalf("invalid identity error = %v", err)
+			}
+		})
+	}
+	if client.checkpointIssueCalls != 0 || client.writeFileCalls != 0 || client.bulkWriteCalls != 0 {
+		t.Fatalf("invalid input reached drain/server path: issue=%d write=%d bulk=%d", client.checkpointIssueCalls, client.writeFileCalls, client.bulkWriteCalls)
+	}
+}
+
+func TestCheckpointAndHandbackRequireOpsReadBeforeDrain(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	syncer.scopes = []string{"fs:read", "fs:write", "sync:trigger"}
+	if _, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-scope", Generation: 1}); !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "ops:read") {
+		t.Fatalf("checkpoint scope error = %v", err)
+	}
+	receipt := consumedCheckpointReceiptForTest(t, syncer)
+	if _, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-scope", "handback-scope"); !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "ops:read") {
+		t.Fatalf("handback scope error = %v", err)
+	}
+	if client.checkpointIssueCalls != 0 || client.checkpointHandbackCalls != 0 || client.writeFileCalls != 0 || client.bulkWriteCalls != 0 {
+		t.Fatalf("missing ops:read reached drain/server: %+v", client)
+	}
+}
+
+func TestCheckpointAndSealRejectsNonQuiescentMountBeforeDrain(t *testing.T) {
+	for name, mutate := range map[string]func(*Syncer){
+		"active watcher": func(syncer *Syncer) {
+			syncer.localWatcherActive = true
+		},
+		"incremental checkpoint": func(syncer *Syncer) {
+			syncer.state.IncrementalCheckpoint = &incrementalCheckpoint{Cursor: "evt_1"}
+			if err := syncer.saveStateWithoutLocalScan(); err != nil {
+				t.Fatalf("persist incremental checkpoint: %v", err)
+			}
+		},
+		"read not ready marker": func(syncer *Syncer) {
+			syncer.state.IncrementalReadNotReadySince = map[string]string{"/transcript.jsonl": time.Now().UTC().Format(time.RFC3339Nano)}
+			if err := syncer.saveStateWithoutLocalScan(); err != nil {
+				t.Fatalf("persist read-not-ready marker: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeClient{}
+			syncer, _ := newManagedCheckpointSyncer(t, client)
+			mutate(syncer)
+			_, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-quiescence", Generation: 1})
+			if !errors.Is(err, ErrCheckpointNonConverged) {
+				t.Fatalf("non-quiescent checkpoint error = %v", err)
+			}
+			if client.checkpointIssueCalls != 0 || client.writeFileCalls != 0 || client.bulkWriteCalls != 0 {
+				t.Fatalf("non-quiescent mount reached drain/server: issue=%d write=%d bulk=%d", client.checkpointIssueCalls, client.writeFileCalls, client.bulkWriteCalls)
+			}
+		})
+	}
+}
+
+func TestCheckpointAndSealRejectsPreexistingConflictBeforeIssuance(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	artifact := conflictArtifactPath(syncer.conflictsDir, "/transcript.jsonl", "rev_1")
+	if err := os.MkdirAll(filepath.Dir(artifact), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifact, []byte("unresolved local conflict\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := syncer.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-conflict", Generation: 1})
+	if !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "conflicts=1") {
+		t.Fatalf("pre-existing conflict error = %v", err)
+	}
+	if client.checkpointIssueCalls != 0 {
+		t.Fatalf("server seal issued with pre-existing conflict: %d", client.checkpointIssueCalls)
+	}
+}
+
+func TestHandbackCheckpointDrainsAndReturnsAuthoritativeRelease(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	receipt := consumedCheckpointReceiptForTest(t, syncer)
+	localDestinationWrite := filepath.Join(syncer.localRoot, "destination.txt")
+	if err := os.WriteFile(localDestinationWrite, []byte("destination turn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proof, health, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-one", "handback-job-one")
+	if err != nil {
+		t.Fatalf("handback: %v", err)
+	}
+	if client.checkpointHandbackCalls != 2 || client.checkpointHandbackRequest.Phase != CheckpointHandbackPhaseCommit || client.writeFileCalls+client.bulkWriteCalls == 0 {
+		t.Fatalf("handback calls=%d writes=%d bulkWrites=%d", client.checkpointHandbackCalls, client.writeFileCalls, client.bulkWriteCalls)
+	}
+	if proof.Status != "released" || proof.Digest != client.checkpointHandbackRequest.ExpectedDigest || !checkpointEventCursorPattern.MatchString(proof.EventCursor) || proof.SourceResumedAt != "" {
+		t.Fatalf("handback proof=%+v request=%+v", proof, client.checkpointHandbackRequest)
+	}
+	if health != (CheckpointVerificationHealth{}) {
+		t.Fatalf("handback health=%+v", health)
+	}
+}
+
+func TestHandbackCheckpointAcceptsReleasedPrepareReplayAfterLostCommitResponse(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	receipt := consumedCheckpointReceiptForTest(t, syncer)
+	preparedAt := time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+	releasedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	client.checkpointHandbackProof = CheckpointSealOwnership{
+		SealID: receipt.SealID, WorkspaceID: receipt.WorkspaceID, Root: receipt.Root,
+		SessionID: receipt.SessionID, Generation: receipt.Generation, Status: "released",
+		Digest: receipt.Digest, WorkspaceRevision: "rev_3", EventCursor: "evt_3",
+		ConsumedAt: receipt.ConsumedAt, PreparedAt: preparedAt, ReleasedAt: releasedAt,
+	}
+	proof, health, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-lost-commit-response", "handback-lost-commit-response")
+	if err != nil {
+		t.Fatalf("recover released handback: %v", err)
+	}
+	if proof != client.checkpointHandbackProof || health != (CheckpointVerificationHealth{}) {
+		t.Fatalf("released replay proof=%+v health=%+v", proof, health)
+	}
+	if client.checkpointHandbackCalls != 1 || client.checkpointHandbackRequest.Phase != CheckpointHandbackPhasePrepare {
+		t.Fatalf("released replay calls=%d phase=%q", client.checkpointHandbackCalls, client.checkpointHandbackRequest.Phase)
+	}
+}
+
+func TestHandbackCheckpointFailsBeforeReleaseOnMutationOrPendingHealth(t *testing.T) {
+	t.Run("concurrent mutation", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, localPath := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		syncer.checkpointTestHook = func(stage string) {
+			if stage == "handback-after-first-scan" {
+				if err := os.WriteFile(localPath, []byte("late destination write\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-two", "handback-job-two"); !errors.Is(err, ErrCheckpointConcurrentMutation) {
+			t.Fatalf("mutation error=%v", err)
+		}
+		if client.checkpointHandbackCalls != 0 {
+			t.Fatalf("mutating handback reached server: %d", client.checkpointHandbackCalls)
+		}
+	})
+
+	t.Run("mutation during prepare never commits release", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, localPath := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		syncer.checkpointTestHook = func(stage string) {
+			if stage == "handback-after-prepare" {
+				if err := os.WriteFile(localPath, []byte("callback append during prepare\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-prepare-race", "handback-job-prepare-race"); !errors.Is(err, ErrCheckpointConcurrentMutation) {
+			t.Fatalf("prepare race error=%v", err)
+		}
+		if client.checkpointHandbackCalls != 1 || client.checkpointHandbackRequest.Phase != CheckpointHandbackPhasePrepare {
+			t.Fatalf("unsafe handback calls=%d lastPhase=%q", client.checkpointHandbackCalls, client.checkpointHandbackRequest.Phase)
+		}
+	})
+
+	t.Run("append inside commit callback releases remotely but fails fenced locally", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, localPath := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		preparedAt := time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+		releasedAt := time.Now().UTC().Format(time.RFC3339Nano)
+		authoritativeDigest := ""
+		released := false
+		client.checkpointHandbackFunc = func(_ context.Context, workspaceID string, request CheckpointSealHandbackRequest) (CheckpointSealOwnership, error) {
+			status := "prepared"
+			proofReleasedAt := ""
+			if authoritativeDigest == "" {
+				authoritativeDigest = request.ExpectedDigest
+			}
+			if released {
+				status = "released"
+				proofReleasedAt = releasedAt
+			} else if request.Phase == CheckpointHandbackPhaseCommit {
+				file, err := os.OpenFile(localPath, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := file.WriteString("append during commit callback\n"); err != nil {
+					_ = file.Close()
+					t.Fatal(err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+				released = true
+				status = "released"
+				proofReleasedAt = releasedAt
+			}
+			return CheckpointSealOwnership{
+				SealID: request.SealID, WorkspaceID: workspaceID, Root: request.Root,
+				SessionID: request.SessionID, Generation: request.Generation, Status: status,
+				Digest: authoritativeDigest, WorkspaceRevision: "rev_3", EventCursor: "evt_3",
+				ConsumedAt: request.ConsumedAt, PreparedAt: preparedAt, ReleasedAt: proofReleasedAt,
+			}, nil
+		}
+
+		proof, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-commit-race", "handback-job-commit-race")
+		if !errors.Is(err, ErrCheckpointConcurrentMutation) || proof != (CheckpointSealOwnership{}) || !released {
+			t.Fatalf("commit append proof=%+v released=%v err=%v", proof, released, err)
+		}
+		if client.checkpointHandbackCalls != 2 || client.checkpointHandbackRequest.Phase != CheckpointHandbackPhaseCommit {
+			t.Fatalf("commit append calls=%d lastPhase=%q", client.checkpointHandbackCalls, client.checkpointHandbackRequest.Phase)
+		}
+
+		// The same durable handback identity can be retried, but the released
+		// server proof excludes the appended bytes. The retry must remain fenced
+		// and must never attempt a second commit.
+		if retryProof, _, retryErr := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-commit-race", "handback-job-commit-race"); !errors.Is(retryErr, ErrCheckpointNonConverged) || retryProof != (CheckpointSealOwnership{}) {
+			t.Fatalf("commit append retry proof=%+v err=%v", retryProof, retryErr)
+		}
+		if client.checkpointHandbackCalls != 3 || client.checkpointHandbackRequest.Phase != CheckpointHandbackPhasePrepare {
+			t.Fatalf("commit append retry calls=%d lastPhase=%q", client.checkpointHandbackCalls, client.checkpointHandbackRequest.Phase)
+		}
+	})
+
+	t.Run("active watcher is not safe handback quiescence", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		syncer.localWatcherActive = true
+		if _, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-watcher", "handback-job-watcher"); !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "watcherless") {
+			t.Fatalf("watcher quiescence error=%v", err)
+		}
+		if client.checkpointHandbackCalls != 0 {
+			t.Fatalf("active watcher reached server: %d", client.checkpointHandbackCalls)
+		}
+	})
+
+	t.Run("pre-existing conflict", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		artifact := conflictArtifactPath(syncer.conflictsDir, "/transcript.jsonl", "rev_1")
+		if err := os.MkdirAll(filepath.Dir(artifact), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(artifact, []byte("conflict\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, health, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-job-three", "handback-job-three")
+		if !errors.Is(err, ErrCheckpointNonConverged) || health.Conflicts != 1 {
+			t.Fatalf("conflict health=%+v err=%v", health, err)
+		}
+		if client.checkpointHandbackCalls != 0 {
+			t.Fatalf("conflicted handback reached server: %d", client.checkpointHandbackCalls)
+		}
+	})
+}
+
+func TestCheckpointOwnershipEndToEndHandbackPreservesDestinationTurn(t *testing.T) {
+	store := relayfile.NewStore()
+	t.Cleanup(store.Close)
+	workspaceID := "ws_checkpoint_handoff_e2e"
+	if _, err := store.WriteFile(relayfile.WriteRequest{WorkspaceID: workspaceID, Path: "/seed.txt", IfMatch: "0", Content: "seed\n"}); err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(newMountsyncAPIHandler(t, store))
+	defer api.Close()
+	sourceToken := mustMountsyncTestJWT(t, "dev-secret", workspaceID, "local-source", []string{"fs:read", "fs:write", "sync:trigger", "ops:read"}, time.Now().Add(time.Hour))
+	destinationPrincipal := "live-teleport-e2e-proof"
+	destinationToken := mustMountsyncTestJWT(t, "dev-secret", workspaceID, destinationPrincipal, []string{"fs:read", "fs:write", "sync:trigger", "ops:read"}, time.Now().Add(time.Hour))
+	sourceClient := NewHTTPClient(api.URL, sourceToken, api.Client())
+	destinationClient := NewHTTPClient(api.URL, destinationToken, api.Client())
+
+	newE2ESyncer := func(localRoot string, client *HTTPClient) *Syncer {
+		syncer, err := NewSyncer(client, SyncerOptions{
+			WorkspaceID: workspaceID, RemoteRoot: "/", LocalRoot: localRoot,
+			StateDir: t.TempDir(), RootCtx: context.Background(), FullPullEvery: -1, WebSocket: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("new syncer: %v", err)
+		}
+		if err := syncer.SyncOnce(context.Background()); err != nil {
+			t.Fatalf("initial sync: %v", err)
+		}
+		return syncer
+	}
+
+	sourceRoot := t.TempDir()
+	source := newE2ESyncer(sourceRoot, sourceClient)
+	if err := os.WriteFile(filepath.Join(sourceRoot, "source-turn.txt"), []byte("source turn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := source.CheckpointAndSeal(context.Background(), CheckpointAndSealOptions{SessionID: "thread-e2e", Generation: 1})
+	if err != nil {
+		t.Fatalf("source checkpoint: %v", err)
+	}
+	consumerKey := "cutover-e2e-one"
+	consumed, err := destinationClient.ConsumeCheckpointSeal(context.Background(), workspaceID, CheckpointSealConsumeRequest{
+		SealToken: issued.SealToken, Root: "/", SessionID: issued.SessionID,
+		Generation: issued.Generation, ConsumerIdempotencyKey: consumerKey,
+	})
+	if err != nil {
+		t.Fatalf("destination consume: %v", err)
+	}
+	if consumed.SealToken != "" || consumed.ConsumedAt == "" {
+		t.Fatalf("unsafe consumed receipt: %+v", consumed)
+	}
+	if _, err := sourceClient.ResumeCheckpointSeal(context.Background(), workspaceID, CheckpointSealResumeRequest{
+		SealToken: issued.SealToken, Root: "/", SessionID: issued.SessionID,
+		Generation: issued.Generation, ResumeIdempotencyKey: "source-resume-e2e",
+	}); err == nil {
+		t.Fatal("source resumed before destination handback")
+	} else {
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Code != "checkpoint_handback_required" {
+			t.Fatalf("premature source resume error = %v", err)
+		}
+	}
+
+	destinationRoot := t.TempDir()
+	destination := newE2ESyncer(destinationRoot, destinationClient)
+	if _, err := destination.VerifyCheckpoint(context.Background(), consumed); err != nil {
+		t.Fatalf("destination verify: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(destinationRoot, "destination-turn.txt"), []byte("destination turn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proof, health, err := destination.HandbackCheckpoint(context.Background(), consumed, consumerKey, "handback-e2e-one")
+	if err != nil {
+		t.Fatalf("destination handback: %v", err)
+	}
+	if proof.Status != "released" || proof.Digest == consumed.Digest || health != (CheckpointVerificationHealth{}) {
+		t.Fatalf("handback proof=%+v health=%+v", proof, health)
+	}
+	resumed, err := sourceClient.ResumeCheckpointSeal(context.Background(), workspaceID, CheckpointSealResumeRequest{
+		SealToken: issued.SealToken, Root: "/", SessionID: issued.SessionID,
+		Generation: issued.Generation, ResumeIdempotencyKey: "source-resume-e2e",
+	})
+	if err != nil || resumed.Status != "source-resumed" || resumed.Digest != proof.Digest {
+		t.Fatalf("source resume proof=%+v err=%v", resumed, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(sourceRoot, "destination-turn.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("destination turn materialized before admission check: %v", statErr)
+	}
+	if _, err := source.VerifyCheckpointOwnership(context.Background(), resumed); !errors.Is(err, ErrCheckpointNonConverged) {
+		t.Fatalf("source admitted before pulling destination turn: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sourceRoot, "destination-turn.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("destination turn materialized before source reconcile: %v", err)
+	}
+	source.forceFullReconcile = true
+	if err := source.Reconcile(context.Background()); err != nil {
+		t.Fatalf("source reconcile after handback: %v", err)
+	}
+	assertLocalFileContent(t, filepath.Join(sourceRoot, "destination-turn.txt"), "destination turn\n")
+	if _, err := source.VerifyCheckpointOwnership(context.Background(), resumed); !errors.Is(err, ErrCheckpointNonConverged) {
+		t.Fatalf("source admitted before durable event cursor caught up: %v", err)
+	}
+	if err := source.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("source incremental cursor catch-up after handback: %v", err)
+	}
+	admission, err := source.VerifyCheckpointOwnership(context.Background(), resumed)
+	if err != nil || admission.Observed.Digest != resumed.Digest || admission.Observed.EventCursor != resumed.EventCursor || admission.Observed.WorkspaceRevision != resumed.WorkspaceRevision || admission.Health != (CheckpointVerificationHealth{}) {
+		t.Fatalf("source admission=%+v err=%v", admission, err)
+	}
+	assertLocalFileContent(t, filepath.Join(sourceRoot, "source-turn.txt"), "source turn\n")
+	assertLocalFileContent(t, filepath.Join(sourceRoot, "destination-turn.txt"), "destination turn\n")
+}
+
+func TestVerifyCheckpointRequiresLocalExactnessAndServerReattestation(t *testing.T) {
+	t.Run("upstream cursor is opaque and server-attested", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		receipt.EventCursor = "upstream:v1:linear:issue_123:2"
+		client.checkpointVerifySeal = receipt
+		syncer.state.EventsCursor = receipt.EventCursor
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		verification, err := syncer.VerifyCheckpoint(context.Background(), receipt)
+		if err != nil {
+			t.Fatalf("verify upstream cursor: %v", err)
+		}
+		if verification.Observed.EventCursor != receipt.EventCursor || client.checkpointVerifyCalls != 1 {
+			t.Fatalf("verification=%+v calls=%d", verification, client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("empty local cursor normalizes to canonical zero", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		receipt.EventCursor = "0"
+		client.checkpointVerifySeal = receipt
+		syncer.state.EventsCursor = ""
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		verification, err := syncer.VerifyCheckpoint(context.Background(), receipt)
+		if err != nil {
+			t.Fatalf("verify canonical zero cursor: %v", err)
+		}
+		if verification.Observed.EventCursor != "0" || client.checkpointVerifyCalls != 1 {
+			t.Fatalf("verification=%+v calls=%d", verification, client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("delete-latest workspace revision is server-attested", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		// A delete-only latest mutation advances the server workspace revision
+		// beyond every surviving file revision. The verifier must not compare
+		// this field to the mount's max surviving revision.
+		syncer.state.LastAppliedRevision = "rev_1"
+		receipt.WorkspaceRevision = "rev_2"
+		client.checkpointVerifySeal = receipt
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		verification, err := syncer.VerifyCheckpoint(context.Background(), receipt)
+		if err != nil {
+			t.Fatalf("verify: %v", err)
+		}
+		if client.checkpointVerifyCalls != 1 || verification.Observed.WorkspaceRevision != "rev_2" || verification.Observed.Digest != receipt.Digest || verification.Observed.EventCursor != receipt.EventCursor {
+			t.Fatalf("verification=%+v calls=%d", verification, client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("local divergence fails before server", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, localPath := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		if err := os.WriteFile(localPath, []byte("diverged\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) {
+			t.Fatalf("local divergence error = %v", err)
+		}
+		if client.checkpointVerifyCalls != 0 {
+			t.Fatalf("divergent local state reached server: %d", client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("stale cursor and pending writeback fail closed", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		syncer.state.EventsCursor = "evt_stale"
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) {
+			t.Fatalf("stale cursor error = %v", err)
+		}
+		syncer.state.EventsCursor = receipt.EventCursor
+		tracked := syncer.state.Files["/transcript.jsonl"]
+		tracked.Dirty = true
+		syncer.state.Files["/transcript.jsonl"] = tracked
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		verification, err := syncer.VerifyCheckpoint(context.Background(), receipt)
+		if !errors.Is(err, ErrCheckpointNonConverged) || verification.Health.PendingWriteback != 1 {
+			t.Fatalf("pending verification=%+v err=%v", verification, err)
+		}
+	})
+
+	t.Run("server unavailable or changed response fails closed", func(t *testing.T) {
+		client := &fakeClient{checkpointVerifyErr: errors.New("server unavailable")}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) || !strings.Contains(err.Error(), "server unavailable") {
+			t.Fatalf("server unavailable error = %v", err)
+		}
+		client.checkpointVerifyErr = nil
+		changed := receipt
+		changed.WorkspaceRevision = "rev_999"
+		client.checkpointVerifySeal = changed
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) {
+			t.Fatalf("changed re-attestation error = %v", err)
+		}
+	})
+
+	t.Run("mutation during server re-attestation fails the closing scan", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, localPath := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		client.checkpointVerifyFunc = func(_ context.Context, workspaceID string, request CheckpointSealVerifyRequest) (CheckpointSeal, error) {
+			if err := os.WriteFile(localPath, []byte("callback append during verify RPC\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return CheckpointSeal{
+				SealID: request.SealID, WorkspaceID: workspaceID, Root: request.Root,
+				SessionID: request.SessionID, Generation: request.Generation,
+				Digest: request.Digest, WorkspaceRevision: request.WorkspaceRevision,
+				EventCursor: request.EventCursor, IssuedAt: request.IssuedAt,
+				ExpiresAt: request.ExpiresAt, ConsumedAt: request.ConsumedAt,
+			}, nil
+		}
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointConcurrentMutation) || !strings.Contains(err.Error(), "after server re-attestation") {
+			t.Fatalf("closing scan error=%v", err)
+		}
+		if client.checkpointVerifyCalls != 1 {
+			t.Fatalf("verification RPC calls=%d", client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("issued bearer is rejected", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		receipt.SealToken = "must-not-cross-destination-verifier"
+		if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) {
+			t.Fatalf("bearer receipt error = %v", err)
+		}
+		if client.checkpointVerifyCalls != 0 {
+			t.Fatalf("bearer receipt reached server: %d", client.checkpointVerifyCalls)
+		}
+	})
+
+	t.Run("non-native revision and cursor are rejected before server", func(t *testing.T) {
+		for name, mutate := range map[string]func(*CheckpointSeal){
+			"bare revision": func(receipt *CheckpointSeal) { receipt.WorkspaceRevision = "12" },
+			"bare cursor":   func(receipt *CheckpointSeal) { receipt.EventCursor = "12" },
+			"padded cursor": func(receipt *CheckpointSeal) { receipt.EventCursor = " evt_2 " },
+		} {
+			t.Run(name, func(t *testing.T) {
+				client := &fakeClient{}
+				syncer, _ := newManagedCheckpointSyncer(t, client)
+				receipt := consumedCheckpointReceiptForTest(t, syncer)
+				mutate(&receipt)
+				if _, err := syncer.VerifyCheckpoint(context.Background(), receipt); !errors.Is(err, ErrCheckpointNonConverged) {
+					t.Fatalf("non-native receipt error = %v", err)
+				}
+				if client.checkpointVerifyCalls != 0 {
+					t.Fatalf("invalid receipt reached server: %d", client.checkpointVerifyCalls)
+				}
+			})
+		}
+	})
+}
+
+func TestUpstreamCheckpointHandbackAndResume(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	receipt := consumedCheckpointReceiptForTest(t, syncer)
+	cursor := "upstream:v1:" + strings.Repeat("p", 64) + ":" + strings.Repeat("i", 384) + ":2"
+	receipt.EventCursor = cursor
+	syncer.state.EventsCursor = cursor
+	if err := syncer.saveStateWithoutLocalScan(); err != nil {
+		t.Fatal(err)
+	}
+	preparedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	client.checkpointHandbackFunc = func(_ context.Context, workspaceID string, request CheckpointSealHandbackRequest) (CheckpointSealOwnership, error) {
+		now := preparedAt
+		proof := CheckpointSealOwnership{SealID: request.SealID, WorkspaceID: workspaceID, Root: request.Root,
+			SessionID: request.SessionID, Generation: request.Generation, Digest: request.ExpectedDigest,
+			WorkspaceRevision: "rev_1", EventCursor: cursor, ConsumedAt: request.ConsumedAt, PreparedAt: now, Status: "prepared"}
+		if request.Phase == CheckpointHandbackPhaseCommit {
+			proof.Status = "released"
+			proof.ReleasedAt = now
+		}
+		return proof, nil
+	}
+	proof, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-upstream", "handback-upstream")
+	if err != nil {
+		t.Fatalf("upstream prepare/commit: %v", err)
+	}
+	if client.checkpointHandbackCalls != 2 || proof.EventCursor != cursor {
+		t.Fatalf("proof=%+v calls=%d", proof, client.checkpointHandbackCalls)
+	}
+	proof.Status = "source-resumed"
+	proof.SourceResumedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	verification, err := syncer.VerifyCheckpointOwnership(context.Background(), proof)
+	if err != nil || verification.Observed.EventCursor != cursor {
+		t.Fatalf("upstream resume: %+v, %v", verification, err)
+	}
+}
+
+func TestCheckpointEventCursorPattern(t *testing.T) {
+	valid := []string{
+		"0",
+		"evt_42",
+		"upstream:v1:linear:issue_123",
+		"upstream:v1:linear:issue_123:2",
+		"upstream:v1:" + strings.Repeat("a", 500),
+	}
+	invalid := []string{
+		"",
+		"   ",
+		"evt_",
+		"12",
+		"upstream:v1:",
+		"upstream:v1:linear issue_123",
+		" upstream:v1:linear:issue_123 ",
+		"upstream:v1:linear/issue_123",
+		"upstream:v1:linear\nissue_123",
+		"upstream:v1:slack:bad\\id", "upstream:v1:slack:bad\x7fid", "upstream:v1:" + strings.Repeat("a", 501),
+	}
+	for _, cursor := range valid {
+		if !checkpointEventCursorPattern.MatchString(cursor) {
+			t.Errorf("valid cursor rejected: %q", cursor)
+		}
+	}
+	for _, cursor := range invalid {
+		if checkpointEventCursorPattern.MatchString(cursor) {
+			t.Errorf("invalid cursor accepted: %q", cursor)
+		}
+	}
+}
+
+func consumedCheckpointReceiptForTest(t *testing.T, syncer *Syncer) CheckpointSeal {
+	t.Helper()
+	digest, err := syncer.checkpointLocalDigestLocked()
+	if err != nil {
+		t.Fatalf("checkpoint digest: %v", err)
+	}
+	now := time.Now().UTC()
+	syncer.state.EventsCursor = "evt_2"
+	syncer.state.LastSuccessfulReconcileAt = now.Format(time.RFC3339Nano)
+	if err := syncer.saveStateWithoutLocalScan(); err != nil {
+		t.Fatalf("persist verification state: %v", err)
+	}
+	return CheckpointSeal{
+		SealID: "cps_consumed", WorkspaceID: syncer.workspace, Root: "/", SessionID: "thread-verify", Generation: 1,
+		Digest: digest, WorkspaceRevision: "rev_1", EventCursor: "evt_2",
+		IssuedAt: now.Add(-time.Minute).Format(time.RFC3339Nano), ExpiresAt: now.Add(time.Minute).Format(time.RFC3339Nano), ConsumedAt: now.Format(time.RFC3339Nano),
+	}
+}
+
+func newManagedCheckpointSyncer(t *testing.T, client *fakeClient) (*Syncer, string) {
+	t.Helper()
+	localRoot := t.TempDir()
+	localPath := filepath.Join(localRoot, "transcript.jsonl")
+	content := []byte("turn one\n")
+	if err := os.WriteFile(localPath, content, 0o644); err != nil {
+		t.Fatalf("write checkpoint fixture: %v", err)
+	}
+	remotePath := "/transcript.jsonl"
+	client.files = map[string]RemoteFile{remotePath: {
+		Path: remotePath, Revision: "rev_1", ContentType: "application/octet-stream", Content: string(content), ContentHash: hashBytes(content),
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_checkpoint", RemoteRoot: "/", LocalRoot: localRoot,
+		StateDir: t.TempDir(), RootCtx: context.Background(), FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("new checkpoint syncer: %v", err)
+	}
+	syncer.state.Files[remotePath] = trackedFile{Revision: "rev_1", ContentType: detectContentType(localPath), Hash: hashBytes(content)}
+	syncer.state.BootstrapComplete = true
+	if err := syncer.saveState(); err != nil {
+		t.Fatalf("persist managed checkpoint state: %v", err)
+	}
+	return syncer, localPath
+}
+
 type fakeClient struct {
 	mu                             sync.Mutex
 	files                          map[string]RemoteFile
@@ -7293,6 +11051,99 @@ type fakeClient struct {
 	eventCursorAliases             map[string]string
 	readFileErrAfter               int
 	readFileErr                    error
+	readFileErrByPath              map[string]error
+	mergeFileCalls                 int
+	mergeFileFunc                  func(ctx context.Context, workspaceID, path, strategy, baseRevision, baseContent, content, contentType string) (MergeResult, error)
+	checkpointIssueCalls           int
+	checkpointIssueRequests        []CheckpointSealRequest
+	checkpointIssueFunc            func(context.Context, string, CheckpointSealRequest) (CheckpointSeal, error)
+	checkpointVerifyCalls          int
+	checkpointVerifyFunc           func(context.Context, string, CheckpointSealVerifyRequest) (CheckpointSeal, error)
+	checkpointVerifySeal           CheckpointSeal
+	checkpointVerifyErr            error
+	checkpointHandbackCalls        int
+	checkpointHandbackFunc         func(context.Context, string, CheckpointSealHandbackRequest) (CheckpointSealOwnership, error)
+	checkpointHandbackRequest      CheckpointSealHandbackRequest
+	checkpointHandbackProof        CheckpointSealOwnership
+	checkpointHandbackErr          error
+	checkpointHandbackPreparedAt   string
+}
+
+type scriptedEventFeedClient struct {
+	*fakeClient
+	feeds            []EventFeed
+	requestedCursors []string
+}
+
+func (c *scriptedEventFeedClient) ListEvents(_ context.Context, _, _, cursor string, _ int) (EventFeed, error) {
+	c.requestedCursors = append(c.requestedCursors, cursor)
+	if len(c.feeds) == 0 {
+		return EventFeed{}, errors.New("scripted event feed exhausted")
+	}
+	feed := c.feeds[0]
+	c.feeds = c.feeds[1:]
+	return feed, nil
+}
+
+func (c *fakeClient) IssueCheckpointSeal(ctx context.Context, workspaceID string, request CheckpointSealRequest) (CheckpointSeal, error) {
+	c.checkpointIssueCalls++
+	c.checkpointIssueRequests = append(c.checkpointIssueRequests, request)
+	if c.checkpointIssueFunc != nil {
+		return c.checkpointIssueFunc(ctx, workspaceID, request)
+	}
+	return CheckpointSeal{
+		SealID: "cps_fake", SealToken: "fake-one-use-token", WorkspaceID: workspaceID,
+		Root: request.Root, SessionID: request.SessionID, Generation: request.Generation,
+		Digest: request.ExpectedDigest, WorkspaceRevision: "rev_2", EventCursor: "evt_2",
+		IssuedAt: time.Now().UTC().Format(time.RFC3339Nano), ExpiresAt: time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano),
+	}, nil
+}
+
+func (c *fakeClient) VerifyCheckpointSeal(ctx context.Context, workspaceID string, request CheckpointSealVerifyRequest) (CheckpointSeal, error) {
+	c.checkpointVerifyCalls++
+	if c.checkpointVerifyFunc != nil {
+		return c.checkpointVerifyFunc(ctx, workspaceID, request)
+	}
+	if c.checkpointVerifyErr != nil {
+		return CheckpointSeal{}, c.checkpointVerifyErr
+	}
+	if c.checkpointVerifySeal.SealID != "" {
+		return c.checkpointVerifySeal, nil
+	}
+	return CheckpointSeal{
+		SealID: request.SealID, WorkspaceID: "ws_checkpoint", Root: request.Root, SessionID: request.SessionID, Generation: request.Generation,
+		Digest: request.Digest, WorkspaceRevision: request.WorkspaceRevision, EventCursor: request.EventCursor,
+		IssuedAt: request.IssuedAt, ExpiresAt: request.ExpiresAt, ConsumedAt: request.ConsumedAt,
+	}, nil
+}
+
+func (c *fakeClient) HandbackCheckpointSeal(ctx context.Context, workspaceID string, request CheckpointSealHandbackRequest) (CheckpointSealOwnership, error) {
+	c.checkpointHandbackCalls++
+	c.checkpointHandbackRequest = request
+	if c.checkpointHandbackFunc != nil {
+		return c.checkpointHandbackFunc(ctx, workspaceID, request)
+	}
+	if c.checkpointHandbackErr != nil {
+		return CheckpointSealOwnership{}, c.checkpointHandbackErr
+	}
+	if c.checkpointHandbackProof.SealID != "" {
+		return c.checkpointHandbackProof, nil
+	}
+	if c.checkpointHandbackPreparedAt == "" {
+		c.checkpointHandbackPreparedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	status := "prepared"
+	releasedAt := ""
+	if request.Phase == CheckpointHandbackPhaseCommit {
+		status = "released"
+		releasedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return CheckpointSealOwnership{
+		SealID: request.SealID, WorkspaceID: workspaceID, Root: request.Root,
+		SessionID: request.SessionID, Generation: request.Generation, Status: status,
+		Digest: request.ExpectedDigest, WorkspaceRevision: "rev_3", EventCursor: "evt_3",
+		ConsumedAt: request.ConsumedAt, PreparedAt: c.checkpointHandbackPreparedAt, ReleasedAt: releasedAt,
+	}, nil
 }
 
 // requestedReadCalls returns the cumulative number of ReadFile calls made
@@ -7313,6 +11164,7 @@ type fakeExportClient struct {
 	*fakeClient
 	exportCalls   int
 	tarCalls      int
+	lastTarSeed   GithubWorkingTreeSeedRequest
 	tarFiles      map[string][]byte
 	tarErr        error
 	readFileCalls int
@@ -7333,10 +11185,61 @@ type fakeExportClient struct {
 	exportRelease <-chan struct{}
 }
 
+// fakeJSONExportClient implements the atomic ExportFiles path without also
+// implementing the GitHub tar-seed interface. That lets post-bootstrap tests
+// exercise the same /fs/export?format=json dispatch used by published mounts.
+type fakeJSONExportClient struct {
+	*fakeClient
+	exportCalls int
+	exportPaths []string
+	omitPaths   map[string]struct{}
+}
+
+func (c *fakeJSONExportClient) ExportFiles(_ context.Context, _ string, path string) ([]RemoteFile, error) {
+	c.exportCalls++
+	base := normalizeRemotePath(path)
+	c.exportPaths = append(c.exportPaths, base)
+	files := make([]RemoteFile, 0, len(c.files))
+	for remotePath, file := range c.files {
+		remotePath = normalizeRemotePath(remotePath)
+		if !isUnderRemoteRoot(base, remotePath) {
+			continue
+		}
+		if _, omitted := c.omitPaths[remotePath]; omitted {
+			continue
+		}
+		files = append(files, file)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
 type blockingGithubTarClient struct {
 	*fakeExportClient
 	tarStarted chan struct{}
 	tarRelease <-chan struct{}
+}
+
+type blockingOffsetReader struct {
+	reader    *bytes.Reader
+	remaining int
+	blocked   chan<- struct{}
+	release   <-chan struct{}
+	once      sync.Once
+}
+
+func (r *blockingOffsetReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		r.once.Do(func() { close(r.blocked) })
+		<-r.release
+		return r.reader.Read(p)
+	}
+	if len(p) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= n
+	return n, err
 }
 
 func (c *blockingGithubTarClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID string, seed GithubWorkingTreeSeedRequest) (GithubWorkingTreeTar, error) {
@@ -7360,6 +11263,25 @@ type blockingTreeReadClient struct {
 	readStarted chan struct{}
 	readRelease <-chan struct{}
 	once        sync.Once
+}
+
+type delayedBootstrapReadClient struct {
+	*fakeClient
+	delay  time.Duration
+	active atomic.Int32
+}
+
+func (c *delayedBootstrapReadClient) ReadFile(ctx context.Context, workspaceID, path string) (RemoteFile, error) {
+	c.active.Add(1)
+	defer c.active.Add(-1)
+	timer := time.NewTimer(c.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return c.fakeClient.ReadFile(ctx, workspaceID, path)
+	case <-ctx.Done():
+		return RemoteFile{}, ctx.Err()
+	}
 }
 
 func (c *blockingTreeReadClient) ReadFile(ctx context.Context, workspaceID, path string) (RemoteFile, error) {
@@ -7430,8 +11352,8 @@ func (c *fakeExportClient) ReadFile(ctx context.Context, workspaceID, path strin
 func (c *fakeExportClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID string, seed GithubWorkingTreeSeedRequest) (GithubWorkingTreeTar, error) {
 	_ = ctx
 	_ = workspaceID
-	_ = seed
 	c.tarCalls++
+	c.lastTarSeed = seed
 	if c.tarErr != nil {
 		return GithubWorkingTreeTar{}, c.tarErr
 	}
@@ -7494,6 +11416,56 @@ type hierarchicalTreeCall struct {
 	entries int
 }
 
+type pagedTreeClient struct {
+	*fakeClient
+	pageSize int
+	// totalFiles, when nonzero, is reported on every page as TreeResponse.TotalFiles,
+	// mirroring the production contract that the total is stable across
+	// server pagination.
+	totalFiles int
+}
+
+func (c *pagedTreeClient) ListTree(_ context.Context, _ string, path string, _ int, cursor string) (TreeResponse, error) {
+	c.listTreeCalls++
+	base := normalizeRemotePath(path)
+	paths := make([]string, 0, len(c.files))
+	for remotePath := range c.files {
+		if isUnderRemoteRoot(base, remotePath) {
+			paths = append(paths, remotePath)
+		}
+	}
+	sort.Strings(paths)
+	start := 0
+	if cursor != "" {
+		parsed, err := strconv.Atoi(cursor)
+		if err != nil {
+			return TreeResponse{}, err
+		}
+		start = parsed
+	}
+	end := start + c.pageSize
+	if end > len(paths) {
+		end = len(paths)
+	}
+	entries := make([]TreeEntry, 0, end-start)
+	for _, remotePath := range paths[start:end] {
+		file := c.files[remotePath]
+		entries = append(entries, TreeEntry{
+			Path:        remotePath,
+			Type:        "file",
+			Revision:    file.Revision,
+			ContentHash: file.ContentHash,
+			Size:        int64(len(file.Content)),
+		})
+	}
+	var next *string
+	if end < len(paths) {
+		value := strconv.Itoa(end)
+		next = &value
+	}
+	return TreeResponse{Path: base, Entries: entries, NextCursor: next, TotalFiles: c.totalFiles}, nil
+}
+
 // hierarchicalTreeClient mirrors the production tree contract: a request
 // returns files and synthesized directories only through the requested depth.
 // It lets traversal tests distinguish pruning before descent from filtering a
@@ -7530,11 +11502,13 @@ func (c *hierarchicalTreeClient) ListTree(ctx context.Context, _ string, path st
 		return TreeResponse{}, errors.New("synthetic ListTree failure")
 	}
 	entriesByPath := map[string]TreeEntry{}
+	totalFiles := 0
 	for remotePath, file := range c.files {
 		remotePath = normalizeRemotePath(remotePath)
 		if !isUnderRemoteRoot(base, remotePath) || remotePath == base {
 			continue
 		}
+		totalFiles++
 		relative := strings.TrimPrefix(strings.TrimPrefix(remotePath, base), "/")
 		parts := strings.Split(relative, "/")
 		levels := depth
@@ -7578,7 +11552,7 @@ func (c *hierarchicalTreeClient) ListTree(ctx context.Context, _ string, path st
 	for _, entry := range entries {
 		c.returnedPaths = append(c.returnedPaths, entry.Path)
 	}
-	return TreeResponse{Path: base, Entries: entries}, nil
+	return TreeResponse{Path: base, Entries: entries, TotalFiles: totalFiles}, nil
 }
 
 func (c *fakeClient) LatestEventID(ctx context.Context, workspaceID, provider string) (string, error) {
@@ -7673,6 +11647,9 @@ func (c *fakeClient) ReadFile(ctx context.Context, workspaceID, path string) (Re
 		c.readFileCallsByPath = make(map[string]int)
 	}
 	c.readFileCallsByPath[path]++
+	if pathErr := c.readFileErrByPath[path]; pathErr != nil {
+		return RemoteFile{}, pathErr
+	}
 	if c.readFileErr != nil && c.readFileCalls > c.readFileErrAfter {
 		return RemoteFile{}, c.readFileErr
 	}
@@ -7825,6 +11802,21 @@ func (c *fakeClient) DeleteFile(ctx context.Context, workspaceID, path, baseRevi
 	return nil
 }
 
+// MergeFile defaults to merge_ineligible (never silently participates in
+// mount rollout) unless a test opts in via mergeFileFunc — matching
+// bootstrapClient's conservative default and keeping every test that
+// predates mount rollout unaffected.
+func (c *fakeClient) MergeFile(ctx context.Context, workspaceID, path, strategy, baseRevision, baseContent, content, contentType string) (MergeResult, error) {
+	c.mu.Lock()
+	c.mergeFileCalls++
+	hook := c.mergeFileFunc
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, workspaceID, path, strategy, baseRevision, baseContent, content, contentType)
+	}
+	return MergeResult{}, &HTTPError{StatusCode: 422, Code: "merge_ineligible", Message: "not supported by fakeClient"}
+}
+
 func assertLocalFileContent(t *testing.T, path, want string) {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -7860,6 +11852,11 @@ func newMockMountsyncServer(
 
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/fs/bulk-read") && r.Method == http.MethodPost:
+			writeJSONResponse(t, w, http.StatusNotImplemented, map[string]any{
+				"code":    "bulk_read_unsupported",
+				"message": "mock server exercises the legacy point-read path",
+			})
 		case strings.HasSuffix(r.URL.Path, "/fs/tree") && r.Method == http.MethodGet:
 			entries := make([]TreeEntry, 0, len(normalizedFiles))
 			for path, file := range normalizedFiles {
@@ -8329,7 +12326,7 @@ var (
 	mountsyncTestPrivateKey *rsa.PrivateKey
 )
 
-func ensureMountsyncJWTVerifier(t *testing.T) {
+func ensureMountsyncJWTVerifier(t testing.TB) {
 	t.Helper()
 
 	mountsyncTestJWKSOnce.Do(func() {
@@ -8358,7 +12355,7 @@ func ensureMountsyncJWTVerifier(t *testing.T) {
 	})
 }
 
-func newMountsyncAPIHandler(t *testing.T, store *relayfile.Store) http.Handler {
+func newMountsyncAPIHandler(t testing.TB, store *relayfile.Store) http.Handler {
 	t.Helper()
 	ensureMountsyncJWTVerifier(t)
 
@@ -8372,7 +12369,7 @@ func newMountsyncAPIHandler(t *testing.T, store *relayfile.Store) http.Handler {
 	return handler
 }
 
-func mustMountsyncTestJWT(t *testing.T, secret, workspaceID, agentName string, scopes []string, exp time.Time) string {
+func mustMountsyncTestJWT(t testing.TB, secret, workspaceID, agentName string, scopes []string, exp time.Time) string {
 	t.Helper()
 	_ = secret
 	ensureMountsyncJWTVerifier(t)
@@ -8980,6 +12977,61 @@ func TestPullRemoteIncrementalReturnsDeadlineWhenNoPageProgress(t *testing.T) {
 	}
 }
 
+func TestPullRemoteCursorExpiredClearsWatermarkAndBootstraps(t *testing.T) {
+	localDir := t.TempDir()
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/fresh.md": {
+				Path:        "/notion/Docs/fresh.md",
+				Revision:    "rev_fresh",
+				ContentType: "text/markdown",
+				Content:     "# Fresh\n",
+			},
+		},
+		events: []FilesystemEvent{{
+			EventID: "evt_fresh", Type: "file.updated",
+			Path: "/notion/Docs/fresh.md", Revision: "rev_fresh",
+		}},
+		listEventsErrAfter: 0,
+		listEventsErr: &HTTPError{
+			StatusCode: http.StatusGone,
+			Code:       "cursor_expired",
+			Action:     "full_resync",
+			Message:    "event cursor is no longer available",
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:      "ws_cursor_expired",
+		RemoteRoot:       "/notion",
+		LocalRoot:        localDir,
+		FullPullEvery:    -1,
+		WebSocket:        boolPtr(false),
+		CursorTimeout:    time.Second,
+		BootstrapTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer: %v", err)
+	}
+	syncer.loaded = true
+	syncer.state = mountState{
+		Files: map[string]trackedFile{
+			"/notion/Docs/stale.md": {Revision: "rev_stale"},
+		},
+		EventsCursor:      "evt_pruned",
+		BootstrapComplete: true,
+	}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("cursor-expired reconcile should perform full resync: %v", err)
+	}
+	if got := syncer.state.EventsCursor; got != "evt_fresh" {
+		t.Fatalf("EventsCursor = %q, want resynced evt_fresh", got)
+	}
+	if client.listTreeCalls == 0 {
+		t.Fatal("cursor expiry did not enter the full-tree resync path")
+	}
+}
+
 func TestPullRemoteIncrementalResumesWithinAppliedPage(t *testing.T) {
 	files := map[string]RemoteFile{}
 	events := make([]FilesystemEvent, 0, 10)
@@ -9000,12 +13052,13 @@ func TestPullRemoteIncrementalResumesWithinAppliedPage(t *testing.T) {
 		})
 	}
 	client := &fakeClient{
-		files:            files,
-		events:           events,
-		revisionCounter:  10,
-		eventCounter:     10,
-		readFileErrAfter: 3,
-		readFileErr:      context.DeadlineExceeded,
+		files:           files,
+		events:          events,
+		revisionCounter: 10,
+		eventCounter:    10,
+		readFileErrByPath: map[string]error{
+			"/notion/Docs/004.md": context.DeadlineExceeded,
+		},
 	}
 	localDir := t.TempDir()
 	syncer, err := NewSyncer(client, SyncerOptions{
@@ -9065,7 +13118,7 @@ func TestPullRemoteIncrementalResumesWithinAppliedPage(t *testing.T) {
 		}
 	}
 
-	client.readFileErr = nil
+	client.readFileErrByPath = nil
 	before := make(map[string]int, len(client.readFileCallsByPath))
 	for path, calls := range client.readFileCallsByPath {
 		before[path] = calls
@@ -9710,6 +13763,142 @@ func TestApplyWebSocketEventClearsReadNotReadyMarker(t *testing.T) {
 	assertLocalFileContent(t, filepath.Join(localDir, "Docs", "ws.md"), "# websocket")
 }
 
+func TestPathlessReconcileEventRequestsPromptAuthoritativePull(t *testing.T) {
+	const remotePath = "/notion/Docs/revoked.md"
+	const allowedPath = "/notion/Docs/allowed.md"
+	localDir := t.TempDir()
+	localPath := filepath.Join(localDir, "Docs", "revoked.md")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatalf("mkdir local doc dir: %v", err)
+	}
+	if err := os.WriteFile(localPath, []byte("revoked content"), 0o644); err != nil {
+		t.Fatalf("write stale local doc: %v", err)
+	}
+	client := &fakeClient{files: map[string]RemoteFile{
+		allowedPath: {
+			Path:        allowedPath,
+			Revision:    "rev_allowed",
+			ContentType: "text/markdown",
+			Content:     "allowed content",
+		},
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pathless_reconcile",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	syncer.state.BootstrapComplete = true
+	syncer.state.EventsCursor = "evt_before_reconcile"
+	syncer.state.Files[remotePath] = trackedFile{Revision: "rev_secret", Hash: hashString("revoked content")}
+	syncer.state.Files[allowedPath] = trackedFile{Revision: "rev_allowed", Hash: hashString("allowed content")}
+
+	if err := syncer.applyWebSocketEvent(context.Background(), websocketEvent{
+		EventID: "evt_pathless_reconcile",
+		Type:    "sync.reconcile",
+	}); err != nil {
+		t.Fatalf("apply pathless reconcile event: %v", err)
+	}
+	if !syncer.forceFullReconcile {
+		t.Fatal("pathless reconcile event did not arm an authoritative pull")
+	}
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_pathless_reconcile",
+		RemoteRoot:  "/notion",
+		LocalRoot:   localDir,
+		StateFile:   syncer.stateFile,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer failed: %v", err)
+	}
+	if err := restarted.loadState(); err != nil {
+		t.Fatalf("load restarted syncer state: %v", err)
+	}
+	if !restarted.forceFullReconcile {
+		t.Fatal("pathless reconcile request was not durable across restart")
+	}
+	if _, err := os.Stat(localPath); err != nil {
+		t.Fatalf("pathless control event should not guess/delete a local path before reconciliation: %v", err)
+	}
+
+	if err := syncer.pullRemote(context.Background(), nil); err != nil {
+		t.Fatalf("prompt authoritative pull failed: %v", err)
+	}
+	if syncer.forceFullReconcile {
+		t.Fatal("authoritative pull did not clear the reconciliation request")
+	}
+	if _, err := os.Stat(localPath); err != nil {
+		t.Fatalf("first authoritative observation should retain content pending delete confirmation: %v", err)
+	}
+	client.files[allowedPath] = RemoteFile{
+		Path:        allowedPath,
+		Revision:    "rev_allowed_2",
+		ContentType: "text/markdown",
+		Content:     "allowed content",
+	}
+	syncer.forceFullReconcile = true
+	if err := syncer.pullRemote(context.Background(), nil); err != nil {
+		t.Fatalf("confirmed authoritative pull failed: %v", err)
+	}
+	if _, err := os.Stat(localPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("authoritative reconciliation did not remove revoked content, stat err=%v", err)
+	}
+}
+
+func TestHealthyRealtimeHeartbeatConsumesPathlessReconcileRequest(t *testing.T) {
+	const remotePath = "/notion/Docs/changed.md"
+	localDir := t.TempDir()
+	localPath := filepath.Join(localDir, "Docs", "changed.md")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatalf("mkdir local doc dir: %v", err)
+	}
+	if err := os.WriteFile(localPath, []byte("old content"), 0o644); err != nil {
+		t.Fatalf("write stale local doc: %v", err)
+	}
+	client := &fakeClient{files: map[string]RemoteFile{
+		remotePath: {
+			Path:        remotePath,
+			Revision:    "rev_new",
+			ContentType: "text/markdown",
+			Content:     "new content",
+		},
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_healthy_realtime_reconcile",
+		RemoteRoot:    "/notion",
+		LocalRoot:     localDir,
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+	syncer.state.BootstrapComplete = true
+	syncer.state.EventsCursor = "evt_before_reconcile"
+	syncer.state.Files[remotePath] = trackedFile{Revision: "rev_old", Hash: hashString("old content")}
+	if err := syncer.applyWebSocketEvent(context.Background(), websocketEvent{
+		EventID: "evt_healthy_reconcile",
+		Type:    "sync.reconcile",
+	}); err != nil {
+		t.Fatalf("apply pathless reconcile event: %v", err)
+	}
+	if !syncer.forceFullReconcile {
+		t.Fatal("pathless reconcile event did not arm an authoritative pull")
+	}
+	beforeListTree := client.listTreeCalls
+	if err := syncer.RefreshRealtimeStateWithContext(context.Background()); err != nil {
+		t.Fatalf("healthy realtime heartbeat did not consume reconcile request: %v", err)
+	}
+	if client.listTreeCalls <= beforeListTree {
+		t.Fatalf("healthy realtime heartbeat skipped the requested authoritative pull: listTreeCalls=%d before=%d", client.listTreeCalls, beforeListTree)
+	}
+	if syncer.forceFullReconcile {
+		t.Fatal("successful heartbeat pull left the durable reconcile request armed")
+	}
+	assertLocalFileContent(t, localPath, "new content")
+}
+
 func TestApplyRemoteSnapshotDeletesRevClearsReadNotReadyMarkerAfterConfirmedDelete(t *testing.T) {
 	const remotePath = "/notion/Docs/deleted.md"
 	localDir := t.TempDir()
@@ -9867,7 +14056,39 @@ func TestLoadStateResetsBootstrapCompleteOnlyOnWriteOnlyToMirrorSyncMode(t *test
 	}
 }
 
-func TestPullRemoteIncrementalDeleteEventStillDeletes(t *testing.T) {
+func TestInitialBootstrapCompleteAppliesWriteOnlyToMirrorMigration(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), ".relayfile-mount-state.json")
+	if err := writeMountState(stateFile, mountState{
+		Files: map[string]trackedFile{
+			"/notion/Docs/a.md": {
+				Revision:    "rev_1",
+				ContentType: "text/markdown",
+				Hash:        hashString("# A"),
+			},
+		},
+		BootstrapComplete: true,
+		SyncMode:          "write-only",
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	syncer := &Syncer{stateFile: stateFile, writeOnly: false}
+	complete, err := syncer.InitialBootstrapComplete()
+	if err != nil {
+		t.Fatalf("inspect initial bootstrap completion: %v", err)
+	}
+	if complete {
+		t.Fatal("write-only -> mirror migration must re-arm the authoritative bootstrap")
+	}
+	if !syncer.loaded {
+		t.Fatal("bootstrap inspection must load and migrate private state")
+	}
+}
+
+// A resolved provider-object delete is emitted as one path-backed file.deleted
+// event. The mount must converge the local mirror from that single event; it
+// must not require a second full-pull observation.
+func TestPullRemoteIncrementalResolvedProviderDeleteConvergesInOneEvent(t *testing.T) {
 	client := &fakeClient{
 		files: map[string]RemoteFile{},
 		events: []FilesystemEvent{
@@ -9920,6 +14141,113 @@ func TestPullRemoteIncrementalDeleteEventStillDeletes(t *testing.T) {
 	}
 	if got := syncer.state.EventsCursor; got != "evt_001" {
 		t.Fatalf("EventsCursor = %q, want evt_001", got)
+	}
+}
+
+func TestPullRemoteIncrementalPathlessReconcileArmsFullPull(t *testing.T) {
+	client := &fakeClient{events: []FilesystemEvent{
+		{EventID: "evt_reconcile", Type: "sync.reconcile"},
+	}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_incremental_reconcile",
+		RemoteRoot:  "/notion",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+
+	cursor, err := syncer.pullRemoteIncremental(context.Background(), nil, "evt_before")
+	if err != nil {
+		t.Fatalf("pullRemoteIncremental failed: %v", err)
+	}
+	if cursor != "evt_reconcile" {
+		t.Fatalf("cursor = %q, want evt_reconcile", cursor)
+	}
+	if !syncer.forceFullReconcile {
+		t.Fatal("pathless reconciliation event did not request an authoritative pull")
+	}
+}
+
+func TestPullRemoteIncrementalRejectsMalformedPagination(t *testing.T) {
+	tests := []struct {
+		name                string
+		startCursor         string
+		feeds               []EventFeed
+		wantCursor          string
+		wantErrorCursor     string
+		wantErrorNextCursor string
+		wantReason          string
+	}{
+		{
+			name:        "repeated current cursor",
+			startCursor: "evt_000",
+			feeds: []EventFeed{
+				{Events: []FilesystemEvent{{EventID: "evt_001", Type: "sync.reconcile"}}, NextCursor: eventCursorPtr("evt_001")},
+				{Events: []FilesystemEvent{{EventID: "evt_001", Type: "sync.reconcile"}}, NextCursor: eventCursorPtr("evt_001")},
+			},
+			wantCursor:          "evt_001",
+			wantErrorCursor:     "evt_001",
+			wantErrorNextCursor: "evt_001",
+			wantReason:          "next cursor did not advance",
+		},
+		{
+			name:        "cyclic cursors",
+			startCursor: "evt_a",
+			feeds: []EventFeed{
+				{Events: []FilesystemEvent{{EventID: "evt_b", Type: "sync.reconcile"}}, NextCursor: eventCursorPtr("evt_b")},
+				{Events: []FilesystemEvent{{EventID: "evt_c", Type: "sync.reconcile"}}, NextCursor: eventCursorPtr("evt_a")},
+			},
+			wantCursor:          "evt_b",
+			wantErrorCursor:     "evt_b",
+			wantErrorNextCursor: "evt_a",
+			wantReason:          "next cursor repeated a previous page",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedEventFeedClient{
+				fakeClient: &fakeClient{},
+				feeds:      tc.feeds,
+			}
+			syncer, err := NewSyncer(client, SyncerOptions{
+				WorkspaceID:   "ws_malformed_pagination",
+				RemoteRoot:    "/notion",
+				LocalRoot:     t.TempDir(),
+				StateDir:      t.TempDir(),
+				FullPullEvery: -1,
+				WebSocket:     boolPtr(false),
+			})
+			if err != nil {
+				t.Fatalf("new syncer failed: %v", err)
+			}
+
+			started := time.Now()
+			gotCursor, err := syncer.pullRemoteIncremental(context.Background(), nil, tc.startCursor)
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("malformed pagination took too long: %s", elapsed)
+			}
+			if gotCursor != tc.wantCursor {
+				t.Fatalf("cursor = %q, want %q", gotCursor, tc.wantCursor)
+			}
+			var paginationErr *MalformedPaginationError
+			if !errors.As(err, &paginationErr) {
+				t.Fatalf("error = %v, want MalformedPaginationError", err)
+			}
+			if !errors.Is(err, ErrMalformedPagination) {
+				t.Fatalf("error = %v, want ErrMalformedPagination", err)
+			}
+			if paginationErr.Cursor != tc.wantErrorCursor || paginationErr.NextCursor != tc.wantErrorNextCursor {
+				t.Fatalf("pagination error cursors = (%q, %q), want (%q, %q)", paginationErr.Cursor, paginationErr.NextCursor, tc.wantErrorCursor, tc.wantErrorNextCursor)
+			}
+			if paginationErr.Reason != tc.wantReason {
+				t.Fatalf("pagination error reason = %q, want %q", paginationErr.Reason, tc.wantReason)
+			}
+			if got := len(client.requestedCursors); got != len(tc.feeds) {
+				t.Fatalf("ListEvents calls = %d, want %d (%#v)", got, len(tc.feeds), client.requestedCursors)
+			}
+		})
 	}
 }
 
@@ -10109,6 +14437,182 @@ func TestSkipMountRuntimeRemotePathPreservesActiveRootRuntime(t *testing.T) {
 		if _, err := os.Stat(activePath); err != nil {
 			t.Fatalf("active mount runtime %s was removed: %v", activePath, err)
 		}
+	}
+}
+
+func TestBootstrapProgressSuppressesRuntimeInclusiveTotalAcrossRestart(t *testing.T) {
+	files := map[string]RemoteFile{
+		"/workspace/.relay/state.json": {
+			Path: "/workspace/.relay/state.json", Revision: "rev_runtime", Content: `{"runtime":true}`,
+		},
+		"/workspace/a.txt": {Path: "/workspace/a.txt", Revision: "rev_a", Content: "a"},
+		"/workspace/b.txt": {Path: "/workspace/b.txt", Revision: "rev_b", Content: "b"},
+	}
+	localDir := t.TempDir()
+	newSyncer := func(client RemoteClient) *Syncer {
+		t.Helper()
+		syncer, err := NewSyncer(client, SyncerOptions{
+			WorkspaceID:               "ws_runtime_total",
+			RemoteRoot:                "/workspace",
+			LocalRoot:                 localDir,
+			BootstrapMaxFilesPerCycle: 1,
+			BootstrapStallCycles:      5,
+		})
+		if err != nil {
+			t.Fatalf("new syncer failed: %v", err)
+		}
+		return syncer
+	}
+
+	first := newSyncer(&hierarchicalTreeClient{fakeClient: &fakeClient{files: files}})
+	if err := first.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("first bootstrap cycle failed: %v", err)
+	}
+	state := loadPersistedState(t, localDir)
+	if state.BootstrapComplete {
+		t.Fatalf("first bounded cycle unexpectedly completed bootstrap")
+	}
+	if state.BootstrapFilesTotal != 0 || !state.BootstrapFilesTotalUnavailable {
+		t.Fatalf("runtime-inclusive total remained publishable: total=%d unavailable=%t", state.BootstrapFilesTotal, state.BootstrapFilesTotalUnavailable)
+	}
+
+	// A fresh process revisits the root page with the server's raw total, but
+	// must honor the persisted invalidation instead of restoring an unreachable
+	// denominator after the saved page offset.
+	second := newSyncer(&hierarchicalTreeClient{fakeClient: &fakeClient{files: files}})
+	if err := second.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("resumed bootstrap cycle failed: %v", err)
+	}
+	state = loadPersistedState(t, localDir)
+	if state.BootstrapFilesSynced != 1 {
+		t.Fatalf("resumed files synced = %d, want 1", state.BootstrapFilesSynced)
+	}
+	if state.BootstrapFilesTotal != 0 || !state.BootstrapFilesTotalUnavailable {
+		t.Fatalf("process restart restored runtime-inclusive total: total=%d unavailable=%t", state.BootstrapFilesTotal, state.BootstrapFilesTotalUnavailable)
+	}
+
+	publicBytes, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	if err != nil {
+		t.Fatalf("read public state: %v", err)
+	}
+	var public struct {
+		Bootstrap map[string]json.RawMessage `json:"bootstrap"`
+	}
+	if err := json.Unmarshal(publicBytes, &public); err != nil {
+		t.Fatalf("decode public state: %v", err)
+	}
+	if _, published := public.Bootstrap["filesTotal"]; published {
+		t.Fatalf("public state published unreachable runtime-inclusive total: %s", publicBytes)
+	}
+}
+
+// TestBootstrapProgressSuppressesTotalWhenRuntimeSubtreeOutlivesFileBudget
+// covers a runtime subtree whose entries sort after enough real files to
+// fall outside the per-cycle file budget's processed chunk on the very page
+// that already reported an authoritative-looking page.TotalFiles. The
+// runtime dir/file never enter s.state via the budget-limited entry loop
+// this cycle, so only a full-page scan ahead of persisting the total catches
+// it; persisting page.TotalFiles here renders an unreachable N/M until some
+// later cycle happens to walk that entry.
+func TestBootstrapProgressSuppressesTotalWhenRuntimeSubtreeOutlivesFileBudget(t *testing.T) {
+	files := map[string]RemoteFile{
+		"/workspace/a.txt": {Path: "/workspace/a.txt", Revision: "rev_a", Content: "a"},
+		"/workspace/b.txt": {Path: "/workspace/b.txt", Revision: "rev_b", Content: "b"},
+		"/workspace/z/.relay/state.json": {
+			Path: "/workspace/z/.relay/state.json", Revision: "rev_runtime", Content: `{"runtime":true}`,
+		},
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(&hierarchicalTreeClient{fakeClient: &fakeClient{files: files}}, SyncerOptions{
+		WorkspaceID:               "ws_runtime_total_budget",
+		RemoteRoot:                "/workspace",
+		LocalRoot:                 localDir,
+		BootstrapMaxFilesPerCycle: 1,
+		BootstrapStallCycles:      5,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+
+	// The single-file budget's chunk this cycle covers only a.txt: b.txt and
+	// the nested runtime subtree sort after it and stay outside the loop that
+	// would otherwise discover the runtime path and suppress the total.
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("first bootstrap cycle failed: %v", err)
+	}
+	state := loadPersistedState(t, localDir)
+	if state.BootstrapFilesSynced != 1 {
+		t.Fatalf("files synced = %d, want 1 (only a.txt processed this cycle)", state.BootstrapFilesSynced)
+	}
+	if state.BootstrapFilesTotal != 0 || !state.BootstrapFilesTotalUnavailable {
+		t.Fatalf("runtime subtree outside the budgeted chunk left an unreachable total publishable: total=%d unavailable=%t", state.BootstrapFilesTotal, state.BootstrapFilesTotalUnavailable)
+	}
+}
+
+// TestBootstrapProgressSelfCorrectsWhenRuntimeSubtreeIsOnALaterRootPage
+// covers a pruned runtime subtree that only appears on a later cursor page
+// of the remote root's own listing. The first root page reports a positive
+// totalFiles and contains no runtime entries, so it is published eagerly
+// (matching TestBootstrapStallCycleGuardPersistsAndFailsHard's expectation
+// that a large, slow, multi-page bootstrap gets an early progress signal
+// rather than none at all while its own pagination is still in flight). The
+// total is transiently optimistic until the runtime-bearing page is reached,
+// at which point it must self-correct to unavailable rather than staying
+// published as an unreachable denominator forever.
+func TestBootstrapProgressSelfCorrectsWhenRuntimeSubtreeIsOnALaterRootPage(t *testing.T) {
+	files := map[string]RemoteFile{
+		"/workspace/a.txt": {Path: "/workspace/a.txt", Revision: "rev_a", Content: "a"},
+		"/workspace/b.txt": {Path: "/workspace/b.txt", Revision: "rev_b", Content: "b"},
+		"/workspace/z/.relay/state.json": {
+			Path: "/workspace/z/.relay/state.json", Revision: "rev_runtime", Content: `{"runtime":true}`,
+		},
+		// Real work still pending after the runtime page keeps bootstrap
+		// incomplete past cycle 2, so the self-corrected flag persists long
+		// enough to assert on rather than being cleared by completion.
+		"/workspace/zz_extra1.txt": {Path: "/workspace/zz_extra1.txt", Revision: "rev_e1", Content: "e1"},
+		"/workspace/zz_extra2.txt": {Path: "/workspace/zz_extra2.txt", Revision: "rev_e2", Content: "e2"},
+	}
+	localDir := t.TempDir()
+	client := &pagedTreeClient{fakeClient: &fakeClient{files: files}, pageSize: 2, totalFiles: 5}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:               "ws_runtime_total_paginated_root",
+		RemoteRoot:                "/workspace",
+		LocalRoot:                 localDir,
+		BootstrapMaxFilesPerCycle: 2,
+		BootstrapStallCycles:      5,
+		FullPullEvery:             -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer failed: %v", err)
+	}
+
+	// Root page 1 (a.txt, b.txt) exactly fills this cycle's budget and
+	// reports totalFiles=5; the runtime subtree is not on this page, so the
+	// total is published eagerly as the early progress signal.
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("first bootstrap cycle failed: %v", err)
+	}
+	if got := syncer.state.BootstrapFilesSynced; got != 2 {
+		t.Fatalf("files synced = %d, want 2 (root page 1 only)", got)
+	}
+	if syncer.state.BootstrapFilesTotal != 5 {
+		t.Fatalf("root page 1's totalFiles was not published eagerly: total=%d", syncer.state.BootstrapFilesTotal)
+	}
+	if syncer.state.BootstrapCursor == "" {
+		t.Fatalf("expected a persisted cursor into root page 2, got none")
+	}
+
+	// Root page 2, reached by cursor, carries the pruned runtime subtree.
+	// The previously-published total must self-correct to unavailable
+	// instead of staying published as an unreachable denominator.
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("second bootstrap cycle failed: %v", err)
+	}
+	if syncer.state.BootstrapComplete {
+		t.Fatalf("bootstrap unexpectedly completed with root pagination still pending")
+	}
+	if syncer.state.BootstrapFilesTotal != 0 || !syncer.state.BootstrapFilesTotalUnavailable {
+		t.Fatalf("runtime subtree on a later root pagination page left an unreachable total published: total=%d unavailable=%t", syncer.state.BootstrapFilesTotal, syncer.state.BootstrapFilesTotalUnavailable)
 	}
 }
 
@@ -10404,6 +14908,545 @@ func TestQuietEventCyclesEventuallyRunPeriodicFullPull(t *testing.T) {
 		t.Fatalf("second quiet reconcile: %v", err)
 	}
 	assertLocalFileContent(t, filepath.Join(localDir, "Docs", "B.md"), "# B")
+}
+
+func TestPeriodicFullPullHonorsPersistedWallClockGuard(t *testing.T) {
+	now := time.Date(2026, time.August, 11, 12, 0, 0, 0, time.UTC)
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {
+				Path:     "/notion/Docs/A.md",
+				Revision: "rev_1",
+				Content:  "# A",
+			},
+		},
+		events: []FilesystemEvent{{
+			EventID:  "evt_1",
+			Type:     "file.created",
+			Path:     "/notion/Docs/A.md",
+			Revision: "rev_1",
+		}},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:         "ws_periodic_time_guard",
+		RemoteRoot:          "/notion",
+		LocalRoot:           t.TempDir(),
+		FullPullEvery:       1,
+		FullPullMinInterval: 24 * time.Hour,
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if client.listTreeCalls != 1 {
+		t.Fatalf("bootstrap list calls = %d, want 1", client.listTreeCalls)
+	}
+	if syncer.state.LastFullPullAt == "" {
+		t.Fatal("completed bootstrap did not persist lastFullPullAt")
+	}
+
+	now = now.Add(time.Hour)
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("guarded reconcile: %v", err)
+	}
+	if client.listTreeCalls != 1 {
+		t.Fatalf("full pull repeated inside 24h guard: list calls = %d", client.listTreeCalls)
+	}
+
+	now = now.Add(24 * time.Hour)
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("due reconcile: %v", err)
+	}
+	if client.listTreeCalls != 2 {
+		t.Fatalf("full pull did not run after guard elapsed: list calls = %d", client.listTreeCalls)
+	}
+}
+
+func TestPeriodicFullPullDoesNotStayDeferredAfterClockMovesBackward(t *testing.T) {
+	now := time.Date(2026, time.August, 11, 12, 0, 0, 0, time.UTC)
+	syncer := &Syncer{
+		fullPullMinInterval: 24 * time.Hour,
+		nowFn:               func() time.Time { return now },
+		state: mountState{
+			LastFullPullAt: now.Add(time.Hour).Format(time.RFC3339Nano),
+		},
+	}
+	if !syncer.periodicFullPullDue() {
+		t.Fatal("future lastFullPullAt should fail open after a backward clock adjustment")
+	}
+}
+
+func TestLegacyCompletedStateSeedsFullPullGuardAtLoadTime(t *testing.T) {
+	now := time.Date(2026, time.August, 11, 12, 0, 0, 0, time.UTC)
+	localDir := t.TempDir()
+	stateFile := filepath.Join(localDir, ".relay", "mount-state.json")
+	if err := os.MkdirAll(filepath.Dir(stateFile), 0o755); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	persisted := mountState{
+		WorkspaceID:       "ws_legacy_full_pull_guard",
+		RemoteRoot:        "/notion",
+		LocalRoot:         localDir,
+		BootstrapComplete: true,
+		EventsCursor:      "evt_1",
+		Files:             map[string]trackedFile{},
+	}
+	payload, err := json.Marshal(persisted)
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	if err := os.WriteFile(stateFile, payload, 0o644); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	client := &fakeClient{files: map[string]RemoteFile{}, events: []FilesystemEvent{{EventID: "evt_1"}}}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:         "ws_legacy_full_pull_guard",
+		RemoteRoot:          "/notion",
+		LocalRoot:           localDir,
+		StateFile:           stateFile,
+		FullPullEvery:       1,
+		FullPullMinInterval: 24 * time.Hour,
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("legacy-state reconcile: %v", err)
+	}
+	if syncer.state.LastFullPullAt != now.Format(time.RFC3339Nano) {
+		t.Fatalf("lastFullPullAt = %q, want load baseline %q", syncer.state.LastFullPullAt, now.Format(time.RFC3339Nano))
+	}
+	if client.listTreeCalls != 0 {
+		t.Fatalf("legacy state triggered immediate full pull: %d tree calls", client.listTreeCalls)
+	}
+}
+
+func TestTransientFullPullDoesNotAdvanceAuditTimestamp(t *testing.T) {
+	baseline := time.Date(2026, time.August, 10, 12, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	client := &fakeClient{
+		files: map[string]RemoteFile{
+			"/notion/Docs/A.md": {Path: "/notion/Docs/A.md", Revision: "rev_1", Content: "# A"},
+		},
+		readFileErrAfter: 0,
+		readFileErr:      &HTTPError{StatusCode: http.StatusServiceUnavailable, Code: "unavailable", Message: "synthetic interruption"},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_incomplete_audit_timestamp",
+		RemoteRoot:  "/notion",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	syncer.state.BootstrapComplete = true
+	syncer.state.LastFullPullAt = baseline
+	if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("transient tree pull should pause for retry: %v", err)
+	}
+	if syncer.state.LastFullPullAt != baseline {
+		t.Fatalf("incomplete audit advanced timestamp from %q to %q", baseline, syncer.state.LastFullPullAt)
+	}
+}
+
+func TestInvalidFullPullIntervalEnvKeepsSafeDefault(t *testing.T) {
+	for _, raw := range []string{"0", "invalid"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("RELAYFILE_MOUNT_FULL_PULL_MIN_INTERVAL", raw)
+			syncer, err := NewSyncer(&fakeClient{files: map[string]RemoteFile{}}, SyncerOptions{
+				WorkspaceID: "ws_invalid_full_pull_env",
+				RemoteRoot:  "/",
+				LocalRoot:   t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("new syncer: %v", err)
+			}
+			if syncer.fullPullMinInterval != defaultFullPullMinInterval {
+				t.Fatalf("interval = %s, want safe default %s", syncer.fullPullMinInterval, defaultFullPullMinInterval)
+			}
+		})
+	}
+}
+
+func TestInitialTreeBootstrapYieldsAtFileBudgetAndResumes(t *testing.T) {
+	files := map[string]RemoteFile{}
+	for i := 0; i < 5; i++ {
+		path := fmt.Sprintf("/notion/Docs/%d.md", i)
+		files[path] = RemoteFile{Path: path, Revision: fmt.Sprintf("rev_%d", i), Content: fmt.Sprintf("# %d", i)}
+	}
+	base := &fakeClient{files: files}
+	client := &pagedTreeClient{fakeClient: base, pageSize: 5}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:               "ws_bounded_bootstrap",
+		RemoteRoot:                "/notion",
+		LocalRoot:                 t.TempDir(),
+		BootstrapMaxFilesPerCycle: 2,
+		FullPullEvery:             -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	// An existing cursor must not divert an incomplete, budgeted bootstrap to
+	// the incremental path on subsequent reconciles.
+	syncer.state.EventsCursor = "evt_existing"
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("first bounded bootstrap cycle: %v", err)
+	}
+	if syncer.state.BootstrapComplete {
+		t.Fatal("bootstrap completed despite remaining pages")
+	}
+	if got := len(syncer.state.Files); got != 2 {
+		t.Fatalf("first cycle materialized %d files, want 2", got)
+	}
+	if syncer.state.BootstrapCursor != "" || syncer.state.BootstrapPageOffset != 2 {
+		t.Fatalf("first cycle checkpoint = cursor %q offset %d, want same page offset 2", syncer.state.BootstrapCursor, syncer.state.BootstrapPageOffset)
+	}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("second bounded bootstrap cycle: %v", err)
+	}
+	if got := len(syncer.state.Files); got != 4 {
+		t.Fatalf("second cycle materialized %d files, want 4", got)
+	}
+	if syncer.state.BootstrapCursor != "" || syncer.state.BootstrapPageOffset != 4 {
+		t.Fatalf("second cycle checkpoint = cursor %q offset %d, want same page offset 4", syncer.state.BootstrapCursor, syncer.state.BootstrapPageOffset)
+	}
+
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("final bounded bootstrap cycle: %v", err)
+	}
+	if !syncer.state.BootstrapComplete {
+		t.Fatal("bootstrap did not complete after final page")
+	}
+	if got := len(syncer.state.Files); got != 5 {
+		t.Fatalf("final cycle materialized %d files, want 5", got)
+	}
+	if syncer.state.LastFullPullAt != "" {
+		t.Fatalf("resumed non-authoritative traversal stamped lastFullPullAt %q", syncer.state.LastFullPullAt)
+	}
+}
+
+func TestCompleteGithubTreeStrictCountResumesWithManifestDenominator(t *testing.T) {
+	files := make(map[string]RemoteFile, 5)
+	for i := 0; i < 5; i++ {
+		path := fmt.Sprintf("/github/repos/acme/repo/contents/%d.txt", i)
+		files[path] = RemoteFile{Path: path, Revision: fmt.Sprintf("rev_%d", i), Content: fmt.Sprintf("%d", i)}
+	}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(&pagedTreeClient{fakeClient: &fakeClient{files: files}, pageSize: 5, totalFiles: 1}, SyncerOptions{
+		WorkspaceID:               "ws_complete_strict_resume",
+		RemoteRoot:                "/github/repos/acme/repo/contents",
+		LocalRoot:                 localDir,
+		BootstrapMaxFilesPerCycle: 2,
+		FullPullEvery:             -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	expected := 5
+	syncer.githubWorkingTree = &githubWorkingTreeMount{}
+	syncer.state.GithubWorkingTreeSourceProfile = "complete-v1"
+	syncer.state.GithubWorkingTreeFilesExpected = &expected
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("first strict cycle: %v", err)
+	}
+	if syncer.state.BootstrapStrictFilesSeen != 2 {
+		t.Fatalf("first strict count=%d, want 2", syncer.state.BootstrapStrictFilesSeen)
+	}
+	// An old/non-strict progress denominator must not replace the verified
+	// complete-v1 manifest count when the traversal resumes.
+	syncer.state.BootstrapFilesTotal = 1
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("second strict cycle: %v", err)
+	}
+	if syncer.state.BootstrapStrictFilesSeen != 4 {
+		t.Fatalf("second strict count=%d, want 4", syncer.state.BootstrapStrictFilesSeen)
+	}
+	if err := syncer.pullRemoteFullTree(context.Background(), nil, bootstrapProgress{}); err != nil {
+		t.Fatalf("final strict cycle: %v", err)
+	}
+	if !syncer.state.BootstrapComplete {
+		t.Fatal("strict traversal did not complete")
+	}
+}
+
+func TestJSONEscapedStringSizeMatchesEncodingJSON(t *testing.T) {
+	data := []byte("line\n\r\t\"\\<>&\u2028")
+	encoded, err := json.Marshal(string(data))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := int64(len(encoded) - 2) // exclude the surrounding JSON quotes
+	if got := jsonEscapedStringSize(data); got != want {
+		t.Fatalf("escaped size=%d, want %d for JSON %q", got, want, encoded)
+	}
+}
+
+func TestLocalSnapshotMatchesTrackedIncludesFilesystemMetadata(t *testing.T) {
+	base := localSnapshot{Hash: "same", Type: remoteTypeFile, Mode: 0o644}
+	tracked := trackedFile{Hash: "same", Type: remoteTypeFile, Mode: 0o644}
+	if !localSnapshotMatchesTracked(base, tracked) {
+		t.Fatal("identical file snapshot did not match tracked state")
+	}
+	modeOnly := base
+	modeOnly.Mode = 0o755
+	if localSnapshotMatchesTracked(modeOnly, tracked) {
+		t.Fatal("mode-only change was treated as clean")
+	}
+	symlink := base
+	symlink.Type = remoteTypeSymlink
+	symlink.Target = "same"
+	if localSnapshotMatchesTracked(symlink, tracked) {
+		t.Fatal("equal-hash type change was treated as clean")
+	}
+	readonlyExecutable := base
+	readonlyExecutable.Mode = 0o555
+	trackedExecutable := tracked
+	trackedExecutable.Mode = 0o755
+	if !localSnapshotMatchesReadonlyTracked(readonlyExecutable, trackedExecutable) {
+		t.Fatal("read-only executable mode was treated as modified")
+	}
+	readonlyExecutable.Mode = 0o444
+	if localSnapshotMatchesReadonlyTracked(readonlyExecutable, trackedExecutable) {
+		t.Fatal("missing executable bits were treated as clean")
+	}
+}
+
+func TestReadonlyExecutableStaysCleanAndExecutableAcrossPushScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits are not enforced on Windows")
+	}
+	remotePath := "/repo/tool.sh"
+	client := &fakeClient{files: map[string]RemoteFile{
+		remotePath: {
+			Path:        remotePath,
+			Revision:    "rev_1",
+			ContentType: "text/x-shellscript",
+			Content:     "#!/bin/sh\nexit 0\n",
+			Mode:        0o755,
+		},
+	}}
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_readonly_executable",
+		RemoteRoot:    "/repo",
+		LocalRoot:     localDir,
+		Scopes:        []string{"relayfile:fs:read:/repo/tool.sh"},
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	if err := syncer.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	localPath := filepath.Join(localDir, "tool.sh")
+	info, err := os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat executable: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o555 {
+		t.Fatalf("initial read-only executable mode = %04o, want 0555", got)
+	}
+	readsBefore := client.readFileCalls
+	if _, err := syncer.pushLocal(context.Background()); err != nil {
+		t.Fatalf("clean read-only push scan: %v", err)
+	}
+	if client.readFileCalls != readsBefore {
+		t.Fatalf("clean read-only executable was re-read from remote: before=%d after=%d", readsBefore, client.readFileCalls)
+	}
+	info, err = os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat executable after push scan: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o555 {
+		t.Fatalf("read-only executable mode after push scan = %04o, want 0555", got)
+	}
+}
+
+func TestApplyRemoteFilePreservesExistingFileWhenLocalReadFails(t *testing.T) {
+	localDir := t.TempDir()
+	localPath := filepath.Join(localDir, "notes.md")
+	localContent := []byte("local edit\n")
+	if err := os.WriteFile(localPath, localContent, 0o644); err != nil {
+		t.Fatalf("write local fixture: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_remote_apply_read_failure",
+		RemoteRoot:  "/",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	remotePath := "/notes.md"
+	syncer.state.Files[remotePath] = trackedFile{
+		Revision: "rev_base",
+		Type:     remoteTypeFile,
+		Mode:     0o644,
+		Hash:     hashString("base\n"),
+	}
+	syncer.readLocalSnapshotFn = func(path string, includeContent bool) (localSnapshot, error) {
+		if path == localPath && includeContent {
+			return localSnapshot{}, fs.ErrPermission
+		}
+		return readLocalSnapshot(path, includeContent)
+	}
+
+	err = syncer.applyRemoteFile(remotePath, RemoteFile{
+		Path:     remotePath,
+		Revision: "rev_remote",
+		Type:     remoteTypeFile,
+		Mode:     0o644,
+		Content:  "remote edit\n",
+	}, nil)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("remote apply error = %v, want permission failure", err)
+	}
+	if got, readErr := os.ReadFile(localPath); readErr != nil || !bytes.Equal(got, localContent) {
+		t.Fatalf("local file after failed read = %q, err=%v; want preserved", got, readErr)
+	}
+	if got := syncer.state.Files[remotePath].Revision; got != "rev_base" {
+		t.Fatalf("tracked revision advanced to %q after failed local read", got)
+	}
+}
+
+func TestRefreshShadowContentSkipsSymlinkSnapshots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink behavior differs on Windows")
+	}
+	localDir := t.TempDir()
+	localPath := filepath.Join(localDir, "notes.md")
+	if err := os.Symlink("target.md", localPath); err != nil {
+		t.Fatalf("create symlink fixture: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_shadow_symlink",
+		RemoteRoot:  "/",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	remotePath := "/notes.md"
+	syncer.state.Files[remotePath] = trackedFile{
+		Revision: "rev_symlink",
+		Type:     remoteTypeSymlink,
+		Target:   "target.md",
+		Mode:     0o777,
+		Hash:     hashString("target.md"),
+	}
+
+	syncer.refreshShadowContentFromDisk(remotePath, "rev_symlink", localPath)
+	if content, ok := syncer.readShadowContent(remotePath, "rev_symlink"); ok {
+		t.Fatalf("symlink snapshot created a shadow merge base: %q", content)
+	}
+}
+
+func TestTreeBootstrapPersistsWithinPageBeforeDeadlineAndResumes(t *testing.T) {
+	files := make(map[string]RemoteFile, 140)
+	for i := 0; i < 140; i++ {
+		path := fmt.Sprintf("/neon/advisors/by-project/project-%03d/advisor.json", i)
+		files[path] = RemoteFile{
+			Path:        path,
+			Revision:    fmt.Sprintf("rev_%03d", i),
+			ContentType: "application/json",
+			Content:     fmt.Sprintf(`{"advisor":%d}`, i),
+		}
+	}
+	base := &fakeClient{files: files}
+	client := &delayedBootstrapReadClient{
+		fakeClient: base,
+		delay:      60 * time.Millisecond,
+	}
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	localDir := t.TempDir()
+
+	first, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_neon_checkpoint",
+		RemoteRoot:  "/neon/advisors/by-project",
+		LocalRoot:   localDir,
+		StateFile:   stateFile,
+		// Four polite bootstrap workers need eight 60ms waves to cross the
+		// 32-file durable checkpoint without completing the 140-file page.
+		BootstrapTimeout:          550 * time.Millisecond,
+		BootstrapMaxFilesPerCycle: -1,
+		FullPullEvery:             -1,
+	})
+	if err != nil {
+		t.Fatalf("new first syncer: %v", err)
+	}
+	if err := first.SyncOnce(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first bootstrap error = %v, want deadline exceeded", err)
+	}
+	if first.state.BootstrapComplete {
+		t.Fatal("deadline-limited bootstrap unexpectedly completed")
+	}
+	if got := first.state.BootstrapPageOffset; got < bootstrapCheckpointFiles || got >= len(files) {
+		t.Fatalf("durable within-page offset = %d, want [%d,%d)", got, bootstrapCheckpointFiles, len(files))
+	}
+	checkpoint := first.state.BootstrapPageOffset
+	if got := first.state.BootstrapFilesSynced; got != checkpoint {
+		t.Fatalf("durable files synced = %d, want checkpoint %d", got, checkpoint)
+	}
+	if got := client.active.Load(); got != 0 {
+		t.Fatalf("read workers still active after deadline: %d", got)
+	}
+
+	restarted, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:               "ws_neon_checkpoint",
+		RemoteRoot:                "/neon/advisors/by-project",
+		LocalRoot:                 localDir,
+		StateFile:                 stateFile,
+		BootstrapTimeout:          3 * time.Second,
+		BootstrapMaxFilesPerCycle: -1,
+		FullPullEvery:             -1,
+	})
+	if err != nil {
+		t.Fatalf("new restarted syncer: %v", err)
+	}
+	if err := restarted.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("restarted bootstrap: %v", err)
+	}
+	if !restarted.state.BootstrapComplete {
+		t.Fatal("restarted bootstrap did not complete")
+	}
+	if got := len(restarted.state.Files); got != len(files) {
+		t.Fatalf("restarted bootstrap tracked %d files, want %d", got, len(files))
+	}
+	firstPath := "/neon/advisors/by-project/project-000/advisor.json"
+	base.mu.Lock()
+	firstPathReads := base.readFileCallsByPath[firstPath]
+	base.mu.Unlock()
+	if firstPathReads != 1 {
+		t.Fatalf("restart reread committed prefix %s %d times, want once", firstPath, firstPathReads)
+	}
+	if got := client.active.Load(); got != 0 {
+		t.Fatalf("read workers still active after completion: %d", got)
+	}
+}
+
+func TestSyncerDisablesRecursiveWatcherOnDarwinByDefault(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS kqueue safety policy")
+	}
+	t.Setenv("RELAYFILE_MOUNT_FORCE_RECURSIVE_WATCHER", "")
+	syncer, err := NewSyncer(&fakeClient{files: map[string]RemoteFile{}}, SyncerOptions{
+		WorkspaceID: "ws_watcher_guard",
+		RemoteRoot:  "/",
+		LocalRoot:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("new syncer: %v", err)
+	}
+	watcher, err := syncer.NewFileWatcher(func(string, fsnotify.Op) {})
+	if watcher != nil || !errors.Is(err, ErrRecursiveWatcherUnsafe) {
+		t.Fatalf("watcher = %#v, err = %v; want macOS safety refusal", watcher, err)
+	}
 }
 
 // TestPullRestartFastPathSkipsFullPull pins the daemon-restart half of

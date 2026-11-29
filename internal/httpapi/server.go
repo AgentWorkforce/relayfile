@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -21,6 +23,19 @@ import (
 	"github.com/agentworkforce/relayfile/internal/relayfile"
 )
 
+const (
+	maxBulkReadPaths             = 32
+	maxBulkReadRequestBytes      = 64 << 10
+	maxBulkReadPathBytes         = 4096
+	maxBulkReadPathsBytes        = 32 << 10
+	maxBulkReadContentBytes      = 32 << 20
+	maxBulkReadResponseBytes     = 64 << 20
+	maxTreeEntriesPerHTTPPage    = 1000
+	defaultMaxExportFiles        = 50_000
+	defaultMaxExportDecodedBytes = 256 << 20
+	defaultMaxExportTarBodyBytes = 512 << 20
+)
+
 type ServerConfig struct {
 	JWKSURL            string
 	JWKSFetchTimeout   time.Duration
@@ -29,9 +44,41 @@ type ServerConfig struct {
 	RateLimitMax       int
 	RateLimitWindow    time.Duration
 	MaxBodyBytes       int64
+	// MaxBulkWriteBodyBytes is scoped to the complete-v1 bulk endpoint. The
+	// ordinary JSON routes retain MaxBodyBytes so a large binary write cannot
+	// accidentally expand every request parser's limit.
+	MaxBulkWriteBodyBytes int64
 	// MaxGithubTarballBytes bounds the compressed size accepted by the
 	// GitHub tarball import endpoints. Defaults to 1 GiB.
 	MaxGithubTarballBytes int64
+	// MaxExportFiles bounds the number of visible files in any export.
+	MaxExportFiles int
+	// MaxExportDecodedBytes bounds the cumulative decoded file bytes retained
+	// while preparing a tar export.
+	MaxExportDecodedBytes int64
+	// MaxExportTarBodyBytes bounds the uncompressed tar body, including tar
+	// headers and end blocks. Gzip compression does not bypass this ceiling.
+	MaxExportTarBodyBytes int64
+
+	// AuthMode selects bearer verification: "jwks" (default when empty),
+	// "introspection" (relaycontrol token introspection only, JWKS never
+	// fetched) or "dual" (sh_at_/sh_wk_ tokens via introspection, JWTs via JWKS;
+	// requires an explicit JWKSURL). See auth_introspection.go.
+	AuthMode string
+	// IntrospectionURL is the full relaycontrol introspection endpoint URL
+	// (http or https, no userinfo, query or fragment).
+	IntrospectionURL string
+	// IntrospectionSecret is sent as the plain bearer service credential.
+	IntrospectionSecret string
+	// IntrospectionAudience is relayfile's public origin, sent as `aud` and
+	// compared (normalized) with the `aud` of active responses.
+	IntrospectionAudience string
+	// IntrospectionTimeout bounds each introspection call. Defaults to 3s.
+	IntrospectionTimeout time.Duration
+	// IntrospectionCacheTTL bounds the positive verdict cache: 0 means the
+	// 60s default, negative disables the cache, values above 60s are capped.
+	// A revocation can take up to this TTL to be observed.
+	IntrospectionCacheTTL time.Duration
 }
 
 type Server struct {
@@ -67,8 +114,8 @@ func NewServer(store *relayfile.Store) *Server {
 }
 
 func NewServerWithConfig(store *relayfile.Store, cfg ServerConfig) (*Server, error) {
-	if cfg.JWKSURL == "" {
-		cfg.JWKSURL = defaultRelayAuthJWKSURL
+	if err := normalizeAuthConfig(&cfg); err != nil {
+		return nil, err
 	}
 	if cfg.JWKSFetchTimeout <= 0 {
 		cfg.JWKSFetchTimeout = defaultJWKSFetchTimeout
@@ -88,6 +135,20 @@ func NewServerWithConfig(store *relayfile.Store, cfg ServerConfig) (*Server, err
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
+	}
+	if cfg.MaxBulkWriteBodyBytes <= 0 {
+		// A complete-v1 mount may upload one 64 MiB binary. Base64 and JSON
+		// framing keep the bulk request below the 96 MiB client wire budget.
+		cfg.MaxBulkWriteBodyBytes = 96 << 20
+	}
+	if cfg.MaxExportFiles <= 0 {
+		cfg.MaxExportFiles = defaultMaxExportFiles
+	}
+	if cfg.MaxExportDecodedBytes <= 0 {
+		cfg.MaxExportDecodedBytes = defaultMaxExportDecodedBytes
+	}
+	if cfg.MaxExportTarBodyBytes <= 0 {
+		cfg.MaxExportTarBodyBytes = defaultMaxExportTarBodyBytes
 	}
 	var limiter *rateLimiter
 	if cfg.RateLimitMax > 0 {
@@ -114,7 +175,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Path == "/health" && r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		// #569: a store whose state backend failed to load is serving empty
+		// in-memory state, so report it as not ready. Never echo the load
+		// error itself: backend errors can carry hostnames or DSN fragments.
+		if s.store.LoadErr() != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "degraded", "error": "state backend failed to load"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "features": []string{"symlink-v1"}})
 		return
 	}
 
@@ -134,10 +202,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAdminSync(w, r)
 		return
 	}
+	if r.URL.Path == "/v1/admin/checkpoint-seals" && r.Method == http.MethodGet {
+		s.handleAdminCheckpointSeals(w, r)
+		return
+	}
 
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if len(parts) >= 5 && parts[0] == "v1" && parts[1] == "admin" && parts[2] == "replay" {
 		s.handleAdminReplay(w, r, parts)
+		return
+	}
+	if len(parts) == 5 && parts[0] == "v1" && parts[1] == "admin" && parts[2] == "checkpoint-seals" && parts[4] == "reconcile-source" {
+		s.handleAdminCheckpointSealReconcile(w, r, parts[3])
 		return
 	}
 
@@ -159,6 +235,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 6 && parts[3] == "forks" && parts[5] == "commit" && r.Method == http.MethodPost:
 		requiredScope = "fs:write"
 		route = "commit_fork"
+	case len(parts) == 6 && parts[3] == "forks" && parts[5] == "rebase" && r.Method == http.MethodPost:
+		requiredScope = "fs:write"
+		route = "rebase_fork"
 	case len(parts) == 5 && parts[3] == "fs" && parts[4] == "tree" && r.Method == http.MethodGet:
 		requiredScope = "fs:read"
 		route = "tree"
@@ -168,6 +247,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 5 && parts[3] == "fs" && parts[4] == "bulk" && r.Method == http.MethodPost:
 		requiredScope = "fs:write"
 		route = "bulk_write"
+	case len(parts) == 5 && parts[3] == "fs" && parts[4] == "bulk-read" && r.Method == http.MethodPost:
+		// The body can carry path-scoped reads with no workspace-wide fs:read
+		// grant. Authenticate the token here, then require every requested path
+		// in handleBulkRead after the strictly bounded body is decoded.
+		requiredScope = ""
+		route = "bulk_read"
+	case len(parts) == 5 && parts[3] == "fs" && parts[4] == "merge" && r.Method == http.MethodPost:
+		requiredScope = "fs:write"
+		route = "merge_file"
 	case len(parts) == 6 && parts[3] == "fs" && parts[4] == "import" && parts[5] == "github-tarball" && r.Method == http.MethodPost:
 		requiredScope = "fs:write"
 		route = "github_tarball_import"
@@ -216,6 +304,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 5 && parts[3] == "sync" && parts[4] == "refresh" && r.Method == http.MethodPost:
 		requiredScope = "sync:trigger"
 		route = "sync_refresh"
+	case len(parts) == 5 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_issue"
+	case len(parts) == 6 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && parts[5] == "consume" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_consume"
+	case len(parts) == 6 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && parts[5] == "recover-consume" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_recover_consume"
+	case len(parts) == 6 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && parts[5] == "verify" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_verify"
+	case len(parts) == 6 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && parts[5] == "handback" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_handback"
+	case len(parts) == 6 && parts[3] == "sync" && parts[4] == "checkpoint-seals" && parts[5] == "resume" && r.Method == http.MethodPost:
+		requiredScope = "sync:trigger"
+		route = "checkpoint_seal_resume"
 	case len(parts) == 4 && parts[3] == "ops" && r.Method == http.MethodGet:
 		requiredScope = "ops:read"
 		route = "ops_list"
@@ -259,28 +365,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch route {
 		case "tree":
 			scopePath = normalizeRoutePath(r.URL.Query().Get("path"))
-		case "read_file", "write_file", "delete_file":
+		case "read_file", "write_file", "merge_file", "delete_file":
 			scopePath = strings.TrimSpace(r.URL.Query().Get("path"))
-		case "export", "query_files":
+		case "export":
+			if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("decode")), "github-working-tree") {
+				if prefix, err := validateGithubWorkingTreeExportPrefix(r.URL.Query().Get("pathPrefix")); err == nil {
+					scopePath = prefix
+				} else {
+					// Let the handler return the precise bad-request response. A
+					// malformed prefix must never widen authorization to "/".
+					scopePath = "/"
+				}
+			} else {
+				scopePath = normalizeRoutePath(r.URL.Query().Get("path"))
+			}
+		case "query_files":
 			scopePath = normalizeRoutePath(r.URL.Query().Get("path"))
 		case "events":
 			scopePath = "/"
 		}
 	}
-	claims, authErr := authorizeBearer(r.Header.Get("Authorization"), s.bearerVerifier, workspaceID, requiredScope, scopePath, time.Now().UTC())
+	claims, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, workspaceID, requiredScope, scopePath, time.Now().UTC())
 	if authErr != nil {
 		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
 		return
 	}
-	if aclPath, includeTarget, ok := aclCheckPath(route, r); ok {
-		aclReader := s.aclGetFile(workspaceID)
-		if forkID := strings.TrimSpace(r.URL.Query().Get("forkId")); forkID != "" {
-			aclReader = s.aclGetForkFile(workspaceID, forkID)
-		}
-		permissions := resolveFilePermissionsWithTarget(aclReader, aclPath, includeTarget)
-		if !filePermissionAllows(permissions, workspaceID, &claims) {
-			writeError(w, http.StatusForbidden, "forbidden", "access denied by ACL", getCorrelationID(r))
-			return
+	action, actionOK := fileActionFromScope(requiredScope)
+	if actionOK {
+		if aclPath, includeTarget, ok := aclCheckPath(route, r); ok {
+			aclReader := s.aclGetFile(workspaceID)
+			if forkID := strings.TrimSpace(r.URL.Query().Get("forkId")); forkID != "" {
+				aclReader = s.aclGetForkFile(workspaceID, forkID)
+			}
+			permissions := resolveFilePermissionsWithTarget(aclReader, aclPath, includeTarget)
+			if !filePermissionAllows(permissions, workspaceID, &claims, action, aclPath) {
+				writeError(w, http.StatusForbidden, "forbidden", "access denied by ACL", getCorrelationID(r))
+				return
+			}
 		}
 	}
 	correlationID := getCorrelationID(r)
@@ -308,10 +429,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleDiscardFork(w, r, workspaceID, parts[4], correlationID)
 	case "commit_fork":
 		s.handleCommitFork(w, r, workspaceID, parts[4], correlationID, claims)
+	case "rebase_fork":
+		s.handleRebaseFork(w, r, workspaceID, parts[4], correlationID)
 	case "tree":
 		s.handleTree(w, r, workspaceID, correlationID, claims)
 	case "bulk_write":
 		s.handleBulkWrite(w, r, workspaceID, correlationID, claims)
+	case "bulk_read":
+		s.handleBulkRead(w, r, workspaceID, correlationID, claims)
+	case "merge_file":
+		s.handleMergeFile(w, r, workspaceID, correlationID, claims)
 	case "export":
 		s.handleExport(w, r, workspaceID, correlationID, claims)
 	case "github_tarball_import":
@@ -327,7 +454,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "delete_file":
 		s.handleDeleteFile(w, r, workspaceID, correlationID, claims)
 	case "events":
-		s.handleEvents(w, r, workspaceID, correlationID)
+		s.handleEvents(w, r, workspaceID, correlationID, claims)
 	case "query_files":
 		s.handleQueryFiles(w, r, workspaceID, correlationID, claims)
 	case "sync_status":
@@ -344,6 +471,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleSyncDeadLetterReplay(w, r, workspaceID, parts[5], correlationID)
 	case "sync_refresh":
 		s.handleSyncRefresh(w, r, workspaceID, correlationID)
+	case "checkpoint_seal_issue":
+		s.handleCheckpointSealIssue(w, r, workspaceID, correlationID, claims)
+	case "checkpoint_seal_consume":
+		s.handleCheckpointSealConsume(w, r, workspaceID, correlationID, claims)
+	case "checkpoint_seal_recover_consume":
+		s.handleCheckpointSealRecoverConsume(w, r, workspaceID, correlationID, claims)
+	case "checkpoint_seal_verify":
+		s.handleCheckpointSealVerify(w, r, workspaceID, correlationID, claims)
+	case "checkpoint_seal_handback":
+		s.handleCheckpointSealHandback(w, r, workspaceID, correlationID, claims)
+	case "checkpoint_seal_resume":
+		s.handleCheckpointSealResume(w, r, workspaceID, correlationID, claims)
 	case "ops_list":
 		s.handleOpsList(w, r, workspaceID, correlationID)
 	case "op_replay":
@@ -419,7 +558,7 @@ func (s *Server) handleAdminReplay(w http.ResponseWriter, r *http.Request, parts
 		writeError(w, http.StatusNotFound, "not_found", "route not found", getCorrelationID(r))
 		return
 	}
-	if _, authErr := authorizeBearer(r.Header.Get("Authorization"), s.bearerVerifier, "", "admin:replay", "", time.Now().UTC()); authErr != nil {
+	if _, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "admin:replay", "", time.Now().UTC()); authErr != nil {
 		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
 		return
 	}
@@ -458,7 +597,7 @@ func (s *Server) handleAdminReplay(w http.ResponseWriter, r *http.Request, parts
 }
 
 func (s *Server) handleAdminBackends(w http.ResponseWriter, r *http.Request) {
-	claims, authErr := authorizeBearer(r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
+	claims, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
 	if authErr != nil {
 		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
 		return
@@ -475,8 +614,65 @@ func (s *Server) handleAdminBackends(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.store.GetBackendStatus())
 }
 
+func (s *Server) handleAdminCheckpointSeals(w http.ResponseWriter, r *http.Request) {
+	claims, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
+	if authErr != nil {
+		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
+		return
+	}
+	if !hasAnyScope(claims.Scopes, "admin:read", "admin:replay") {
+		writeError(w, http.StatusForbidden, "forbidden", "missing required scope: admin:read", getCorrelationID(r))
+		return
+	}
+	correlationID := getCorrelationID(r)
+	if correlationID == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "missing X-Correlation-Id header", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.store.GetCheckpointSealRetentionSummary(r.URL.Query().Get("workspaceId"), time.Now().UTC()))
+}
+
+func (s *Server) handleAdminCheckpointSealReconcile(w http.ResponseWriter, r *http.Request, sealID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusNotFound, "not_found", "route not found", getCorrelationID(r))
+		return
+	}
+	if _, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "admin:replay", "", time.Now().UTC()); authErr != nil {
+		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
+		return
+	}
+	correlationID := getCorrelationID(r)
+	if correlationID == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "missing X-Correlation-Id header", "")
+		return
+	}
+	var body relayfile.CheckpointSealAdminReconcileRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	record, err := s.store.ReconcileCheckpointSealSource(sealID, body, time.Now().UTC())
+	if err != nil {
+		switch {
+		case errors.Is(err, relayfile.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint reconciliation request", correlationID)
+		case errors.Is(err, relayfile.ErrNotFound):
+			writeError(w, http.StatusNotFound, "checkpoint_seal_not_found", "checkpoint seal not found", correlationID)
+		case errors.Is(err, relayfile.ErrCheckpointHandbackRequired):
+			writeError(w, http.StatusConflict, "checkpoint_handback_required", "consumed destination ownership must be handed back before source reconciliation", correlationID)
+		case errors.Is(err, relayfile.ErrCheckpointAdminConflict):
+			writeError(w, http.StatusConflict, "checkpoint_admin_conflict", "checkpoint reconciliation identity conflicts with durable state", correlationID)
+		default:
+			log.Printf("checkpoint administrative reconciliation failed (correlationId=%s sealId=%s): %v", correlationID, sealID, err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "checkpoint reconciliation failed", correlationID)
+		}
+		return
+	}
+	log.Printf("checkpoint administrative reconciliation completed (correlationId=%s sealId=%s workspaceId=%s status=%s)", correlationID, record.SealID, record.WorkspaceID, record.OwnershipStatus)
+	writeJSON(w, http.StatusOK, record)
+}
+
 func (s *Server) handleAdminIngress(w http.ResponseWriter, r *http.Request) {
-	claims, authErr := authorizeBearer(r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
+	claims, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
 	if authErr != nil {
 		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
 		return
@@ -815,7 +1011,7 @@ func (s *Server) handleAdminIngress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminSync(w http.ResponseWriter, r *http.Request) {
-	claims, authErr := authorizeBearer(r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
+	claims, authErr := authorizeBearer(r.Context(), r.Header.Get("Authorization"), s.bearerVerifier, "", "", "", time.Now().UTC())
 	if authErr != nil {
 		writeError(w, authErr.status, authErr.code, authErr.message, getCorrelationID(r))
 		return
@@ -1243,15 +1439,28 @@ func aclCheckPath(route string, r *http.Request) (string, bool, bool) {
 		return path, true, true
 	case "write_file":
 		return path, aclTargetExists(r), true
-	case "tree", "query_files":
-		// Directory-level operations: check ACL for the path prefix.
-		// Handlers also do per-file ACL filtering as a second layer of defense.
-		return path, false, true
+	case "merge_file":
+		return path, true, true
+	// tree and query_files deliberately skip a coarse path-prefix preflight.
+	// Their handlers enforce ACLs on every returned file so mixed-policy
+	// directories produce a filtered 200 response rather than leaking entries
+	// or rejecting the whole directory because one child carries a tag ACL.
 	// bulk_write: ACL is checked per-file inside handleBulkWrite.
 	// fs_ws: auth is handled in handleFileEventsWebSocket.
 	// export: per-file ACL filtering in handleExport.
 	default:
 		return "", false, false
+	}
+}
+
+func fileActionFromScope(requiredScope string) (string, bool) {
+	switch requiredScope {
+	case "fs:read":
+		return "read", true
+	case "fs:write":
+		return "write", true
+	default:
+		return "", false
 	}
 }
 
@@ -1263,6 +1472,28 @@ func aclTargetExists(r *http.Request) bool {
 // aclGetFile returns a function that reads ACL permissions for a given path.
 // Both Semantics and Content are read from a single ReadFile snapshot to avoid
 // TOCTOU races between the two sources.
+func permissionsFromFile(file relayfile.File) ([]byte, error) {
+	// Prefer structured semantics (authoritative source).
+	if len(file.Semantics.Permissions) > 0 {
+		return json.Marshal(file.Semantics.Permissions)
+	}
+
+	// Fall back to parsing permissions from file content
+	// (ACL markers seeded via bulk write store permissions in content as JSON).
+	if file.Content != "" {
+		var contentObj struct {
+			Semantics struct {
+				Permissions []string `json:"permissions"`
+			} `json:"semantics"`
+		}
+		if err := json.Unmarshal([]byte(file.Content), &contentObj); err == nil && len(contentObj.Semantics.Permissions) > 0 {
+			return json.Marshal(contentObj.Semantics.Permissions)
+		}
+	}
+
+	return nil, nil
+}
+
 func (s *Server) aclGetFile(workspaceID string) func(path string) ([]byte, error) {
 	return func(path string) ([]byte, error) {
 		file, err := s.store.ReadFile(workspaceID, path)
@@ -1270,25 +1501,7 @@ func (s *Server) aclGetFile(workspaceID string) func(path string) ([]byte, error
 			return nil, err
 		}
 
-		// Prefer structured semantics (authoritative source).
-		if len(file.Semantics.Permissions) > 0 {
-			return json.Marshal(file.Semantics.Permissions)
-		}
-
-		// Fall back to parsing permissions from file content
-		// (ACL markers seeded via bulk write store permissions in content as JSON)
-		if file.Content != "" {
-			var contentObj struct {
-				Semantics struct {
-					Permissions []string `json:"permissions"`
-				} `json:"semantics"`
-			}
-			if err := json.Unmarshal([]byte(file.Content), &contentObj); err == nil && len(contentObj.Semantics.Permissions) > 0 {
-				return json.Marshal(contentObj.Semantics.Permissions)
-			}
-		}
-
-		return nil, nil
+		return permissionsFromFile(file)
 	}
 }
 
@@ -1299,22 +1512,7 @@ func (s *Server) aclGetForkFile(workspaceID, forkID string) func(path string) ([
 			return nil, err
 		}
 
-		if len(file.Semantics.Permissions) > 0 {
-			return json.Marshal(file.Semantics.Permissions)
-		}
-
-		if file.Content != "" {
-			var contentObj struct {
-				Semantics struct {
-					Permissions []string `json:"permissions"`
-				} `json:"semantics"`
-			}
-			if err := json.Unmarshal([]byte(file.Content), &contentObj); err == nil && len(contentObj.Semantics.Permissions) > 0 {
-				return json.Marshal(contentObj.Semantics.Permissions)
-			}
-		}
-
-		return nil, nil
+		return permissionsFromFile(file)
 	}
 }
 
@@ -1369,7 +1567,7 @@ func validateForkCommitEntries(workspaceID string, claims tokenClaims, entries [
 		if !scopeMatchesPath(claims.Scopes, "fs:write", entry.Path) {
 			return &forkCommitAuthorizationError{message: "fork commit denied by path scope"}
 		}
-		if !filePermissionAllows(entry.Permissions, workspaceID, &claims) {
+		if !filePermissionAllows(entry.Permissions, workspaceID, &claims, "write", entry.Path) {
 			return &forkCommitAuthorizationError{message: "fork commit denied by permission policy"}
 		}
 	}
@@ -1423,6 +1621,27 @@ func (s *Server) handleDiscardFork(w http.ResponseWriter, _ *http.Request, works
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleRebaseFork(w http.ResponseWriter, _ *http.Request, workspaceID, forkID, correlationID string) {
+	resp, err := s.store.RebaseFork(workspaceID, forkID)
+	if err != nil {
+		switch err {
+		case relayfile.ErrForkExpired:
+			writeJSON(w, http.StatusGone, map[string]any{
+				"error":         "fork_expired",
+				"correlationId": correlationID,
+			})
+		case relayfile.ErrNotFound:
+			writeError(w, http.StatusNotFound, "not_found", err.Error(), correlationID)
+		case relayfile.ErrInvalidInput:
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error(), correlationID)
+		default:
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleCommitFork(w http.ResponseWriter, _ *http.Request, workspaceID, forkID, correlationID string, claims tokenClaims) {
 	resp, err := s.store.CommitForkWithValidator(workspaceID, forkID, correlationID, func(entries []relayfile.ForkCommitEntry) error {
 		return validateForkCommitEntries(workspaceID, claims, entries)
@@ -1471,90 +1690,155 @@ func (s *Server) handleTree(w http.ResponseWriter, r *http.Request, workspaceID,
 	}
 	depth := parseBoundedInt(r.URL.Query().Get("depth"), 10, 1, 100)
 	forkID := strings.TrimSpace(r.URL.Query().Get("forkId"))
-	var resp relayfile.TreeResponse
-	var err error
-	if forkID != "" {
-		resp, err = s.store.ListForkTree(workspaceID, forkID, path, depth, r.URL.Query().Get("cursor"))
-	} else {
-		resp, err = s.store.ListTree(workspaceID, path, depth, r.URL.Query().Get("cursor"))
+	requestedCursor := r.URL.Query().Get("cursor")
+	listPage := func(cursor string) (relayfile.TreeResponse, error) {
+		if forkID != "" {
+			return s.store.ListForkTree(workspaceID, forkID, path, depth, cursor)
+		}
+		return s.store.ListTree(workspaceID, path, depth, cursor)
 	}
+	firstPage, err := listPage("")
 	if err != nil {
 		writeForkAwareError(w, err, correlationID)
 		return
 	}
-	if len(resp.Entries) > 0 {
-		base := normalizeRoutePath(resp.Path)
-		visibleFiles := map[string]struct{}{}
-		visibleDirs := map[string]struct{}{}
-		cursor := ""
-		for {
-			queryReq := relayfile.FileQueryRequest{
-				PathPrefix: base,
-				Cursor:     cursor,
-				Limit:      200,
-			}
-			var batch relayfile.FileQueryResponse
-			var queryErr error
-			if forkID != "" {
-				batch, queryErr = s.store.QueryForkFiles(workspaceID, forkID, queryReq)
-			} else {
-				batch, queryErr = s.store.QueryFiles(workspaceID, queryReq)
-			}
-			if queryErr != nil {
-				writeError(w, http.StatusInternalServerError, "internal_error", queryErr.Error(), correlationID)
-				return
-			}
-			for _, item := range batch.Items {
-				effectivePermissions := s.resolveFilePermissions(workspaceID, forkID, item.Path, true)
-				if !filePermissionAllows(effectivePermissions, workspaceID, &claims) {
-					continue
-				}
-				visibleFiles[item.Path] = struct{}{}
-				dirPath := item.Path
-				for {
-					lastSlash := strings.LastIndex(dirPath, "/")
-					if lastSlash <= 0 {
-						break
-					}
-					dirPath = dirPath[:lastSlash]
-					if dirPath == "" {
-						dirPath = "/"
-					}
-					if !withinBasePath(base, dirPath) {
-						break
-					}
-					if dirPath != "/" {
-						visibleDirs[dirPath] = struct{}{}
-					}
-					if dirPath == base || dirPath == "/" {
-						break
-					}
-				}
-			}
-			if batch.NextCursor == nil || *batch.NextCursor == "" {
-				break
-			}
-			nextCursor := *batch.NextCursor
-			if nextCursor == cursor {
-				break
-			}
-			cursor = nextCursor
-		}
-		filtered := make([]relayfile.TreeEntry, 0, len(resp.Entries))
-		for _, entry := range resp.Entries {
+	base := normalizeRoutePath(firstPage.Path)
+	totalFiles, err := s.countVisibleTreeFiles(workspaceID, forkID, base, claims)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
+		return
+	}
+
+	cursorFound := requestedCursor == ""
+	visibleEntries := make([]relayfile.TreeEntry, 0, maxTreeEntriesPerHTTPPage)
+	resp := relayfile.TreeResponse{Path: base, TotalFiles: totalFiles}
+	rawPage := firstPage
+	rawCursor := ""
+	seenCursors := map[string]struct{}{}
+	for {
+		for _, entry := range rawPage.Entries {
+			visible := false
 			if entry.Type == "file" {
-				if _, ok := visibleFiles[entry.Path]; ok {
-					filtered = append(filtered, entry)
+				visible = s.treeFileVisible(workspaceID, forkID, entry.Path, claims)
+			} else {
+				visible, err = s.treeDirectoryVisible(workspaceID, forkID, entry.Path, claims)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
+					return
+				}
+			}
+			if !visible {
+				continue
+			}
+			if !cursorFound {
+				if entry.Path == requestedCursor {
+					cursorFound = true
 				}
 				continue
 			}
-			if _, ok := visibleDirs[entry.Path]; ok {
-				filtered = append(filtered, entry)
+			visibleEntries = append(visibleEntries, entry)
+			if len(visibleEntries) > maxTreeEntriesPerHTTPPage {
+				visibleEntries = visibleEntries[:maxTreeEntriesPerHTTPPage]
+				nextCursor := visibleEntries[len(visibleEntries)-1].Path
+				resp.NextCursor = &nextCursor
+				resp.Entries = visibleEntries
+				writeJSON(w, http.StatusOK, resp)
+				return
 			}
 		}
-		resp.Entries = filtered
+		if rawPage.NextCursor == nil || *rawPage.NextCursor == "" {
+			break
+		}
+		nextCursor := *rawPage.NextCursor
+		if nextCursor == rawCursor {
+			writeError(w, http.StatusInternalServerError, "internal_error", "tree pagination did not advance", correlationID)
+			return
+		}
+		if _, duplicate := seenCursors[nextCursor]; duplicate {
+			writeError(w, http.StatusInternalServerError, "internal_error", "tree pagination repeated a cursor", correlationID)
+			return
+		}
+		seenCursors[nextCursor] = struct{}{}
+		rawCursor = nextCursor
+		rawPage, err = listPage(rawCursor)
+		if err != nil {
+			writeForkAwareError(w, err, correlationID)
+			return
+		}
 	}
+	if !cursorFound {
+		writeError(w, http.StatusBadRequest, "bad_request", relayfile.ErrInvalidInput.Error(), correlationID)
+		return
+	}
+	resp.Entries = visibleEntries
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) treeFileVisible(workspaceID, forkID, filePath string, claims tokenClaims) bool {
+	effectivePermissions := s.resolveFilePermissions(workspaceID, forkID, filePath, true)
+	return scopeMatchesPath(claims.Scopes, "fs:read", filePath) &&
+		filePermissionAllows(effectivePermissions, workspaceID, &claims, "read", filePath)
+}
+
+func (s *Server) countVisibleTreeFiles(workspaceID, forkID, base string, claims tokenClaims) (int, error) {
+	cursor := ""
+	count := 0
+	for {
+		queryReq := relayfile.FileQueryRequest{PathPrefix: base, Cursor: cursor, Limit: maxTreeEntriesPerHTTPPage}
+		var batch relayfile.FileQueryResponse
+		var err error
+		if forkID != "" {
+			batch, err = s.store.QueryForkFiles(workspaceID, forkID, queryReq)
+		} else {
+			batch, err = s.store.QueryFiles(workspaceID, queryReq)
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, item := range batch.Items {
+			if s.treeFileVisible(workspaceID, forkID, item.Path, claims) {
+				count++
+			}
+		}
+		if batch.NextCursor == nil || *batch.NextCursor == "" {
+			return count, nil
+		}
+		next := *batch.NextCursor
+		if next == cursor {
+			return 0, fmt.Errorf("tree file pagination did not advance")
+		}
+		cursor = next
+	}
+}
+
+func (s *Server) treeDirectoryVisible(workspaceID, forkID, directoryPath string, claims tokenClaims) (bool, error) {
+	cursor := ""
+	for {
+		queryReq := relayfile.FileQueryRequest{PathPrefix: directoryPath, Cursor: cursor, Limit: maxTreeEntriesPerHTTPPage}
+		var batch relayfile.FileQueryResponse
+		var err error
+		if forkID != "" {
+			batch, err = s.store.QueryForkFiles(workspaceID, forkID, queryReq)
+		} else {
+			batch, err = s.store.QueryFiles(workspaceID, queryReq)
+		}
+		if err != nil {
+			return false, err
+		}
+		for _, item := range batch.Items {
+			if s.treeFileVisible(workspaceID, forkID, item.Path, claims) {
+				return true, nil
+			}
+		}
+		if batch.NextCursor == nil || *batch.NextCursor == "" {
+			return false, nil
+		}
+		next := *batch.NextCursor
+		if next == cursor {
+			return false, fmt.Errorf("tree directory pagination did not advance")
+		}
+		cursor = next
+	}
 }
 
 func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
@@ -1570,7 +1854,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request, workspac
 		return
 	}
 	effectivePermissions := s.resolveFilePermissions(workspaceID, forkID, path, true)
-	if !filePermissionAllows(effectivePermissions, workspaceID, &claims) {
+	if !filePermissionAllows(effectivePermissions, workspaceID, &claims, "read", path) {
 		writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
 		return
 	}
@@ -1578,12 +1862,208 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request, workspac
 	writeJSON(w, http.StatusOK, file)
 }
 
+type bulkReadFileError struct {
+	Status  int    `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type bulkReadFileResult struct {
+	Path             string                   `json:"path"`
+	Type             string                   `json:"type,omitempty"`
+	Target           string                   `json:"target,omitempty"`
+	Mode             uint32                   `json:"mode,omitempty"`
+	Revision         string                   `json:"revision,omitempty"`
+	ContentHash      string                   `json:"contentHash,omitempty"`
+	ContentType      *string                  `json:"contentType,omitempty"`
+	Content          *string                  `json:"content,omitempty"`
+	Encoding         string                   `json:"encoding,omitempty"`
+	Provider         string                   `json:"provider,omitempty"`
+	ProviderObjectID string                   `json:"providerObjectId,omitempty"`
+	LastEditedAt     string                   `json:"lastEditedAt,omitempty"`
+	Semantics        *relayfile.FileSemantics `json:"semantics,omitempty"`
+	Error            *bulkReadFileError       `json:"error,omitempty"`
+}
+
+func bulkReadResult(file relayfile.File) bulkReadFileResult {
+	content := file.Content
+	contentType := file.ContentType
+	semantics := file.Semantics
+	return bulkReadFileResult{
+		Path:             file.Path,
+		Type:             file.Type,
+		Target:           file.Target,
+		Mode:             file.Mode,
+		Revision:         file.Revision,
+		ContentHash:      file.ContentHash,
+		ContentType:      &contentType,
+		Content:          &content,
+		Encoding:         file.Encoding,
+		Provider:         file.Provider,
+		ProviderObjectID: file.ProviderObjectID,
+		LastEditedAt:     file.LastEditedAt,
+		Semantics:        &semantics,
+	}
+}
+
+func bulkReadError(path string, status int, code, message string) bulkReadFileResult {
+	return bulkReadFileResult{
+		Path: path,
+		Error: &bulkReadFileError{
+			Status:  status,
+			Code:    code,
+			Message: message,
+		},
+	}
+}
+
+func (s *Server) handleBulkRead(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBulkReadRequestBytes)
+	var body struct {
+		Paths []string `json:"paths"`
+	}
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	if len(body.Paths) == 0 || len(body.Paths) > maxBulkReadPaths {
+		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("paths must contain between 1 and %d entries", maxBulkReadPaths), correlationID)
+		return
+	}
+
+	paths := make([]string, 0, len(body.Paths))
+	seen := make(map[string]struct{}, len(body.Paths))
+	pathBytes := 0
+	for _, rawPath := range body.Paths {
+		if strings.TrimSpace(rawPath) == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "bulk-read paths must be non-empty", correlationID)
+			return
+		}
+		path := normalizeRoutePath(rawPath)
+		if path == "/" || len([]byte(path)) > maxBulkReadPathBytes {
+			writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("bulk-read path must identify a file and be at most %d bytes", maxBulkReadPathBytes), correlationID)
+			return
+		}
+		pathBytes += len([]byte(path))
+		if pathBytes > maxBulkReadPathsBytes {
+			writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("bulk-read paths exceed %d aggregate bytes", maxBulkReadPathsBytes), correlationID)
+			return
+		}
+		if _, duplicate := seen[path]; duplicate {
+			writeError(w, http.StatusBadRequest, "bad_request", "bulk-read paths must be unique", correlationID)
+			return
+		}
+		if !scopeMatchesPath(claims.Scopes, "fs:read", path) {
+			writeError(w, http.StatusForbidden, "forbidden", "missing required scope: fs:read", correlationID)
+			return
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+
+	forkID := strings.TrimSpace(r.URL.Query().Get("forkId"))
+	aclReader := s.aclGetFile(workspaceID)
+	if forkID != "" {
+		aclReader = s.aclGetForkFile(workspaceID, forkID)
+	}
+	type aclCacheEntry struct {
+		data []byte
+		err  error
+	}
+	aclCache := make(map[string]aclCacheEntry)
+	cachedACLReader := func(path string) ([]byte, error) {
+		path = normalizeRoutePath(path)
+		if cached, ok := aclCache[path]; ok {
+			return cached.data, cached.err
+		}
+		data, err := aclReader(path)
+		aclCache[path] = aclCacheEntry{data: data, err: err}
+		return data, err
+	}
+
+	results := make([]bulkReadFileResult, 0, len(paths))
+	var contentBytes int64
+	for _, path := range paths {
+		// Resolve inherited permissions before probing the requested path. This
+		// prevents an ACL-denied caller from distinguishing an existing file
+		// from a missing one through the per-file status.
+		permissions := resolveFilePermissionsWithTarget(cachedACLReader, path, true)
+		if !filePermissionAllows(permissions, workspaceID, &claims, "read", path) {
+			results = append(results, bulkReadError(path, http.StatusForbidden, "forbidden", "file access denied by permission policy"))
+			continue
+		}
+		file, err := s.readFile(workspaceID, forkID, path)
+		if err != nil {
+			switch err {
+			case relayfile.ErrNotFound, relayfile.ErrForkExpired:
+				results = append(results, bulkReadError(path, http.StatusNotFound, "not_found", err.Error()))
+			case relayfile.ErrInvalidInput:
+				results = append(results, bulkReadError(path, http.StatusBadRequest, "bad_request", err.Error()))
+			default:
+				results = append(results, bulkReadError(path, http.StatusInternalServerError, "internal_error", "file read failed"))
+			}
+			continue
+		}
+		// The pre-read ACL check protects existence, but the file read and ACL
+		// lookup are separate store operations. Revalidate against a fresh ACL
+		// snapshot before returning content so a concurrent target permission
+		// tightening cannot authorize the old snapshot and expose the new file.
+		freshPermissions := resolveBulkReadPermissionsForReturnedFile(aclReader, path, file)
+		if !filePermissionAllows(freshPermissions, workspaceID, &claims, "read", path) {
+			results = append(results, bulkReadError(path, http.StatusForbidden, "forbidden", "file access denied by permission policy"))
+			continue
+		}
+		decoded, err := decodeExportContent(file)
+		if err != nil {
+			results = append(results, bulkReadError(path, http.StatusInternalServerError, "internal_error", "file content is invalid"))
+			continue
+		}
+		if int64(len(decoded)) > maxBulkReadContentBytes-contentBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "bulk_read_response_too_large", fmt.Sprintf("bulk-read decoded content exceeds %d bytes", maxBulkReadContentBytes), correlationID)
+			return
+		}
+		contentBytes += int64(len(decoded))
+		results = append(results, bulkReadResult(file))
+	}
+
+	payload, err := json.Marshal(map[string]any{"files": results})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "bulk-read response encoding failed", correlationID)
+		return
+	}
+	if len(payload) > maxBulkReadResponseBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "bulk_read_response_too_large", fmt.Sprintf("bulk-read response exceeds %d wire bytes", maxBulkReadResponseBytes), correlationID)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+// resolveBulkReadPermissionsForReturnedFile uses the exact file snapshot that
+// ReadFile returned for target-level permissions, while resolving ancestors
+// from a fresh store read. This prevents a target ACL update from being mixed
+// with content from a different file revision during a bulk read.
+func resolveBulkReadPermissionsForReturnedFile(
+	aclReader func(path string) ([]byte, error),
+	path string,
+	file relayfile.File,
+) []string {
+	targetPath := normalizeACLPath(path)
+	targetReader := func(candidate string) ([]byte, error) {
+		if normalizeACLPath(candidate) != targetPath {
+			return aclReader(candidate)
+		}
+		return permissionsFromFile(file)
+	}
+	return resolveFilePermissionsWithTarget(targetReader, path, true)
+}
+
 func (s *Server) handleBulkWrite(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
 	forkID := strings.TrimSpace(r.URL.Query().Get("forkId"))
 	var body struct {
 		Files []relayfile.BulkWriteFile `json:"files"`
 	}
-	if !s.decodeJSONBody(w, r, correlationID, &body) {
+	if !s.decodeJSONBodyWithLimit(w, r, correlationID, &body, s.cfg.MaxBulkWriteBodyBytes) {
 		return
 	}
 	if len(body.Files) == 0 {
@@ -1612,7 +2092,7 @@ func (s *Server) handleBulkWrite(w http.ResponseWriter, r *http.Request, workspa
 		_, readErr := s.readFile(workspaceID, forkID, path)
 		if readErr == nil {
 			existingPermissions := s.resolveFilePermissions(workspaceID, forkID, path, true)
-			if !filePermissionAllows(existingPermissions, workspaceID, &claims) {
+			if !filePermissionAllows(existingPermissions, workspaceID, &claims, "write", path) {
 				errorsOut = append(errorsOut, relayfile.BulkWriteError{
 					Path:    path,
 					Code:    "forbidden",
@@ -1622,7 +2102,7 @@ func (s *Server) handleBulkWrite(w http.ResponseWriter, r *http.Request, workspa
 			}
 		} else if readErr == relayfile.ErrNotFound || readErr == relayfile.ErrForkExpired {
 			inheritedPermissions := s.resolveFilePermissions(workspaceID, forkID, path, false)
-			if !filePermissionAllows(inheritedPermissions, workspaceID, &claims) {
+			if !filePermissionAllows(inheritedPermissions, workspaceID, &claims, "write", path) {
 				errorsOut = append(errorsOut, relayfile.BulkWriteError{
 					Path:    path,
 					Code:    "forbidden",
@@ -1670,25 +2150,49 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, workspaceI
 	if exportRoot == "" {
 		exportRoot = "/"
 	}
-
-	files, err := s.store.ExportWorkspace(workspaceID)
-	if err != nil {
-		if err == relayfile.ErrInvalidInput {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error(), correlationID)
+	decode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("decode")))
+	headSHA := strings.TrimSpace(r.URL.Query().Get("headSha"))
+	if decode == "github-working-tree" {
+		var prefixErr error
+		exportRoot, prefixErr = validateGithubWorkingTreeExportPrefix(r.URL.Query().Get("pathPrefix"))
+		if prefixErr != nil || headSHA == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "github-working-tree export requires pathPrefix and headSha", correlationID)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
+	}
+	forkID := strings.TrimSpace(r.URL.Query().Get("forkId"))
+
+	var files []relayfile.File
+	var err error
+	if forkID != "" {
+		files, err = s.store.ExportForkWorkspace(workspaceID, forkID)
+	} else {
+		files, err = s.store.ExportWorkspace(workspaceID)
+	}
+	if err != nil {
+		writeForkAwareError(w, err, correlationID)
 		return
 	}
-
-	visible := make([]relayfile.File, 0, len(files))
+	visibleCapacity := len(files)
+	if s.cfg.MaxExportFiles > 0 && visibleCapacity > s.cfg.MaxExportFiles {
+		visibleCapacity = s.cfg.MaxExportFiles
+	}
+	visible := make([]relayfile.File, 0, visibleCapacity)
 	for _, file := range files {
+		if decode == "github-working-tree" && !githubWorkingTreeExportPath(file.Path, exportRoot, headSHA) {
+			continue
+		}
 		if !withinBasePath(exportRoot, file.Path) {
 			continue
 		}
-		effectivePermissions := s.store.ResolveFilePermissions(workspaceID, file.Path, true)
-		if !filePermissionAllows(effectivePermissions, workspaceID, &claims) {
+		effectivePermissions := s.resolveFilePermissions(workspaceID, forkID, file.Path, true)
+		if !scopeMatchesPath(claims.Scopes, "fs:read", file.Path) ||
+			!filePermissionAllows(effectivePermissions, workspaceID, &claims, "read", file.Path) {
 			continue
+		}
+		if s.cfg.MaxExportFiles > 0 && len(visible) >= s.cfg.MaxExportFiles {
+			s.writeExportLimitError(w, correlationID, fmt.Sprintf("export contains more than %d visible files", s.cfg.MaxExportFiles))
+			return
 		}
 		visible = append(visible, file)
 	}
@@ -1697,12 +2201,18 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, workspaceI
 	case "json":
 		writeJSON(w, http.StatusOK, visible)
 	case "tar":
-		prepared, prepErr := s.prepareTarExport(visible)
+		prepared, prepErr := s.prepareTarExport(visible, decode == "github-working-tree", exportRoot, headSHA)
 		if prepErr != nil {
-			writeError(w, http.StatusInternalServerError, "export_error", "tar export failed: "+prepErr.Error(), correlationID)
+			var limitErr *exportLimitError
+			if errors.As(prepErr, &limitErr) {
+				s.writeExportLimitError(w, correlationID, limitErr.Error())
+			} else {
+				writeError(w, http.StatusInternalServerError, "export_error", "tar export failed: "+prepErr.Error(), correlationID)
+			}
 			return
 		}
-		if err := s.streamTarExport(w, prepared); err != nil {
+		gzipEnabled := !isFalseQueryValue(r.URL.Query().Get("gzip"))
+		if err := s.streamTarExport(w, prepared, gzipEnabled); err != nil {
 			// Headers already sent — can only log
 			log.Printf("tar export streaming error (headers already sent): %v", err)
 		}
@@ -1711,6 +2221,76 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, workspaceI
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid format", correlationID)
 	}
+}
+
+func githubWorkingTreeExportPath(filePath, prefix, headSHA string) bool {
+	name, err := decodeGithubWorkingTreeTarName(filePath, prefix, headSHA)
+	if err != nil {
+		return false
+	}
+	return name != ".git" && !strings.HasPrefix(name, ".git/")
+}
+
+func decodeGithubWorkingTreeTarName(filePath, prefix, headSHA string) (string, error) {
+	clean := normalizeRoutePath(filePath)
+	prefix = strings.TrimSuffix(normalizeRoutePath(prefix), "/")
+	if !withinBasePath(prefix, clean) {
+		return "", fmt.Errorf("github tar path is outside export prefix: %q", filePath)
+	}
+	name := strings.TrimPrefix(clean, prefix+"/")
+	if !strings.HasSuffix(name, "@"+headSHA+".json") {
+		return "", fmt.Errorf("github tar path has invalid ref suffix: %q", filePath)
+	}
+	name = strings.TrimSuffix(name, "@"+headSHA+".json")
+	parts := strings.Split(name, "/")
+	for index, part := range parts {
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." {
+			return "", fmt.Errorf("invalid encoded github tar path %q", filePath)
+		}
+		parts[index] = decoded
+	}
+	decodedName := strings.Join(parts, "/")
+	if strings.HasPrefix(decodedName, "/") {
+		return "", fmt.Errorf("github tar path is absolute: %q", filePath)
+	}
+	for _, part := range strings.Split(decodedName, "/") {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("github tar path escapes repository root: %q", filePath)
+		}
+	}
+	name = path.Clean(decodedName)
+	if name == "." || name == "" || strings.HasPrefix(name, "../") || strings.Contains(name, "/../") {
+		return "", fmt.Errorf("github tar path escapes repository root: %q", filePath)
+	}
+	return name, nil
+}
+
+func validateGithubWorkingTreeExportPrefix(raw string) (string, error) {
+	prefix := normalizeRoutePath(raw)
+	parts := strings.Split(strings.TrimPrefix(prefix, "/"), "/")
+	if len(parts) != 5 || parts[0] != "github" || parts[1] != "repos" || parts[2] == "" || parts[3] == "" || parts[4] != "contents" {
+		return "", fmt.Errorf("invalid github working-tree path prefix")
+	}
+	for _, part := range parts {
+		if part == "." || part == ".." || strings.ContainsAny(part, "\x00\r\n") {
+			return "", fmt.Errorf("invalid github working-tree path prefix")
+		}
+	}
+	return prefix, nil
+}
+
+func isFalseQueryValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "0", "false", "no", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) writeExportLimitError(w http.ResponseWriter, correlationID, message string) {
+	writeError(w, http.StatusRequestEntityTooLarge, "export_too_large", message, correlationID)
 }
 
 func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
@@ -1729,13 +2309,13 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspa
 	_, readErr := s.readFile(workspaceID, forkID, path)
 	if readErr == nil {
 		existingPermissions := s.resolveFilePermissions(workspaceID, forkID, path, true)
-		if !filePermissionAllows(existingPermissions, workspaceID, &claims) {
+		if !filePermissionAllows(existingPermissions, workspaceID, &claims, "write", path) {
 			writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
 			return
 		}
 	} else if readErr == relayfile.ErrNotFound || readErr == relayfile.ErrForkExpired {
 		inheritedPermissions := s.resolveFilePermissions(workspaceID, forkID, path, false)
-		if !filePermissionAllows(inheritedPermissions, workspaceID, &claims) {
+		if !filePermissionAllows(inheritedPermissions, workspaceID, &claims, "write", path) {
 			writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
 			return
 		}
@@ -1745,6 +2325,9 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspa
 		ContentType string            `json:"contentType"`
 		Content     string            `json:"content"`
 		Encoding    string            `json:"encoding"`
+		Type        string            `json:"type"`
+		Target      string            `json:"target"`
+		Mode        uint32            `json:"mode"`
 		Semantics   semanticJSONInput `json:"semantics"`
 	}
 	if !s.decodeJSONBody(w, r, correlationID, &body) {
@@ -1758,6 +2341,9 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspa
 		ContentType: body.ContentType,
 		Content:     body.Content,
 		Encoding:    body.Encoding,
+		Type:        body.Type,
+		Target:      body.Target,
+		Mode:        body.Mode,
 		Semantics: relayfile.FileSemantics{
 			Properties:  stringPropertiesFromAny(body.Semantics.Properties),
 			Relations:   body.Semantics.Relations,
@@ -1789,12 +2375,12 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspa
 			writeJSON(w, http.StatusConflict, payload)
 			return
 		}
-		switch err {
-		case relayfile.ErrMissingPrecondition:
+		switch {
+		case errors.Is(err, relayfile.ErrMissingPrecondition):
 			writeError(w, http.StatusPreconditionFailed, "precondition_failed", err.Error(), correlationID)
-		case relayfile.ErrNotFound, relayfile.ErrForkExpired:
+		case errors.Is(err, relayfile.ErrNotFound), errors.Is(err, relayfile.ErrForkExpired):
 			writeError(w, http.StatusNotFound, "not_found", err.Error(), correlationID)
-		case relayfile.ErrInvalidInput:
+		case errors.Is(err, relayfile.ErrInvalidInput):
 			writeError(w, http.StatusBadRequest, "bad_request", err.Error(), correlationID)
 		default:
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
@@ -1802,6 +2388,89 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, workspa
 		return
 	}
 	writeJSON(w, http.StatusAccepted, result)
+}
+
+func (s *Server) handleMergeFile(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "missing path query", correlationID)
+		return
+	}
+
+	_, readErr := s.store.ReadFile(workspaceID, path)
+	if readErr == nil {
+		existingPermissions := s.store.ResolveFilePermissions(workspaceID, path, true)
+		if !filePermissionAllows(existingPermissions, workspaceID, &claims, "write", path) {
+			writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
+			return
+		}
+	} else if readErr == relayfile.ErrNotFound {
+		inheritedPermissions := s.store.ResolveFilePermissions(workspaceID, path, false)
+		if !filePermissionAllows(inheritedPermissions, workspaceID, &claims, "write", path) {
+			writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
+			return
+		}
+	}
+
+	var body struct {
+		Strategy        string                     `json:"strategy"`
+		Content         string                     `json:"content"`
+		BaseRevision    string                     `json:"baseRevision"`
+		BaseContent     string                     `json:"baseContent"`
+		ContentType     string                     `json:"contentType"`
+		ContentIdentity *relayfile.ContentIdentity `json:"contentIdentity"`
+	}
+	if !s.decodeJSONBody(w, r, correlationID, &body) {
+		return
+	}
+
+	result, err := s.store.MergeFile(relayfile.MergeRequest{
+		WorkspaceID:     workspaceID,
+		Path:            path,
+		Strategy:        body.Strategy,
+		Content:         body.Content,
+		BaseRevision:    body.BaseRevision,
+		BaseContent:     body.BaseContent,
+		ContentType:     body.ContentType,
+		CorrelationID:   correlationID,
+		ContentIdentity: body.ContentIdentity,
+	})
+	if err != nil {
+		var conflict *relayfile.MergeConflictError
+		if errors.As(err, &conflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"code":            "merge_conflict",
+				"message":         err.Error(),
+				"currentRevision": conflict.CurrentRevision,
+				"conflicts":       conflict.Conflicts,
+				"correlationId":   correlationID,
+			})
+			return
+		}
+
+		var ineligible *relayfile.ErrMergeIneligible
+		if errors.As(err, &ineligible) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"code":          "merge_ineligible",
+				"message":       err.Error(),
+				"reason":        ineligible.Reason,
+				"correlationId": correlationID,
+			})
+			return
+		}
+
+		switch {
+		case errors.Is(err, relayfile.ErrMergeBaseUnavailable):
+			writeError(w, http.StatusConflict, "merge_base_unavailable", err.Error(), correlationID)
+		case errors.Is(err, relayfile.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error(), correlationID)
+		default:
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
@@ -1820,7 +2489,7 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, worksp
 	_, readErr := s.readFile(workspaceID, forkID, path)
 	if readErr == nil {
 		existingPermissions := s.resolveFilePermissions(workspaceID, forkID, path, true)
-		if !filePermissionAllows(existingPermissions, workspaceID, &claims) {
+		if !filePermissionAllows(existingPermissions, workspaceID, &claims, "write", path) {
 			writeError(w, http.StatusForbidden, "forbidden", "file access denied by permission policy", correlationID)
 			return
 		}
@@ -1873,20 +2542,107 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, worksp
 	writeJSON(w, http.StatusAccepted, result)
 }
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string) {
+func (s *Server) eventVisibleToClaims(workspaceID string, claims tokenClaims, event relayfile.Event) bool {
+	if event.Type == "file.deleted" && (event.ACLPermissions == nil || strings.TrimSpace(event.Path) == "") {
+		// Fail closed: relayfile.snapshotACLPermissions guarantees every
+		// delete event produced by ACL-snapshot-aware code carries a non-nil
+		// ACLPermissions slice (empty when no rule applied). A nil slice here
+		// means either a state.json written before the snapshot mechanism
+		// existed, or a producer that forgot to snapshot — in both cases the
+		// deleted file's own permissions can no longer be resolved (the file
+		// is gone from ws.Files), so we cannot rule out a file-level deny
+		// that would have hidden this path. Denying visibility is the only
+		// choice that cannot leak a hidden file's prior existence/deletion.
+		//
+		// This check MUST run before the empty-path fast path below: a
+		// malformed or legacy file.deleted event can carry an empty Path
+		// (e.g. truncated/corrupted persisted data), and that fast path is
+		// an unconditional "visible to everyone" — routing any pathless
+		// delete through it would silently defeat this whole guard. Every
+		// other event type (sync.* progress events with Path "/" or "",
+		// etc.) is unaffected and keeps the fast path.
+		return false
+	}
+	path := strings.TrimSpace(event.Path)
+	if path == "" {
+		return true
+	}
+	path = normalizeACLPath(path)
+	if !scopeMatchesPath(claims.Scopes, "fs:read", path) {
+		return false
+	}
+	if event.ACLPermissions != nil && !filePermissionAllows(event.ACLPermissions, workspaceID, &claims, "read", path) {
+		return false
+	}
+	includeTarget := event.Type != "file.deleted"
+	return filePermissionAllows(s.resolveFilePermissions(workspaceID, "", path, includeTarget), workspaceID, &claims, "read", path)
+}
+
+func (s *Server) fileReadAllowedNow(workspaceID string, claims tokenClaims, path string, includeTarget bool) bool {
+	path = normalizeACLPath(path)
+	return scopeMatchesPath(claims.Scopes, "fs:read", path) &&
+		filePermissionAllows(s.resolveFilePermissions(workspaceID, "", path, includeTarget), workspaceID, &claims, "read", path)
+}
+
+const eventFilterPageSize = 1000
+
+func (s *Server) visibleEvents(workspaceID string, claims tokenClaims, provider, direction, cursor string, limit int) (relayfile.EventFeed, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	visible := make([]relayfile.Event, 0, limit)
+	seenCursors := map[string]struct{}{}
+	for {
+		var page relayfile.EventFeed
+		var err error
+		if direction == "desc" {
+			page, err = s.store.GetEventsTail(workspaceID, provider, cursor, eventFilterPageSize)
+		} else {
+			page, err = s.store.GetEvents(workspaceID, provider, cursor, eventFilterPageSize)
+		}
+		if err != nil {
+			return relayfile.EventFeed{}, err
+		}
+		for _, event := range page.Events {
+			if !s.eventVisibleToClaims(workspaceID, claims, event) {
+				continue
+			}
+			if len(visible) < limit {
+				visible = append(visible, event)
+				continue
+			}
+			next := visible[len(visible)-1].EventID
+			return relayfile.EventFeed{Events: visible, NextCursor: &next}, nil
+		}
+		if page.NextCursor == nil || strings.TrimSpace(*page.NextCursor) == "" {
+			return relayfile.EventFeed{Events: visible, NextCursor: nil}, nil
+		}
+		next := strings.TrimSpace(*page.NextCursor)
+		if next == cursor {
+			return relayfile.EventFeed{Events: visible, NextCursor: nil}, nil
+		}
+		if _, ok := seenCursors[next]; ok {
+			return relayfile.EventFeed{Events: visible, NextCursor: nil}, nil
+		}
+		seenCursors[next] = struct{}{}
+		cursor = next
+	}
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
 	limit := parseBoundedInt(r.URL.Query().Get("limit"), 200, 1, 1000)
 	provider := r.URL.Query().Get("provider")
 	direction := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("direction")))
 	switch direction {
 	case "", "asc":
-		feed, err := s.store.GetEvents(workspaceID, provider, r.URL.Query().Get("cursor"), limit)
+		feed, err := s.visibleEvents(workspaceID, claims, provider, "asc", r.URL.Query().Get("cursor"), limit)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
 			return
 		}
 		writeJSON(w, http.StatusOK, feed)
 	case "desc":
-		feed, err := s.store.GetEventsTail(workspaceID, provider, r.URL.Query().Get("cursor"), limit)
+		feed, err := s.visibleEvents(workspaceID, claims, provider, "desc", r.URL.Query().Get("cursor"), limit)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), correlationID)
 			return
@@ -1918,6 +2674,20 @@ func (s *Server) handleQueryFiles(w http.ResponseWriter, r *http.Request, worksp
 	permission := strings.TrimSpace(r.URL.Query().Get("permission"))
 	comment := r.URL.Query().Get("comment")
 	cursor := r.URL.Query().Get("cursor")
+	if strings.TrimSpace(cursor) != "" {
+		// Store pagination validates that the cursor names an existing file,
+		// but it cannot see the caller's ACL. Reject a real cursor that is
+		// hidden by ACL instead of silently treating it as a valid page edge.
+		cursorPath := normalizeRoutePath(cursor)
+		if _, readErr := s.readFile(workspaceID, forkID, cursorPath); readErr == nil {
+			effectivePermissions := s.resolveFilePermissions(workspaceID, forkID, cursorPath, true)
+			if !scopeMatchesPath(claims.Scopes, "fs:read", cursorPath) ||
+				!filePermissionAllows(effectivePermissions, workspaceID, &claims, "read", cursorPath) {
+				writeError(w, http.StatusBadRequest, "bad_request", relayfile.ErrInvalidInput.Error(), correlationID)
+				return
+			}
+		}
+	}
 
 	items := make([]relayfile.FileQueryItem, 0, limit)
 	var nextCursor *string
@@ -1956,7 +2726,8 @@ func (s *Server) handleQueryFiles(w http.ResponseWriter, r *http.Request, worksp
 			if permission != "" && !stringSliceContainsExact(effectivePermissions, permission) {
 				continue
 			}
-			if !filePermissionAllows(effectivePermissions, workspaceID, &claims) {
+			if !scopeMatchesPath(claims.Scopes, "fs:read", item.Path) ||
+				!filePermissionAllows(effectivePermissions, workspaceID, &claims, "read", item.Path) {
 				continue
 			}
 			items = append(items, item)
@@ -2101,6 +2872,194 @@ func (s *Server) handleSyncRefresh(w http.ResponseWriter, r *http.Request, works
 		return
 	}
 	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func (s *Server) handleCheckpointSealIssue(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	if strings.TrimSpace(body.IssuanceIdempotencyKey) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "issuanceIdempotencyKey is required", correlationID)
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	// A seal certifies the complete root, not a caller-selected projection.
+	// Require both read and write authority over that root; path-scoped tokens
+	// remain supported when they cover the exact subtree. If ACLs hide any
+	// descendant, the server-computed digest cannot match the mount's digest and
+	// issuance fails closed as checkpoint_diverged.
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) || !scopeMatchesPath(claims.Scopes, "fs:write", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "checkpoint sealing requires fs:read and fs:write authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	body.Issuer = claims.AgentName
+	seal, err := s.store.IssueCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusCreated, seal)
+}
+
+func (s *Server) handleCheckpointSealConsume(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealConsumeRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) || !scopeMatchesPath(claims.Scopes, "fs:write", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "checkpoint consume requires fs:read and fs:write authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	body.ConsumerPrincipal = claims.AgentName
+	seal, err := s.store.ConsumeCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusOK, seal)
+}
+
+func (s *Server) handleCheckpointSealRecoverConsume(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealConsumeRecoveryRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "consume recovery requires fs:read authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	body.ConsumerPrincipal = claims.AgentName
+	seal, err := s.store.RecoverConsumedCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusOK, seal)
+}
+
+func (s *Server) handleCheckpointSealVerify(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealVerifyRequest
+	if !s.decodeStrictJSONBodyWithMessage(w, r, correlationID, &body, "invalid checkpoint verification body") {
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "checkpoint verification requires fs:read authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	body.ConsumerPrincipal = claims.AgentName
+	seal, err := s.store.VerifyConsumedCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusOK, seal)
+}
+
+func (s *Server) handleCheckpointSealHandback(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealHandbackRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) || !scopeMatchesPath(claims.Scopes, "fs:write", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "checkpoint handback requires fs:read and fs:write authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	body.ConsumerPrincipal = claims.AgentName
+	proof, err := s.store.HandbackCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusOK, proof)
+}
+
+func (s *Server) handleCheckpointSealResume(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string, claims tokenClaims) {
+	var body relayfile.CheckpointSealResumeRequest
+	if !s.decodeStrictJSONBody(w, r, correlationID, &body) {
+		return
+	}
+	root, err := relayfile.NormalizeCheckpointRoot(body.Root)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid checkpoint root", correlationID)
+		return
+	}
+	if !scopeMatchesPath(claims.Scopes, "fs:read", root) || !scopeMatchesPath(claims.Scopes, "fs:write", root) {
+		writeError(w, http.StatusForbidden, "forbidden", "checkpoint source resume requires fs:read and fs:write authority for the complete root", correlationID)
+		return
+	}
+	body.Root = root
+	proof, err := s.store.ResumeCheckpointSeal(workspaceID, body, time.Now().UTC())
+	if err != nil {
+		writeCheckpointSealError(w, err, correlationID)
+		return
+	}
+	writeJSON(w, http.StatusOK, proof)
+}
+
+func writeCheckpointSealError(w http.ResponseWriter, err error, correlationID string) {
+	switch {
+	case errors.Is(err, relayfile.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrNotFound):
+		writeError(w, http.StatusNotFound, "checkpoint_seal_not_found", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointDiverged):
+		writeError(w, http.StatusConflict, "checkpoint_diverged", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointGenerationStale):
+		writeError(w, http.StatusConflict, "checkpoint_generation_stale", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointIssuanceConflict):
+		writeError(w, http.StatusConflict, "checkpoint_issuance_conflict", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointConsumerConflict):
+		writeError(w, http.StatusConflict, "checkpoint_consumer_conflict", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointUnconsumed):
+		writeError(w, http.StatusConflict, "checkpoint_unconsumed", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointHandbackRequired):
+		writeError(w, http.StatusConflict, "checkpoint_handback_required", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointHandbackUnprepared):
+		writeError(w, http.StatusConflict, "checkpoint_handback_unprepared", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointHandbackConflict):
+		writeError(w, http.StatusConflict, "checkpoint_handback_conflict", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointResumeConflict):
+		writeError(w, http.StatusConflict, "checkpoint_resume_conflict", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointExpired):
+		writeError(w, http.StatusConflict, "checkpoint_expired", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointReplay):
+		writeError(w, http.StatusConflict, "checkpoint_replayed", err.Error(), correlationID)
+	case errors.Is(err, relayfile.ErrCheckpointStale):
+		writeError(w, http.StatusConflict, "checkpoint_stale", err.Error(), correlationID)
+	default:
+		log.Printf("checkpoint seal operation failed (correlationId=%s): %v", correlationID, err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "checkpoint seal operation failed", correlationID)
+	}
 }
 
 func (s *Server) handleOpsList(w http.ResponseWriter, r *http.Request, workspaceID, correlationID string) {
@@ -2340,7 +3299,14 @@ func getCorrelationID(r *http.Request) string {
 }
 
 func (s *Server) readRequestBody(w http.ResponseWriter, r *http.Request, correlationID string) ([]byte, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)
+	return s.readRequestBodyWithLimit(w, r, correlationID, s.cfg.MaxBodyBytes)
+}
+
+func (s *Server) readRequestBodyWithLimit(w http.ResponseWriter, r *http.Request, correlationID string, limit int64) ([]byte, bool) {
+	if limit <= 0 {
+		limit = s.cfg.MaxBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -2355,12 +3321,34 @@ func (s *Server) readRequestBody(w http.ResponseWriter, r *http.Request, correla
 }
 
 func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, correlationID string, dst any) bool {
-	body, ok := s.readRequestBody(w, r, correlationID)
+	return s.decodeJSONBodyWithLimit(w, r, correlationID, dst, s.cfg.MaxBodyBytes)
+}
+
+func (s *Server) decodeJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, correlationID string, dst any, limit int64) bool {
+	body, ok := s.readRequestBodyWithLimit(w, r, correlationID, limit)
 	if !ok {
 		return false
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid json body", correlationID)
+		return false
+	}
+	return true
+}
+
+func (s *Server) decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, correlationID string, dst any) bool {
+	return s.decodeStrictJSONBodyWithMessage(w, r, correlationID, dst, "invalid json body")
+}
+
+func (s *Server) decodeStrictJSONBodyWithMessage(w http.ResponseWriter, r *http.Request, correlationID string, dst any, invalidMessage string) bool {
+	body, ok := s.readRequestBody(w, r, correlationID)
+	if !ok {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		writeError(w, http.StatusBadRequest, "bad_request", invalidMessage, correlationID)
 		return false
 	}
 	return true
@@ -2392,58 +3380,189 @@ func stringPropertiesFromAny(values map[string]any) map[string]string {
 }
 
 type tarFile struct {
-	name    string
-	modTime time.Time
-	content []byte
+	name     string
+	modTime  time.Time
+	content  []byte
+	typeName string
+	target   string
+	mode     int64
+}
+
+type exportLimitError struct{ message string }
+
+func (e *exportLimitError) Error() string { return e.message }
+
+type countingWriter struct {
+	w     io.Writer
+	bytes int64
+	limit int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	if w.limit > 0 && int64(len(p)) > w.limit-w.bytes {
+		return 0, &exportLimitError{message: fmt.Sprintf("tar export exceeds the %d byte body limit", w.limit)}
+	}
+	n, err := w.w.Write(p)
+	w.bytes += int64(n)
+	return n, err
 }
 
 // prepareTarExport decodes content and validates all files before any headers are sent.
 // Errors here can still produce a proper HTTP error response.
-func (s *Server) prepareTarExport(files []relayfile.File) ([]tarFile, error) {
-	prepared := make([]tarFile, 0, len(files))
+func (s *Server) prepareTarExport(files []relayfile.File, githubWorkingTree bool, prefix, headSHA string) ([]tarFile, error) {
+	if s.cfg.MaxExportFiles > 0 && len(files) > s.cfg.MaxExportFiles {
+		return nil, &exportLimitError{message: fmt.Sprintf("export contains more than %d visible files", s.cfg.MaxExportFiles)}
+	}
+	var decodedBytes int64
+	measured := &countingWriter{w: io.Discard}
+	measureTar := tar.NewWriter(measured)
 	for _, file := range files {
-		content, err := decodeExportContent(file)
+		typeName := strings.ToLower(strings.TrimSpace(file.Type))
+		if typeName == "" {
+			typeName = "file"
+		}
+		var content []byte
+		if typeName == "file" {
+			upperBound := int64(len(file.Content))
+			if file.Encoding == "base64" {
+				upperBound = int64(base64.StdEncoding.DecodedLen(len(file.Content)))
+			}
+			if s.cfg.MaxExportDecodedBytes > 0 && upperBound > s.cfg.MaxExportDecodedBytes-decodedBytes {
+				return nil, &exportLimitError{message: fmt.Sprintf("decoded export content exceeds the %d byte limit", s.cfg.MaxExportDecodedBytes)}
+			}
+			var err error
+			content, err = decodeExportContent(file)
+			if err != nil {
+				return nil, err
+			}
+			decodedBytes += int64(len(content))
+			if s.cfg.MaxExportDecodedBytes > 0 && decodedBytes > s.cfg.MaxExportDecodedBytes {
+				return nil, &exportLimitError{message: fmt.Sprintf("decoded export content exceeds the %d byte limit", s.cfg.MaxExportDecodedBytes)}
+			}
+		}
+		entry, err := prepareTarFile(file, githubWorkingTree, prefix, headSHA, content)
 		if err != nil {
 			return nil, err
 		}
-		name := strings.TrimPrefix(path.Clean(file.Path), "/")
-		if name == "." || name == "" {
-			name = "root"
+		if err := measureTar.WriteHeader(tarHeader(entry)); err != nil {
+			return nil, err
 		}
-		prepared = append(prepared, tarFile{
-			name:    name,
-			modTime: parseFileTime(file.LastEditedAt),
-			content: content,
-		})
+		if entry.typeName != "symlink" {
+			if _, err := measureTar.Write(entry.content); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := measureTar.Close(); err != nil {
+		return nil, err
+	}
+	if s.cfg.MaxExportTarBodyBytes > 0 && measured.bytes > s.cfg.MaxExportTarBodyBytes {
+		return nil, &exportLimitError{message: fmt.Sprintf("tar export exceeds the %d byte body limit", s.cfg.MaxExportTarBodyBytes)}
+	}
+
+	prepared := make([]tarFile, 0, len(files))
+	for _, file := range files {
+		typeName := strings.ToLower(strings.TrimSpace(file.Type))
+		if typeName == "" {
+			typeName = "file"
+		}
+		var content []byte
+		if typeName == "file" {
+			var err error
+			content, err = decodeExportContent(file)
+			if err != nil {
+				return nil, err
+			}
+		}
+		entry, err := prepareTarFile(file, githubWorkingTree, prefix, headSHA, content)
+		if err != nil {
+			return nil, err
+		}
+		prepared = append(prepared, entry)
 	}
 	return prepared, nil
 }
 
+func prepareTarFile(file relayfile.File, githubWorkingTree bool, prefix, headSHA string, content []byte) (tarFile, error) {
+	name := strings.TrimPrefix(path.Clean(file.Path), "/")
+	if githubWorkingTree {
+		var err error
+		name, err = decodeGithubWorkingTreeTarName(file.Path, prefix, headSHA)
+		if err != nil {
+			return tarFile{}, err
+		}
+	}
+	if name == "." || name == "" {
+		return tarFile{}, fmt.Errorf("invalid empty tar path for %s", file.Path)
+	}
+	typeName := strings.ToLower(strings.TrimSpace(file.Type))
+	if typeName == "" {
+		typeName = "file"
+	}
+	entry := tarFile{name: name, modTime: parseFileTime(file.LastEditedAt), typeName: typeName, content: content, mode: int64(file.Mode & 0o777)}
+	switch typeName {
+	case "file":
+		if entry.mode == 0 {
+			entry.mode = 0o644
+		}
+	case "symlink":
+		if file.Target == "" || strings.ContainsRune(file.Target, '\x00') {
+			return tarFile{}, fmt.Errorf("invalid symlink target for %s", file.Path)
+		}
+		entry.target = file.Target
+	default:
+		return tarFile{}, fmt.Errorf("unsupported file type %q", file.Type)
+	}
+	return entry, nil
+}
+
+func tarHeader(file tarFile) *tar.Header {
+	header := &tar.Header{Name: file.name, Mode: file.mode, Size: int64(len(file.content)), ModTime: file.modTime}
+	if file.typeName == "symlink" {
+		header.Typeflag = tar.TypeSymlink
+		header.Linkname = file.target
+		header.Size = 0
+	}
+	return header
+}
+
 // streamTarExport writes headers and streams gzip tar data.
 // Once called, HTTP 200 is committed — errors can only be logged, not sent to client.
-func (s *Server) streamTarExport(w http.ResponseWriter, prepared []tarFile) error {
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="workspace-export.tar.gz"`)
+func (s *Server) streamTarExport(w http.ResponseWriter, prepared []tarFile, gzipEnabled bool) error {
+	if gzipEnabled {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", `attachment; filename="workspace-export.tar.gz"`)
+	} else {
+		w.Header().Set("Content-Type", "application/x-tar")
+		w.Header().Set("Content-Disposition", `attachment; filename="workspace-export.tar"`)
+	}
 	w.WriteHeader(http.StatusOK)
 
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
-	tw := tar.NewWriter(gz)
-	defer tw.Close()
+	var output io.Writer = w
+	var gz *gzip.Writer
+	if gzipEnabled {
+		gz = gzip.NewWriter(w)
+		output = gz
+	}
+	counted := &countingWriter{w: output, limit: s.cfg.MaxExportTarBodyBytes}
+	tw := tar.NewWriter(counted)
 
 	for _, file := range prepared {
-		header := &tar.Header{
-			Name:    file.name,
-			Mode:    0o644,
-			Size:    int64(len(file.content)),
-			ModTime: file.modTime,
-		}
-		if err := tw.WriteHeader(header); err != nil {
+		if err := tw.WriteHeader(tarHeader(file)); err != nil {
 			return err
+		}
+		if file.typeName == "symlink" {
+			continue
 		}
 		if _, err := tw.Write(file.content); err != nil {
 			return err
 		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if gz != nil {
+		return gz.Close()
 	}
 	return nil
 }

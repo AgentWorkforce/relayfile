@@ -1,4 +1,4 @@
-import type { ConflictErrorResponse, ErrorResponse } from "./types.js";
+import type { ConflictErrorResponse, ErrorResponse, MergeConflictDetail } from "./types.js";
 
 export class RelayFileApiError extends Error {
   public readonly status: number;
@@ -27,6 +27,31 @@ export class RevisionConflictError extends RelayFileApiError {
     this.expectedRevision = payload.expectedRevision;
     this.currentRevision = payload.currentRevision;
     this.currentContentPreview = payload.currentContentPreview;
+  }
+}
+
+export class ParentMovedError extends RelayFileApiError {
+  public readonly currentRevision: string;
+
+  constructor(status: number, payload: Partial<ErrorResponse> & { currentRevision: string }) {
+    super(status, payload);
+    this.name = "ParentMovedError";
+    this.currentRevision = payload.currentRevision;
+  }
+}
+
+export class MergeConflictError extends RelayFileApiError {
+  public readonly currentRevision: string;
+  public readonly conflicts: MergeConflictDetail[];
+
+  constructor(
+    status: number,
+    payload: Partial<ErrorResponse> & { currentRevision: string; conflicts: MergeConflictDetail[] }
+  ) {
+    super(status, payload);
+    this.name = "MergeConflictError";
+    this.currentRevision = payload.currentRevision;
+    this.conflicts = payload.conflicts;
   }
 }
 

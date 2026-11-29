@@ -255,10 +255,15 @@ func TestControlPlaneCloudIntegrationConformance(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"connectLink":"https://connect.test/github","connectionId":"conn_123"}`))
 		case "/api/v1/workspaces/ws_123/integrations/github/status":
-			if r.URL.Query().Get("connectionId") != "conn_123" {
-				t.Fatalf("unexpected connectionId: %q", r.URL.Query().Get("connectionId"))
+			switch got := r.URL.Query().Get("connectionId"); got {
+			case "":
+				// Pre-mint baseline poll: nothing is connected yet.
+				_, _ = w.Write([]byte(`{"ready":false,"provider":"github","state":"not_connected","connectionMatched":false}`))
+			case "conn_123":
+				_, _ = w.Write([]byte(`{"ready":true,"provider":"github","connectionId":"conn_123","state":"ready","connectionMatched":true,"currentConnectionId":"conn_123"}`))
+			default:
+				t.Fatalf("unexpected connectionId: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"provider":"github","connectionId":"conn_123","state":"ready"}`))
 		case "/v1/workspaces/ws_123/integrations/relay/writeback-secret":
 			if r.URL.Query().Get("channel") != "#events" {
 				t.Fatalf("unexpected writeback-secret channel: %q", r.URL.Query().Get("channel"))
@@ -381,6 +386,11 @@ func TestControlPlaneCloudIntegrationConformance(t *testing.T) {
 		listedSubscriptions.Subscriptions[0].PathGlobs[0] != "/github/repos/acme/widgets/issues/**" {
 		t.Fatalf("unexpected webhook subscription list: %#v", listedSubscriptions)
 	}
+	if listedSubscriptions.Subscriptions[0].Health == nil ||
+		listedSubscriptions.Subscriptions[0].Health.ConsecutiveFailures == nil ||
+		*listedSubscriptions.Subscriptions[0].Health.ConsecutiveFailures != 0 {
+		t.Fatalf("expected webhook subscription health to pass through: %#v", listedSubscriptions.Subscriptions[0].Health)
+	}
 
 	var deleted map[string]bool
 	status = controlPlaneJSON(t, client, http.MethodDelete, baseURL+"/v1/integrations/webhook-subscriptions", deleteWebhookSubscriptionRequest{
@@ -418,6 +428,87 @@ func TestControlPlaneCloudIntegrationConformance(t *testing.T) {
 	}, &unpinnedGone)
 	if status != http.StatusNotFound {
 		t.Fatalf("unpinned delete of missing subscription status = %d, want 404", status)
+	}
+}
+
+func TestWebhookSubscriptionHealthOmitsAbsentConsecutiveFailures(t *testing.T) {
+	var omitted webhookSubscriptionHealth
+	if err := json.Unmarshal([]byte(`{"lastDeliveryAt":null,"lastSuccessAt":null,"lastError":null}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted consecutiveFailures: %v", err)
+	}
+	if omitted.ConsecutiveFailures != nil {
+		t.Fatalf("expected omitted consecutiveFailures to stay nil, got %#v", omitted.ConsecutiveFailures)
+	}
+	raw, err := json.Marshal(omitted)
+	if err != nil {
+		t.Fatalf("marshal omitted consecutiveFailures: %v", err)
+	}
+	if strings.Contains(string(raw), "consecutiveFailures") {
+		t.Fatalf("omitempty should drop absent consecutiveFailures: %s", raw)
+	}
+
+	var present webhookSubscriptionHealth
+	if err := json.Unmarshal([]byte(`{"consecutiveFailures":0}`), &present); err != nil {
+		t.Fatalf("unmarshal zero consecutiveFailures: %v", err)
+	}
+	if present.ConsecutiveFailures == nil || *present.ConsecutiveFailures != 0 {
+		t.Fatalf("expected confirmed zero consecutiveFailures, got %#v", present.ConsecutiveFailures)
+	}
+	raw, err = json.Marshal(present)
+	if err != nil {
+		t.Fatalf("marshal zero consecutiveFailures: %v", err)
+	}
+	if !strings.Contains(string(raw), `"consecutiveFailures":0`) {
+		t.Fatalf("confirmed zero consecutiveFailures should serialize as 0: %s", raw)
+	}
+}
+
+func TestControlPlaneProviderStatusUsesCloudTokenFromEnvironment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	clearRelayfileEnv(t)
+	if err := saveWorkspaceCatalog(workspaceCatalog{
+		Default: "demo",
+		Workspaces: []workspaceRecord{{
+			Name:      "demo",
+			ID:        "ws_123",
+			LocalDir:  t.TempDir(),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		}},
+	}); err != nil {
+		t.Fatalf("save workspace catalog failed: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/workspaces/ws_123/integrations" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer cld_explicit" {
+			t.Fatalf("unexpected Authorization: %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"provider":"github","status":"ready"}]`))
+	}))
+	defer server.Close()
+	t.Setenv("RELAYFILE_CLOUD_API_URL", server.URL)
+	t.Setenv("RELAYFILE_CLOUD_TOKEN", "cld_explicit")
+	t.Setenv("AGENT_RELAY_BIN", filepath.Join(t.TempDir(), "missing-agent-relay"))
+
+	client, baseURL, cleanup := startControlPlaneTestServer(t)
+	defer cleanup()
+	var statusEntry cloudIntegrationListEntry
+	status := controlPlaneJSON(
+		t,
+		client,
+		http.MethodGet,
+		baseURL+"/v1/integrations/provider-status?provider=github&workspace=demo",
+		nil,
+		&statusEntry,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("provider-status status = %d", status)
+	}
+	if statusEntry.Provider != "github" || statusEntry.Status != "ready" {
+		t.Fatalf("unexpected provider status: %#v", statusEntry)
 	}
 }
 

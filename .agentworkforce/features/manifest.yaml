@@ -1,5 +1,5 @@
 version: '1.1'
-updated: '2026-07-21'
+updated: '2026-11-29'
 
 # Relayfile-only catalog. `covers` selectors are checked against the independently
 # enumerated source inventory in scripts/feature-catalog-surfaces.mjs. A selector
@@ -13,10 +13,10 @@ summary:
     standard: 5
   verify_tiers:
     '1': 55
-    '2': 27
+    '2': 28
     '3': 1
     '4': 9
-    '5': 19
+    '5': 18
     '6': 11
 
 verification:
@@ -78,7 +78,7 @@ categories:
         description: Starts the mount daemon through mount, start, or on dispatch.
         locations: [cmd/relayfile-cli/main.go]
         verify_tier: 2
-        covers: ['cli:relayfile mount', 'cli-alias:start=>mount', 'cli-alias:on=>mount']
+        covers: ['cli:relayfile mount', 'cli:relayfile mount *', 'cli-alias:start=>mount', 'cli-alias:on=>mount']
       - id: cli-restart
         name: Restart mount daemon
         description: Stops a verified Relayfile mount process and starts it again with persisted configuration.
@@ -145,12 +145,12 @@ categories:
         locations: [cmd/relayfile-cli/main.go]
         verify_tier: 1
         covers: ['cli:relayfile logs']
-      - id: cli-observer
-        name: File observer launch
-        description: Opens or reports the configured hosted/file-observer view for a workspace.
-        locations: [cmd/relayfile-cli/main.go, packages/file-observer/src]
-        verify_tier: 5
-        covers: ['cli:relayfile observer']
+      - id: cli-workspace-views
+        name: Workspace directory views
+        description: Registers, lists and removes local directory views of remote workspace paths.
+        locations: [cmd/relayfile-cli/main.go]
+        verify_tier: 2
+        covers: ['cli:relayfile workspace view *']
       - id: cli-listen
         name: Event listener
         description: Streams workspace events through listen or watch with reconnect behavior.
@@ -171,7 +171,7 @@ categories:
         covers: ['cli:relayfile dev']
       - id: cli-runtime-environment
         name: CLI and cloud environment contract
-        description: Resolves CLI, cloud, control-plane, observer, Relaycast, and delegated credential inputs.
+        description: Resolves CLI, cloud, control-plane, Relaycast, and delegated credential inputs.
         locations: [cmd/relayfile-cli/main.go, packages/sdk/typescript/src]
         verify_tier: 1
         covers: ['config:env:cli:*']
@@ -270,7 +270,7 @@ categories:
         description: Searches integration catalog metadata without claiming connection support for every canonical helper.
         locations: [cmd/relayfile-cli/main.go]
         verify_tier: 1
-        covers: ['cli:relayfile integration search']
+        covers: ['cli:relayfile integration search', 'cli:relayfile integration events', 'cli:relayfile integration describe']
       - id: cli-integration-list
         name: Connected integrations
         description: Lists provider connection and synchronization status for the selected workspace.
@@ -363,16 +363,16 @@ categories:
         covers: ['http:data:GET /v1/workspaces/{workspaceId}/fs/tree']
       - id: api-file-crud
         name: File CRUD
-        description: Reads, creates, updates, and actually deletes files with revision and path bounds.
+        description: Reads, creates, updates and deletes files with revision and path bounds, and supports three-way merge of stale writes.
         locations: [internal/httpapi/server.go, internal/relayfile]
         verify_tier: 1
-        covers: ['http:data:* /v1/workspaces/{workspaceId}/fs/file']
+        covers: ['http:data:* /v1/workspaces/{workspaceId}/fs/file', 'http:data:POST /v1/workspaces/{workspaceId}/fs/merge']
       - id: api-bulk-write
-        name: Bulk write
-        description: Applies bounded per-file writes with independent results, revisions, identities, and writeback state.
+        name: Bulk read and write
+        description: Reads multiple paths and applies bounded per-file writes with independent results, revisions, identities, and writeback state.
         locations: [internal/httpapi/server.go, internal/relayfile]
         verify_tier: 1
-        covers: ['http:data:POST /v1/workspaces/{workspaceId}/fs/bulk']
+        covers: ['http:data:POST /v1/workspaces/{workspaceId}/fs/bulk', 'http:data:POST /v1/workspaces/{workspaceId}/fs/bulk-read']
       - id: api-query
         name: Metadata query
         description: Queries paths and semantic metadata with cursor pagination.
@@ -682,7 +682,7 @@ categories:
       - id: typescript-setup-client
         name: TypeScript hosted setup client
         description: Implements login, workspace, mount-session, integration, token, invite, and mounted handle methods against hosted control paths.
-        locations: [packages/sdk/typescript/src/cli/setup.ts]
+        locations: [packages/sdk/typescript/src/setup.ts, packages/sdk/typescript/src/cli/setup.ts]
         verify_tier: 5
         covers: ['sdk-ts:setup:*']
       - id: typescript-control-plane-client
@@ -746,9 +746,9 @@ categories:
         verify_tier: 4
         covers: ['package-export:@relayfile/agents:*', 'implementation:agent-framework-path-fences']
       - id: agents-runtime-environment
-        name: Agent and observer environment contract
-        description: Resolves cloud credentials, workspace identity, observer base paths, and browser-visible Relayfile configuration.
-        locations: [packages/agents/src, packages/file-observer/src]
+        name: Agent environment contract
+        description: Resolves cloud credentials and workspace identity.
+        locations: [packages/agents/src]
         verify_tier: 5
         covers: ['config:env:agents:*', 'config:ts:agents:*']
 
@@ -802,13 +802,13 @@ categories:
 
   hosted-observability:
     name: Hosted paths and observability
-    description: Hosted-only SDK routes, local dashboard/admin status, CLI/mount diagnostics, file observer, and evaluation reports.
+    description: Hosted-only SDK routes, local dashboard/admin status, CLI/mount diagnostics, and evaluation reports.
     criticality: hot
     features:
       - id: hosted-only-http
         name: Hosted-only control and change paths
         description: Exposes retained changes, outbound webhooks, workspace control, mount sessions, and integration control through hosted services, not the local Go server.
-        locations: [packages/sdk/typescript/src/client.ts, packages/sdk/typescript/src/cli/setup.ts]
+        locations: [packages/sdk/typescript/src/client.ts, packages/sdk/typescript/src/setup.ts]
         verify_tier: 5
         covers: ['http:hosted:*']
       - id: local-dashboard-admin
@@ -819,8 +819,8 @@ categories:
         covers: ['http:data:GET /dashboard', 'http:data:* /v1/admin/*']
       - id: observability-surfaces
         name: Operator observability surfaces
-        description: Covers dashboard, status, logs, observer, mount state, pprof, memory/HTTP logs, file-observer UI, and evaluation reports.
-        locations: [internal/httpapi, cmd/relayfile-cli/main.go, cmd/relayfile-mount/main.go, packages/file-observer, scripts/evals]
+        description: Covers dashboard, status, logs, mount state, pprof, memory/HTTP logs, and evaluation reports.
+        locations: [internal/httpapi, cmd/relayfile-cli/main.go, cmd/relayfile-mount/main.go, scripts/evals]
         verify_tier: 2
         covers: ['observability:*']
 
@@ -834,7 +834,7 @@ categories:
         description: Publishes the relayfile npm launcher that selects the correct native CLI package.
         locations: [packages/cli/package.json, packages/cli/scripts/run.js]
         verify_tier: 4
-        covers: ['package-bin:relayfile:*']
+        covers: ['package-bin:relayfile:*', 'package-artifact:@relayfile/cli-*']
       - id: native-mount-packages
         name: Native mount packages
         description: Publishes Darwin and Linux arm64/x64 relayfile-mount binaries as optional platform packages.
