@@ -504,25 +504,33 @@ vf_result PASS mirror-mount-bootstrap-outbox-and-fences 'mountsync, two-mount fl
 
 ### Prerequisites
 
-Linux/macOS with FUSE installed, explicit mount permission, `RELAYFILE_LIVE_FUSE=1`, an existing disposable Relayfile workspace, and `RELAYFILE_BASE_URL`, `RELAYFILE_TOKEN`, and `RELAYFILE_WORKSPACE` set for that fixture.
+Linux/macOS with FUSE and jq installed, explicit mount permission, `RELAYFILE_LIVE_FUSE=1`, an existing disposable Relayfile workspace, and `RELAYFILE_BASE_URL`, `RELAYFILE_TOKEN`, and `RELAYFILE_WORKSPACE` set for that fixture. The fixture must accept WebSocket bearer-header authentication and allow file creation, updates, and deletion. Seed both daily digests and set `VF_SCHEMA_PATH` to a resource schema path in that workspace (for example, `github/issues/.schema.json`).
 
 ### Isolated setup
 
 ```bash
 source scripts/feature-runbook-lib.sh
 vf_start fuse
+VF_FUSE_PID=''
+VF_REMOTE_REV=''
 vf_fuse_cleanup() {
+  local remote_status=0
+  if [[ -n "${VF_REMOTE_REV:-}" ]]; then
+    vf_remote -X DELETE -H "If-Match: $VF_REMOTE_REV" >/dev/null || remote_status=$?
+  fi
   if [[ -n "${VF_FUSE_PID:-}" ]]; then
     [[ "$(cat "$VF_CASE_ROOT/state/fuse.pid")" == "$VF_FUSE_PID" ]] || return 1
     if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then
       if command -v fusermount3 >/dev/null; then fusermount3 -u "$VF_CASE_ROOT/mount" || return 1
       elif command -v fusermount >/dev/null; then fusermount -u "$VF_CASE_ROOT/mount" || return 1
       else umount "$VF_CASE_ROOT/mount" || return 1; fi
+    elif jobs -pr | grep -Fx "$VF_FUSE_PID" >/dev/null; then
+      kill "$VF_FUSE_PID" || return 1
     fi
-    if jobs -pr | grep -Fx "$VF_FUSE_PID" >/dev/null; then kill "$VF_FUSE_PID" || return 1; fi
     wait "$VF_FUSE_PID" || [[ $? == 143 ]] || return 1
     if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then return 1; fi
   fi
+  (( remote_status == 0 )) || return 1
   vf_cleanup
 }
 trap 'vf_fuse_cleanup || { echo "FAIL teardown retained $VF_CASE_ROOT" >&2; exit 1; }' EXIT
@@ -535,15 +543,25 @@ mkdir -p "$VF_CASE_ROOT/mount"
 if [[ "${RELAYFILE_LIVE_FUSE:-0}" != 1 ]]; then vf_result SKIP fuse-virtual-artifacts-and-invalidation 'FUSE opt-in absent'; exit 0; fi
 go test ./internal/mountfuse -count=1 | tee "$VF_CASE_ROOT/unit.log"
 VF_MOUNT_BIN="${RELAYFILE_MOUNT_BIN:-relayfile-mount}"
-"$VF_MOUNT_BIN" --mode fuse --local-dir "$VF_CASE_ROOT/mount" --state-dir "$VF_CASE_ROOT/state" >"$VF_CASE_ROOT/fuse.log" 2>&1 &
+VF_FILE="$(basename "$VF_CASE_ROOT").txt"
+vf_remote() {
+  curl --fail --silent --show-error --max-time 10 -H "X-Correlation-Id: $VF_FILE" -H "Authorization: Bearer ${RELAYFILE_TOKEN:?}" \
+    "$@" "${RELAYFILE_BASE_URL:?}/v1/workspaces/${RELAYFILE_WORKSPACE:?}/fs/file?path=/$VF_FILE"
+}
+vf_put() {
+  vf_remote -X PUT -H "If-Match: $1" -H 'Content-Type: application/json' --data "$2" |
+    jq -er '.targetRevision | strings | select(length > 0)'
+}
+VF_REMOTE_REV="$(vf_put 0 '{"content":"before"}')"
+"$VF_MOUNT_BIN" --mode fuse --remote-path / --websocket=true --fuse-content-ttl 5m --local-dir "$VF_CASE_ROOT/mount" --state-dir "$VF_CASE_ROOT/state" >"$VF_CASE_ROOT/fuse.log" 2>&1 &
 VF_FUSE_PID=$!
 printf '%s\n' "$VF_FUSE_PID" >"$VF_CASE_ROOT/state/fuse.pid"
 for _ in {1..100}; do
-  if mount | grep -Fq -- "$VF_CASE_ROOT/mount"; then break; fi
+  if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then break; fi
   kill -0 "$VF_FUSE_PID" 2>/dev/null
   sleep 0.1
 done
-mount | grep -Fq -- "$VF_CASE_ROOT/mount"
+mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null
 ```
 
 ### Positive assertions
@@ -552,14 +570,34 @@ Read a normal file and each generated layout/schema/digest artifact, mutate the 
 
 ```bash
 grep -q '^ok' "$VF_CASE_ROOT/unit.log"
-test -r "$VF_CASE_ROOT/mount/LAYOUT.md"
+for artifact in LAYOUT.md "${VF_SCHEMA_PATH:?}" digests/today.md digests/yesterday.md; do
+  test -s "$VF_CASE_ROOT/mount/$artifact"
+  cat "$VF_CASE_ROOT/mount/$artifact" >/dev/null
+done
+for _ in {1..100}; do
+  if grep -Fq 'mountfuse: ws connected' "$VF_CASE_ROOT/fuse.log"; then break; fi
+  sleep 0.1
+done
+grep -Fq 'mountfuse: ws connected' "$VF_CASE_ROOT/fuse.log"
+mounted_file="$VF_CASE_ROOT/mount/$VF_FILE"
+started=$SECONDS
+[[ "$(cat "$mounted_file")" == before ]]
+updated_rev="$(vf_put "$VF_REMOTE_REV" '{"content":"after!"}')"
+[[ "$updated_rev" != "$VF_REMOTE_REV" ]]
+VF_REMOTE_REV="$updated_rev"
+until [[ "$(cat "$mounted_file")" == 'after!' ]]; do
+  (( SECONDS - started < 20 )) || exit 1
+  sleep 0.1
+done
+(( SECONDS - started < 20 ))
 ```
 
 ### Negative assertions
 
 ```bash
-if printf x >"$VF_CASE_ROOT/mount/LAYOUT.md" 2>"$VF_CASE_ROOT/readonly.err"; then exit 1; fi
-grep -Eqi 'read.?only|operation not permitted' "$VF_CASE_ROOT/readonly.err"
+export LC_ALL=C
+if { printf x >"$VF_CASE_ROOT/mount/LAYOUT.md"; } 2>"$VF_CASE_ROOT/readonly.err"; then exit 1; fi
+grep -Eqi 'Permission denied|Read-only file system|Operation not permitted' "$VF_CASE_ROOT/readonly.err"
 ```
 
 ### Cleanup
