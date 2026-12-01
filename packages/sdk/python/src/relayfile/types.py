@@ -415,14 +415,14 @@ class OperationStatusResponse:
     provider: str | None = None
     next_attempt_at: str | None = None
     last_error: str | None = None
-    # Post-delivery local error; does not change a succeeded delivery status.
-    bookkeeping_error: str | None = None
     # Terminal provider receipt data, never a new provider write payload.
     provider_result: dict[str, Any] | None = None
     correlation_id: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     completed_at: str | None = None
+    # Post-delivery local error; does not change a succeeded delivery status.
+    bookkeeping_error: str | None = None
 
 
 @dataclass

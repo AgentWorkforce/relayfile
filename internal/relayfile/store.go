@@ -3570,9 +3570,7 @@ func (s *Store) AcknowledgeWriteback(workspaceID, itemID string, ack WritebackAc
 		op.Status = "succeeded"
 		op.LastError = nil
 		op.BookkeepingError = nil
-		if op.CompletedAt == nil {
-			op.CompletedAt = &nowTS
-		}
+		op.CompletedAt = &nowTS
 		// Merge the receipt into prior terminal evidence. A provider-native Slack
 		// ts is accepted as the external id, but the receipt remains operation
 		// output and is never routed through write classification.
@@ -4516,8 +4514,9 @@ func (s *Store) processWritebackMutation(task writebackTask) bool {
 	if !ok {
 		return false
 	}
+	// An acknowledgment can complete delivery while the provider callback runs.
 	op, ok = ws.Ops[task.OpID]
-	if !ok {
+	if !ok || op.Status == "succeeded" {
 		return false
 	}
 	op.AttemptCount = attempt

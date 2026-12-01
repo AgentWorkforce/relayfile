@@ -540,3 +540,69 @@ func TestSucceededReceiptCannotBeDowngradedByFailureReplay(t *testing.T) {
 		t.Fatalf("receipt replay synthesized operations: %d", got)
 	}
 }
+
+func TestAckDuringProviderCallbackPreservesTerminalReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"late failure", errors.New("provider timeout")}, {"conflicting success", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const workspace = "ws_callback"
+			store := newExternalStore(t)
+			write := writeDraft(t, store, workspace, "/slack/channels/CTEST/messages/messages "+draftUUIDA+".json", `{"text":"fixture"}`)
+			task := writebackTask{WorkspaceID: workspace, OpID: write.OpID}
+			calls := 0
+			var terminal OperationStatus
+			store.providerWriteAction = func(WritebackAction) (map[string]any, error) {
+				calls++
+				_, err := store.AcknowledgeWriteback(workspace, write.OpID, WritebackAck{Success: true, ExternalID: "original"}, "ack")
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal, err = store.GetOperation(workspace, write.OpID)
+				if err != nil || terminal.ProviderResult["externalId"] != "original" {
+					t.Fatalf("ack receipt = %+v, %v", terminal, err)
+				}
+				return map[string]any{"externalId": "conflicting"}, tc.err
+			}
+			store.processWritebackMutation(task)
+			got, err := store.GetOperation(workspace, write.OpID)
+			if err != nil || !reflect.DeepEqual(got, terminal) {
+				t.Fatalf("late callback changed receipt: got %+v, want %+v (%v)", got, terminal, err)
+			}
+			if pending := store.GetPendingWritebacks(workspace); len(pending) != 0 {
+				t.Fatalf("pending deliveries = %+v", pending)
+			}
+			store.processWritebackMutation(task)
+			if calls != 1 {
+				t.Fatalf("provider calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestFirstSuccessReplacesFailureCompletionTime(t *testing.T) {
+	store := newExternalStore(t)
+	const workspace = "ws_completion"
+	write := writeDraft(t, store, workspace, "/slack/channels/CTEST/messages/messages "+draftUUIDA+".json", `{"text":"fixture"}`)
+	ack := func(success bool) OperationStatus {
+		t.Helper()
+		_, err := store.AcknowledgeWriteback(workspace, write.OpID, WritebackAck{Success: success}, "corr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := store.GetOperation(workspace, write.OpID)
+		if err != nil || op.CompletedAt == nil {
+			t.Fatalf("completion = %+v, %v", op, err)
+		}
+		return op
+	}
+	failure := ack(false)
+	success := ack(true)
+	if *success.CompletedAt == *failure.CompletedAt || *success.CompletedAt != success.UpdatedAt {
+		t.Fatalf("failure completed at %s, success completed at %s and updated at %s", *failure.CompletedAt, *success.CompletedAt, success.UpdatedAt)
+	}
+	if replay := ack(true); *replay.CompletedAt != *success.CompletedAt {
+		t.Fatalf("success replay changed completion time to %s", *replay.CompletedAt)
+	}
+}
