@@ -1077,7 +1077,11 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: The supplied job identifier belongs to another import.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
@@ -4954,9 +4958,10 @@ components:
           type: string
         headSha:
           type: string
+          description: Complete imports require a single path component without whitespace or separators.
         jobId:
           type: string
-          description: Optional client-supplied job identifier; generated when omitted.
+          description: Optional client-supplied job identifier. An expired active job can restart with the same identifier and import identity.
         tarballUrl:
           type: string
           format: uri
@@ -5010,7 +5015,7 @@ components:
         filesExpected:
           type: integer
           minimum: 0
-          description: Number of entries selected for complete-v1 import before write errors.
+          description: Number of entries selected for complete-v1 import, including zero for an empty archive. Available after extraction and write processing.
         sourceProfile:
           type: string
           enum: [filtered-v1, complete-v1]

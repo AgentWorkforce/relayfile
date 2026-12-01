@@ -1,0 +1,37 @@
+{
+  "id": "compact_urz12yuy5xzi",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-01T10:44:59.399Z",
+  "sourceTrajectories": [
+    "traj_mfl3wo8ta8ns"
+  ],
+  "dateRange": {
+    "start": "2026-12-01T10:42:53.103Z",
+    "end": "2026-12-01T10:44:58.050Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "default"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "naming",
+      "decisions": [
+        {
+          "question": "Use the mount path encoder convention for complete archives and preserve same-head strict markers with a revision precondition for filtered writes.",
+          "chosen": "Use the mount path encoder convention for complete archives and preserve same-head strict markers with a revision precondition for filtered writes.",
+          "reasoning": "",
+          "fromTrajectory": "traj_mfl3wo8ta8ns"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [],
+  "commits": []
+}

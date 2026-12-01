@@ -70,6 +70,7 @@ type githubTarImportSkip struct {
 // Status values match the cloud importer contract:
 // queued | fetching | importing | completed | failed.
 type githubTarImportJob struct {
+	expired       bool
 	JobID         string                     `json:"jobId"`
 	WorkspaceID   string                     `json:"workspaceId"`
 	Owner         string                     `json:"owner"`
@@ -82,7 +83,7 @@ type githubTarImportJob struct {
 	Errors        []relayfile.BulkWriteError `json:"errors"`
 	Skipped       []githubTarImportSkip      `json:"skipped"`
 	BytesWritten  int64                      `json:"bytesWritten"`
-	FilesExpected int                        `json:"filesExpected,omitempty"`
+	FilesExpected *int                       `json:"filesExpected,omitempty"`
 	SourceProfile string                     `json:"sourceProfile,omitempty"`
 	LastError     string                     `json:"lastError,omitempty"`
 	CreatedAt     string                     `json:"createdAt"`
@@ -99,7 +100,7 @@ type githubTarImportSummary struct {
 	Errors        []relayfile.BulkWriteError
 	Skipped       []githubTarImportSkip
 	BytesWritten  int64
-	FilesExpected int
+	FilesExpected *int
 	SourceProfile string
 }
 
@@ -240,6 +241,10 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "bad_request", "tarballUrl must be an HTTPS api.github.com tarball URL for the requested repository", correlationID)
 		return
 	}
+	if githubTarballCompleteSource(sourceProfile) && !validGithubSlugComponent(headSha) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid complete-v1 headSha", correlationID)
+		return
+	}
 	jobID := strings.TrimSpace(body.JobID)
 	if jobID == "" {
 		jobID = newGithubTarballJobID()
@@ -256,10 +261,12 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusConflict, "conflict", "jobId belongs to a different import", correlationID)
 			return
 		}
-		snapshot := existing.snapshot()
-		s.githubTarJobsMu.Unlock()
-		writeJSON(w, http.StatusAccepted, snapshot)
-		return
+		if !existing.expired {
+			snapshot := existing.snapshot()
+			s.githubTarJobsMu.Unlock()
+			writeJSON(w, http.StatusAccepted, snapshot)
+			return
+		}
 	}
 	if active := s.activeGithubTarballJobLocked(workspaceID, owner, repo, headSha, sourceProfile); active != nil {
 		snapshot := active.snapshot()
@@ -349,6 +356,7 @@ func (s *Server) pruneGithubTarballJobsLocked(now time.Time) {
 				if job.cancel != nil {
 					job.cancel()
 				}
+				job.expired = true
 				job.Status = "failed"
 				job.LastError = "github tarball import job expired while active"
 				job.UpdatedAt = now.Format(time.RFC3339Nano)
@@ -390,6 +398,10 @@ func (s *Server) completeGithubTarballJob(job *githubTarImportJob, summary githu
 	}
 
 	job.Status = "completed"
+	if githubTarballCompleteSource(summary.SourceProfile) && len(summary.Errors) > 0 {
+		job.Status = "failed"
+		job.LastError = summary.Errors[0].Message
+	}
 	job.Imported = summary.Imported
 	job.ErrorCount = len(summary.Errors)
 	job.Errors = summary.Errors
@@ -574,8 +586,8 @@ func githubTarballPathIgnored(repoPath, sourceProfile string) bool {
 	lowerPath := strings.ToLower(repoPath)
 	parts := strings.Split(lowerPath, "/")
 	for _, part := range parts {
-		if _, ok := githubTarballIgnoreDirs[part]; ok {
-			return !githubTarballCompleteSource(sourceProfile) || part == ".git"
+		if _, ok := githubTarballIgnoreDirs[part]; ok && (!githubTarballCompleteSource(sourceProfile) || part == ".git") {
+			return true
 		}
 	}
 	if githubTarballCompleteSource(sourceProfile) {
@@ -629,7 +641,7 @@ func normalizeGithubTarballSymlinkTarget(repoPath, target string) (string, bool)
 		return "", false
 	}
 	resolved := path.Clean(path.Join(path.Dir(repoPath), target))
-	if resolved == "." || resolved == ".." || strings.HasPrefix(resolved, "../") {
+	if resolved == ".." || strings.HasPrefix(resolved, "../") {
 		return "", false
 	}
 	return target, true
@@ -729,7 +741,9 @@ func extractGithubTarball(r io.Reader, sourceProfile string, progress func() err
 			continue
 		}
 		file := relayfile.BulkWriteFile{}
-		file.Mode = uint32(header.Mode) & 0o777
+		if completeSource {
+			file.Mode = uint32(header.Mode) & 0o777
+		}
 		if githubTarballLooksBinary(repoPath, content) {
 			file.Content = base64.StdEncoding.EncodeToString(content)
 			file.Encoding = "base64"
@@ -772,7 +786,15 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 				return summary
 			}
 		}
-		workspacePath := githubTarballWorkspacePath(owner, repo, entry.repoPath)
+		repoPath := entry.repoPath
+		if githubTarballCompleteSource(sourceProfile) {
+			parts := strings.Split(repoPath, "/")
+			for i, part := range parts {
+				parts[i] = url.PathEscape(part)
+			}
+			repoPath = strings.Join(parts, "/") + "@" + headSha + ".json"
+		}
+		workspacePath := githubTarballWorkspacePath(owner, repo, repoPath)
 		if writeErr := s.githubTarballWritePermissionError(workspaceID, workspacePath, claims); writeErr != nil {
 			summary.Errors = append(summary.Errors, relayfile.BulkWriteError{
 				Path:    workspacePath,
@@ -804,9 +826,13 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 		}
 	}
 	if githubTarballCompleteSource(sourceProfile) {
-		summary.FilesExpected = len(extraction.entries)
+		expected := len(extraction.entries)
+		summary.FilesExpected = &expected
 	}
 
+	if githubTarballCompleteSource(sourceProfile) && len(summary.Errors) > 0 {
+		return summary
+	}
 	markerPath := githubTarballCloneMarkerPath(owner, repo)
 	if writeErr := s.githubTarballWritePermissionError(workspaceID, markerPath, claims); writeErr != nil {
 		summary.Errors = append(summary.Errors, relayfile.BulkWriteError{
@@ -820,7 +846,7 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 		return summary
 	}
 	defer s.endGithubTarballWrite(job)
-	s.writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID, summary)
+	summary.Errors = append(summary.Errors, s.writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID, summary)...)
 	return summary
 }
 
@@ -883,7 +909,7 @@ func githubTarballCloneMarkerPath(owner, repo string) string {
 // writeGithubTarballCloneMarker records the imported head SHA as workspace
 // data. The marker is not counted in the import summary, but it does emit a
 // normal file event like any other provider mutation.
-func (s *Server) writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID string, summary githubTarImportSummary) {
+func (s *Server) writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID string, summary githubTarImportSummary) []relayfile.BulkWriteError {
 	marker := map[string]any{
 		"owner":      owner,
 		"repo":       repo,
@@ -901,14 +927,32 @@ func (s *Server) writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha
 		marker["jobId"] = jobID
 	}
 	content, err := json.Marshal(marker)
-	if err != nil {
-		return
-	}
 	markerPath := githubTarballCloneMarkerPath(owner, repo)
-	s.store.BulkWrite(workspaceID, []relayfile.BulkWriteFile{{
+	if err != nil {
+		return []relayfile.BulkWriteError{{Path: markerPath, Code: "internal_error", Message: err.Error()}}
+	}
+	ifMatch := ""
+	if !githubTarballCompleteSource(summary.SourceProfile) {
+		previous, readErr := s.readFile(workspaceID, "", markerPath)
+		switch readErr {
+		case nil:
+			var active struct{ HeadSha, SourceProfile string }
+			if json.Unmarshal([]byte(previous.Content), &active) == nil && active.HeadSha == headSha && githubTarballCompleteSource(active.SourceProfile) {
+				return nil
+			}
+			ifMatch = previous.Revision
+		case relayfile.ErrNotFound, relayfile.ErrForkExpired:
+			ifMatch = "0"
+		default:
+			return []relayfile.BulkWriteError{{Path: markerPath, Code: "internal_error", Message: "failed to read clone marker"}}
+		}
+	}
+	_, _, errs := s.store.BulkWrite(workspaceID, []relayfile.BulkWriteFile{{
 		Path:        markerPath,
+		IfMatch:     ifMatch,
 		ContentType: "application/json",
 		Content:     string(content),
 		Encoding:    "utf8",
 	}})
+	return errs
 }

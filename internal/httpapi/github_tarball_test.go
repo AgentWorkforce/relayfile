@@ -756,6 +756,7 @@ func TestGithubTarballFetchDeduplicatesActiveJob(t *testing.T) {
 }
 
 func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testing.T) {
+	t.Parallel()
 	store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{DisableWorkers: true})
 	t.Cleanup(store.Close)
 	server := NewServer(store)
@@ -763,7 +764,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 
 	archive := buildTestGithubTarball(t, []tarballTestEntry{
 		{path: "pax_global_header", typeflag: tar.TypeXGlobalHeader, pax: map[string]string{"comment": "archive metadata"}},
-		{path: "octo-demo-abc123/.env.example", content: []byte("A=1\n"), mode: 0o644},
+		{path: "octo-demo-abc123/.env example", content: []byte("A=1\n"), mode: 0o644},
 		{path: "octo-demo-abc123/node_modules/kept.js", content: []byte("module.exports = 1\n"), mode: 0o644},
 		{path: "octo-demo-abc123/bin/run.sh", content: []byte("#!/bin/sh\n"), mode: 0o755},
 		{path: "octo-demo-abc123/link", typeflag: tar.TypeSymlink, linkname: "bin/run.sh", mode: 0o777},
@@ -818,24 +819,27 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 		t.Fatalf("unexpected clone manifest: %s", marker.Content)
 	}
 	for _, path := range []string{
-		"/github/repos/octo/demo/contents/.env.example",
-		"/github/repos/octo/demo/contents/node_modules/kept.js",
+		"/github/repos/octo/demo/contents/.env%20example@abc123.json",
+		"/github/repos/octo/demo/contents/node_modules/kept.js@abc123.json",
 	} {
-		resp := doRequest(t, server, request{
-			method: http.MethodGet,
-			path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape(path),
-			headers: map[string]string{
-				"Authorization":    "Bearer " + token,
-				"X-Correlation-Id": "corr_tarball_complete_read",
-			},
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			resp := doRequest(t, server, request{
+				method: http.MethodGet,
+				path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape(path),
+				headers: map[string]string{
+					"Authorization":    "Bearer " + token,
+					"X-Correlation-Id": "corr_tarball_complete_read",
+				},
+			})
+			if resp.Code != http.StatusOK {
+				t.Fatalf("expected 200 reading %s, got %d (%s)", path, resp.Code, resp.Body.String())
+			}
 		})
-		if resp.Code != http.StatusOK {
-			t.Fatalf("expected 200 reading %s, got %d (%s)", path, resp.Code, resp.Body.String())
-		}
 	}
 	linkResp := doRequest(t, server, request{
 		method: http.MethodGet,
-		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/link"),
+		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/link@abc123.json"),
 		headers: map[string]string{
 			"Authorization":    "Bearer " + token,
 			"X-Correlation-Id": "corr_tarball_complete_link",
@@ -853,7 +857,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	}
 	runResp := doRequest(t, server, request{
 		method: http.MethodGet,
-		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/bin/run.sh"),
+		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/bin/run.sh@abc123.json"),
 		headers: map[string]string{
 			"Authorization":    "Bearer " + token,
 			"X-Correlation-Id": "corr_tarball_complete_mode",
@@ -872,108 +876,115 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 }
 
 func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
-	store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{DisableWorkers: true})
-	t.Cleanup(store.Close)
-	server := NewServer(store)
-	token := mustTestJWT(t, "dev-secret", "ws_tarball_stale", "Worker1", []string{"fs:read", "fs:write"}, time.Now().Add(time.Hour))
+	t.Parallel()
+	for _, retryID := range []string{"job-stale-a", "job-stale-b"} {
+		t.Run(retryID, func(t *testing.T) {
+			t.Parallel()
+			store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{DisableWorkers: true})
+			t.Cleanup(store.Close)
+			server := NewServer(store)
+			token := mustTestJWT(t, "dev-secret", "ws_tarball_stale", "Worker1", []string{"fs:read", "fs:write"}, time.Now().Add(time.Hour))
 
-	release := make(chan struct{})
-	tarballServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release
-		_, _ = w.Write(buildTestGithubTarball(t, []tarballTestEntry{{path: "octo-demo-abc123/a.txt", content: []byte("a")}}))
-	}))
-	routeGithubTarballTestRequests(t, server, tarballServer)
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
+			release := make(chan struct{})
+			tarballServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				<-release
+				_, _ = w.Write(buildTestGithubTarball(t, []tarballTestEntry{{path: "octo-demo-abc123/a.txt", content: []byte("a")}}))
+			}))
+			routeGithubTarballTestRequests(t, server, tarballServer)
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+
+			body := map[string]any{
+				"owner":         "octo",
+				"repo":          "demo",
+				"ref":           "main",
+				"headSha":       "abc123",
+				"jobId":         "job-stale-a",
+				"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
+				"sourceProfile": "complete-v1",
+			}
+			first := doRequest(t, server, request{
+				method: http.MethodPost,
+				path:   "/v1/workspaces/ws_tarball_stale/fs/import/github-tarball/fetch",
+				headers: map[string]string{
+					"Authorization":    "Bearer " + token,
+					"X-Correlation-Id": "corr_stale_a",
+					"X-GitHub-Token":   "gh-token",
+				},
+				body: body,
+			})
+			if first.Code != http.StatusAccepted {
+				t.Fatalf("expected 202 on first fetch start, got %d (%s)", first.Code, first.Body.String())
+			}
+			deadline := time.Now().Add(time.Second)
+			for {
+				server.githubTarJobsMu.Lock()
+				job := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]
+				status := ""
+				if job != nil {
+					status = job.Status
+				}
+				server.githubTarJobsMu.Unlock()
+				if status == "fetching" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("job-stale-a did not enter fetching, status=%q", status)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			server.githubTarJobsMu.Lock()
+			expired := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]
+			expired.UpdatedAt = time.Now().UTC().Add(-githubTarballActiveJobTTL - time.Second).Format(time.RFC3339Nano)
+			server.githubTarJobsMu.Unlock()
+
+			body["jobId"] = retryID
+			second := doRequest(t, server, request{
+				method: http.MethodPost,
+				path:   "/v1/workspaces/ws_tarball_stale/fs/import/github-tarball/fetch",
+				headers: map[string]string{
+					"Authorization":    "Bearer " + token,
+					"X-Correlation-Id": "corr_stale_b",
+					"X-GitHub-Token":   "gh-token",
+				},
+				body: body,
+			})
+			if second.Code != http.StatusAccepted {
+				t.Fatalf("expected 202 on replacement fetch start, got %d (%s)", second.Code, second.Body.String())
+			}
+			var replacement map[string]any
+			if err := json.NewDecoder(second.Body).Decode(&replacement); err != nil {
+				t.Fatalf("decode replacement response: %v", err)
+			}
+			if replacement["jobId"] != retryID || replacement["status"] != "queued" {
+				t.Fatalf("expected queued replacement %s, got %+v", retryID, replacement)
+			}
 			close(release)
-		}
-	})
+			next := pollGithubTarballJob(t, server, "ws_tarball_stale", retryID, token)
+			if next["status"] != "completed" {
+				t.Fatalf("replacement failed: %v", next)
+			}
 
-	body := map[string]any{
-		"owner":         "octo",
-		"repo":          "demo",
-		"ref":           "main",
-		"headSha":       "abc123",
-		"jobId":         "job-stale-a",
-		"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
-		"sourceProfile": "complete-v1",
-	}
-	first := doRequest(t, server, request{
-		method: http.MethodPost,
-		path:   "/v1/workspaces/ws_tarball_stale/fs/import/github-tarball/fetch",
-		headers: map[string]string{
-			"Authorization":    "Bearer " + token,
-			"X-Correlation-Id": "corr_stale_a",
-			"X-GitHub-Token":   "gh-token",
-		},
-		body: body,
-	})
-	if first.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 on first fetch start, got %d (%s)", first.Code, first.Body.String())
-	}
-	deadline := time.Now().Add(time.Second)
-	for {
-		server.githubTarJobsMu.Lock()
-		job := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]
-		status := ""
-		if job != nil {
-			status = job.Status
-		}
-		server.githubTarJobsMu.Unlock()
-		if status == "fetching" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("job-stale-a did not enter fetching, status=%q", status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	server.githubTarJobsMu.Lock()
-	if job := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]; job != nil {
-		job.UpdatedAt = time.Now().UTC().Add(-githubTarballActiveJobTTL - time.Second).Format(time.RFC3339Nano)
-	}
-	server.githubTarJobsMu.Unlock()
+			server.setGithubTarballJobStatus(expired, "importing")
+			if server.beginGithubTarballWrite(expired) {
+				t.Fatal("expired job admitted to write")
+			}
+			server.completeGithubTarballJob(expired, githubTarImportSummary{})
+			server.failGithubTarballJob(expired, "late failure")
+			server.githubTarJobsMu.Lock()
+			old := expired.snapshot()
+			server.githubTarJobsMu.Unlock()
+			if old.Status != "failed" || old.LastError != "github tarball import job expired while active" {
+				t.Fatalf("expiry overwritten: %v", old)
+			}
 
-	body["jobId"] = "job-stale-b"
-	second := doRequest(t, server, request{
-		method: http.MethodPost,
-		path:   "/v1/workspaces/ws_tarball_stale/fs/import/github-tarball/fetch",
-		headers: map[string]string{
-			"Authorization":    "Bearer " + token,
-			"X-Correlation-Id": "corr_stale_b",
-			"X-GitHub-Token":   "gh-token",
-		},
-		body: body,
-	})
-	if second.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 on replacement fetch start, got %d (%s)", second.Code, second.Body.String())
+		})
 	}
-	var replacement map[string]any
-	if err := json.NewDecoder(second.Body).Decode(&replacement); err != nil {
-		t.Fatalf("decode replacement response: %v", err)
-	}
-	if replacement["jobId"] != "job-stale-b" {
-		t.Fatalf("expected stale active job to be replaced by job-stale-b, got %+v", replacement)
-	}
-	close(release)
-	next := pollGithubTarballJob(t, server, "ws_tarball_stale", "job-stale-b", token)
-	if next["status"] != "completed" {
-		t.Fatalf("replacement failed: %v", next)
-	}
-	expired := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]
-	server.setGithubTarballJobStatus(expired, "importing")
-	if server.beginGithubTarballWrite(expired) {
-		t.Fatal("expired job admitted to write")
-	}
-	server.completeGithubTarballJob(expired, githubTarImportSummary{})
-	server.failGithubTarballJob(expired, "late failure")
-	old := pollGithubTarballJob(t, server, "ws_tarball_stale", "job-stale-a", token)
-	if old["status"] != "failed" || old["lastError"] != "github tarball import job expired while active" {
-		t.Fatalf("expiry overwritten: %v", old)
-	}
-
 }
 
 func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
@@ -1060,16 +1071,20 @@ func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
 }
 
 func TestGithubTarballDestinationPolicy(t *testing.T) {
+	t.Parallel()
 	server := &Server{}
 	origin := httptest.NewRequest("GET", "https://api.github.com/repos/octo/demo/tarball/main", nil)
 	if !validGithubTarballSource(origin.URL, "octo", "demo") || validGithubTarballSource(origin.URL, "octo", "other") {
 		t.Fatal("source URL must match the requested repository")
 	}
 	for _, raw := range []string{"https://archive.example/archive", "http://api.github.com/archive", "https://api.github.com:8080/archive", "https://user@api.github.com/archive"} {
-		req := httptest.NewRequest("GET", raw, nil)
-		if trustedGithubTarballURL(req.URL) || server.githubTarballFetchClient().CheckRedirect(req, []*http.Request{origin}) == nil {
-			t.Errorf("accepted destination %s", raw)
-		}
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest("GET", raw, nil)
+			if trustedGithubTarballURL(req.URL) || server.githubTarballFetchClient().CheckRedirect(req, []*http.Request{origin}) == nil {
+				t.Errorf("accepted destination %s", raw)
+			}
+		})
 	}
 	next := httptest.NewRequest("GET", "https://codeload.github.com/archive", nil)
 	next.Header.Set("Authorization", "test")
@@ -1079,6 +1094,7 @@ func TestGithubTarballDestinationPolicy(t *testing.T) {
 }
 
 func TestGithubTarballExpiryWaitsForAdmittedWrite(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	job := &githubTarImportJob{Status: "importing", UpdatedAt: now.Add(-2 * githubTarballActiveJobTTL).Format(time.RFC3339Nano)}
 	server := &Server{githubTarJobs: map[string]*githubTarImportJob{"job": job}}
@@ -1097,5 +1113,68 @@ func TestGithubTarballExpiryWaitsForAdmittedWrite(t *testing.T) {
 	server.pruneGithubTarballJobsLocked(now.Add(2 * githubTarballActiveJobTTL))
 	if job.Status != "failed" || server.beginGithubTarballWrite(job) {
 		t.Fatal("stale job was allowed a subsequent write")
+	}
+}
+
+func TestGithubTarballProfileEntries(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		profile string
+		count   int
+		mode    uint32
+	}{{"filtered-v1", 1, 0}, {"complete-v1", 3, 0755}} {
+		t.Run(tt.profile, func(t *testing.T) {
+			t.Parallel()
+			archive := buildTestGithubTarball(t, []tarballTestEntry{
+				{path: "repo/run", mode: 0755},
+				{path: "repo/node_modules/.git/config"},
+				{path: "repo/root", typeflag: tar.TypeSymlink, linkname: "."},
+				{path: "repo/pkg/root", typeflag: tar.TypeSymlink, linkname: ".."},
+			})
+			extracted, err := extractGithubTarball(bytes.NewReader(archive), tt.profile, nil)
+			if err != nil || len(extracted.entries) != tt.count || extracted.entries[0].file.Mode != tt.mode {
+				t.Fatalf("extraction = %+v, error = %v", extracted, err)
+			}
+		})
+	}
+}
+
+func TestGithubTarballCompleteMarkerOutcome(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ name, workspace, filteredHead, wantStatus, wantProfile string }{
+		{"same head", "ws", "abc", "completed", "complete-v1"},
+		{"new head", "ws", "def", "completed", ""},
+		{"store rejects marker", "", "", "failed", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{DisableWorkers: true})
+			t.Cleanup(store.Close)
+			server := NewServer(store)
+			summary := server.importGithubTarballEntries(tt.workspace, "octo", "demo", "abc", "main", "job", "complete-v1", "corr", &githubTarballExtraction{}, tokenClaims{Scopes: map[string]struct{}{"fs:write": {}}}, nil)
+			job := &githubTarImportJob{}
+			server.completeGithubTarballJob(job, summary)
+			data, err := json.Marshal(job)
+			if err != nil || !strings.Contains(string(data), `"filesExpected":0`) || job.Status != tt.wantStatus {
+				t.Fatalf("job %s error %v", data, err)
+			}
+			if tt.filteredHead == "" {
+				if job.ErrorCount != 1 {
+					t.Fatalf("missing marker error: %+v", job)
+				}
+				return
+			}
+			if errs := server.writeGithubTarballCloneMarker(tt.workspace, "octo", "demo", tt.filteredHead, "main", "filtered", githubTarImportSummary{SourceProfile: "filtered-v1"}); len(errs) > 0 {
+				t.Fatal(errs)
+			}
+			marker, err := store.ReadFile(tt.workspace, githubTarballCloneMarkerPath("octo", "demo"))
+			var active struct {
+				HeadSha, SourceProfile string
+				FilesExpected          *int
+			}
+			if err != nil || json.Unmarshal([]byte(marker.Content), &active) != nil || active.HeadSha != tt.filteredHead || active.SourceProfile != tt.wantProfile || (tt.wantProfile == "complete-v1" && (active.FilesExpected == nil || *active.FilesExpected != 0)) {
+				t.Fatalf("marker %s error %v", marker.Content, err)
+			}
+		})
 	}
 }
