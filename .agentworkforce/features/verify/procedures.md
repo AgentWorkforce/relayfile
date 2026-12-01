@@ -580,16 +580,12 @@ for _ in {1..100}; do
 done
 grep -Fq 'mountfuse: ws connected' "$VF_CASE_ROOT/fuse.log"
 mounted_file="$VF_CASE_ROOT/mount/$VF_FILE"
-started=$SECONDS
-[[ "$(cat "$mounted_file")" == before ]]
+deadline="$(node -p 'String(process.hrtime.bigint() + 20_000_000_000n)')"
+node scripts/assert-mounted-bytes.mjs "$mounted_file" before "$deadline"
 updated_rev="$(vf_put "$VF_REMOTE_REV" '{"content":"after!"}')"
 [[ "$updated_rev" != "$VF_REMOTE_REV" ]]
 VF_REMOTE_REV="$updated_rev"
-until [[ "$(cat "$mounted_file")" == 'after!' ]]; do
-  (( SECONDS - started < 20 )) || exit 1
-  sleep 0.1
-done
-(( SECONDS - started < 20 ))
+node scripts/assert-mounted-bytes.mjs "$mounted_file" 'after!' "$deadline" retry
 ```
 
 ### Negative assertions

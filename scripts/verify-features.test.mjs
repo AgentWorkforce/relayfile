@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 function runTier5({ live, requireLive = false }) {
@@ -50,4 +53,37 @@ test('runbook results remain valid one-line JSON for arbitrary details', () => {
     procedure: 'sample-procedure',
     detail,
   });
+});
+
+test('mounted byte assertions enforce read status, exact bytes and the shared deadline', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'mounted-bytes-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'fixture');
+  const cat = join(root, 'cat');
+  const run = (mode, budget = 2000) => {
+    const deadline = process.hrtime.bigint() + BigInt(budget) * 1_000_000n;
+    return spawnSync(process.execPath, [
+      'scripts/assert-mounted-bytes.mjs', file, 'after!', String(deadline), mode,
+    ], { env: { ...process.env, PATH: root + ':' + process.env.PATH }, timeout: budget + 2000 });
+  };
+  for (const mode of ['once', 'retry']) {
+    writeFileSync(cat, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+    const stalled = run(mode, 500);
+    assert.equal(stalled.status, 1);
+    assert.match(stalled.stderr.toString(), /ETIMEDOUT/);
+    writeFileSync(cat, "#!/bin/sh\nprintf 'after!'\nexit 1\n");
+    assert.equal(run(mode).status, 1);
+  }
+  rmSync(cat);
+  writeFileSync(file, 'after!\n');
+  assert.equal(run('once').status, 1);
+  assert.equal(run('retry', 500).status, 1);
+  writeFileSync(file, 'after!');
+  assert.equal(run('once').status, 0);
+  writeFileSync(cat, `#!/bin/sh
+if [ -f "$1.seen" ]; then exec /bin/cat "$1"; fi
+touch "$1.seen"
+printf before
+`, { mode: 0o755 });
+  assert.equal(run('retry').status, 0);
 });
