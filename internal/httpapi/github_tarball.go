@@ -3,6 +3,7 @@ package httpapi
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -89,6 +90,8 @@ type githubTarImportJob struct {
 	CompletedAt   string                     `json:"completedAt,omitempty"`
 
 	tarballURL string
+	cancel     context.CancelFunc
+	writing    bool
 }
 
 type githubTarImportSummary struct {
@@ -176,7 +179,7 @@ func (s *Server) handleGithubTarballImport(w http.ResponseWriter, r *http.Reques
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxGithubTarballBytes())
-	extraction, err := extractGithubTarball(r.Body, sourceProfile)
+	extraction, err := extractGithubTarball(r.Body, sourceProfile, nil)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -187,7 +190,7 @@ func (s *Server) handleGithubTarballImport(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	summary := s.importGithubTarballEntries(workspaceID, owner, repo, headSha, "", jobID, sourceProfile, correlationID, extraction, claims)
+	summary := s.importGithubTarballEntries(workspaceID, owner, repo, headSha, "", jobID, sourceProfile, correlationID, extraction, claims, nil)
 	if jobID != "" {
 		s.recordCompletedGithubTarballJob(workspaceID, owner, repo, "", headSha, jobID, summary)
 	}
@@ -233,8 +236,8 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	parsed, err := url.Parse(tarballURL)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "tarballUrl must be an absolute http(s) URL", correlationID)
+	if err != nil || !validGithubTarballSource(parsed, owner, repo) {
+		writeError(w, http.StatusBadRequest, "bad_request", "tarballUrl must be an HTTPS api.github.com tarball URL for the requested repository", correlationID)
 		return
 	}
 	jobID := strings.TrimSpace(body.JobID)
@@ -248,18 +251,25 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 	s.githubTarJobsMu.Lock()
 	s.pruneGithubTarballJobsLocked(time.Now().UTC())
 	if existing, ok := s.githubTarJobs[githubTarballJobKey(workspaceID, jobID)]; ok {
+		if existing.Owner != owner || existing.Repo != repo || existing.HeadSha != headSha || existing.SourceProfile != sourceProfile {
+			s.githubTarJobsMu.Unlock()
+			writeError(w, http.StatusConflict, "conflict", "jobId belongs to a different import", correlationID)
+			return
+		}
 		snapshot := existing.snapshot()
 		s.githubTarJobsMu.Unlock()
 		writeJSON(w, http.StatusAccepted, snapshot)
 		return
 	}
-	if active := s.activeGithubTarballJobLocked(workspaceID, owner, repo, headSha, sourceProfile, time.Now().UTC()); active != nil {
+	if active := s.activeGithubTarballJobLocked(workspaceID, owner, repo, headSha, sourceProfile); active != nil {
 		snapshot := active.snapshot()
 		s.githubTarJobsMu.Unlock()
 		writeJSON(w, http.StatusAccepted, snapshot)
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	job := &githubTarImportJob{
+		cancel:        cancel,
 		JobID:         jobID,
 		WorkspaceID:   workspaceID,
 		Owner:         owner,
@@ -278,7 +288,7 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 	snapshot := job.snapshot()
 	s.githubTarJobsMu.Unlock()
 
-	go s.runGithubTarballFetchJob(job, githubToken, correlationID, claims)
+	go s.runGithubTarballFetchJob(ctx, job, githubToken, correlationID, claims)
 
 	writeJSON(w, http.StatusAccepted, snapshot)
 }
@@ -311,7 +321,7 @@ func (j *githubTarImportJob) snapshot() githubTarImportJob {
 	return copied
 }
 
-func (s *Server) activeGithubTarballJobLocked(workspaceID, owner, repo, headSha, sourceProfile string, now time.Time) *githubTarImportJob {
+func (s *Server) activeGithubTarballJobLocked(workspaceID, owner, repo, headSha, sourceProfile string) *githubTarImportJob {
 	var active *githubTarImportJob
 	for _, job := range s.githubTarJobs {
 		if job.WorkspaceID != workspaceID || job.Owner != owner || job.Repo != repo || job.HeadSha != headSha || job.SourceProfile != sourceProfile {
@@ -319,14 +329,6 @@ func (s *Server) activeGithubTarballJobLocked(workspaceID, owner, repo, headSha,
 		}
 		switch job.Status {
 		case "queued", "fetching", "importing":
-			updatedAt, err := time.Parse(time.RFC3339Nano, job.UpdatedAt)
-			if err == nil && now.Sub(updatedAt) > githubTarballActiveJobTTL {
-				job.Status = "failed"
-				job.LastError = "github tarball import job expired while active"
-				job.UpdatedAt = now.Format(time.RFC3339Nano)
-				job.CompletedAt = job.UpdatedAt
-				continue
-			}
 			if active == nil || job.CreatedAt < active.CreatedAt {
 				active = job
 			}
@@ -341,6 +343,12 @@ func (s *Server) pruneGithubTarballJobsLocked(now time.Time) {
 		case "queued", "fetching", "importing":
 			updatedAt, err := time.Parse(time.RFC3339Nano, job.UpdatedAt)
 			if err == nil && now.Sub(updatedAt) > githubTarballActiveJobTTL {
+				if job.writing {
+					continue
+				}
+				if job.cancel != nil {
+					job.cancel()
+				}
 				job.Status = "failed"
 				job.LastError = "github tarball import job expired while active"
 				job.UpdatedAt = now.Format(time.RFC3339Nano)
@@ -360,16 +368,27 @@ func (s *Server) pruneGithubTarballJobsLocked(now time.Time) {
 	}
 }
 
-func (s *Server) setGithubTarballJobStatus(job *githubTarImportJob, status string) {
+func (s *Server) setGithubTarballJobStatus(job *githubTarImportJob, status string) bool {
 	s.githubTarJobsMu.Lock()
+	if job.CompletedAt != "" {
+		s.githubTarJobsMu.Unlock()
+		return false
+	}
+
 	job.Status = status
 	job.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	s.githubTarJobsMu.Unlock()
+	return true
 }
 
 func (s *Server) completeGithubTarballJob(job *githubTarImportJob, summary githubTarImportSummary) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	s.githubTarJobsMu.Lock()
+	if job.CompletedAt != "" {
+		s.githubTarJobsMu.Unlock()
+		return
+	}
+
 	job.Status = "completed"
 	job.Imported = summary.Imported
 	job.ErrorCount = len(summary.Errors)
@@ -386,6 +405,11 @@ func (s *Server) completeGithubTarballJob(job *githubTarImportJob, summary githu
 func (s *Server) failGithubTarballJob(job *githubTarImportJob, message string) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	s.githubTarJobsMu.Lock()
+	if job.CompletedAt != "" {
+		s.githubTarJobsMu.Unlock()
+		return
+	}
+
 	job.Status = "failed"
 	job.LastError = message
 	job.UpdatedAt = now
@@ -420,17 +444,56 @@ func (s *Server) recordCompletedGithubTarballJob(workspaceID, owner, repo, ref, 
 	s.githubTarJobsMu.Unlock()
 }
 
-func (s *Server) githubTarballFetchClient() *http.Client {
-	if s.githubTarballClient != nil {
-		return s.githubTarballClient
+func validGithubTarballSource(u *url.URL, owner, repo string) bool {
+	if !trustedGithubTarballURL(u) || !strings.EqualFold(u.Host, "api.github.com") {
+		return false
 	}
-	return &http.Client{Timeout: githubTarballFetchTimeout}
+	parts := strings.SplitN(strings.TrimPrefix(u.Path, "/"), "/", 5)
+	if len(parts) < 4 || parts[0] != "repos" || !strings.EqualFold(parts[1], owner) || !strings.EqualFold(parts[2], repo) || parts[3] != "tarball" {
+		return false
+	}
+	// A branch may contain slashes. Reject path segments that change the route.
+	for _, part := range strings.Split(u.Path, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
-func (s *Server) runGithubTarballFetchJob(job *githubTarImportJob, githubToken, correlationID string, claims tokenClaims) {
+func trustedGithubTarballURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	switch strings.ToLower(u.Host) {
+	case "api.github.com", "github.com", "codeload.github.com":
+		return true
+	}
+	return false
+}
+
+func (s *Server) githubTarballFetchClient() *http.Client {
+	client := http.Client{Timeout: githubTarballFetchTimeout}
+	if s.githubTarballClient != nil {
+		client = *s.githubTarballClient
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || !trustedGithubTarballURL(req.URL) {
+			return errors.New("disallowed GitHub tarball redirect")
+		}
+		if !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &client
+}
+
+func (s *Server) runGithubTarballFetchJob(ctx context.Context, job *githubTarImportJob, githubToken, correlationID string, claims tokenClaims) {
+	defer job.cancel()
 	s.setGithubTarballJobStatus(job, "fetching")
 
-	req, err := http.NewRequest(http.MethodGet, job.tarballURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, job.tarballURL, nil)
 	if err != nil {
 		s.failGithubTarballJob(job, "invalid tarball url: "+err.Error())
 		return
@@ -452,13 +515,21 @@ func (s *Server) runGithubTarballFetchJob(job *githubTarImportJob, githubToken, 
 
 	s.setGithubTarballJobStatus(job, "importing")
 	limited := io.LimitReader(resp.Body, s.maxGithubTarballBytes()+1)
-	extraction, err := extractGithubTarball(limited, job.SourceProfile)
+	lastProgress := time.Now()
+	progress := func() error {
+		if time.Since(lastProgress) >= time.Minute {
+			s.setGithubTarballJobStatus(job, "importing")
+			lastProgress = time.Now()
+		}
+		return ctx.Err()
+	}
+	extraction, err := extractGithubTarball(limited, job.SourceProfile, progress)
 	if err != nil {
 		s.failGithubTarballJob(job, "failed to extract gzip tarball: "+err.Error())
 		return
 	}
 
-	summary := s.importGithubTarballEntries(job.WorkspaceID, job.Owner, job.Repo, job.HeadSha, job.Ref, job.JobID, job.SourceProfile, correlationID, extraction, claims)
+	summary := s.importGithubTarballEntries(job.WorkspaceID, job.Owner, job.Repo, job.HeadSha, job.Ref, job.JobID, job.SourceProfile, correlationID, extraction, claims, job)
 	s.completeGithubTarballJob(job, summary)
 }
 
@@ -564,7 +635,7 @@ func normalizeGithubTarballSymlinkTarget(repoPath, target string) (string, bool)
 	return target, true
 }
 
-func extractGithubTarball(r io.Reader, sourceProfile string) (*githubTarballExtraction, error) {
+func extractGithubTarball(r io.Reader, sourceProfile string, progress func() error) (*githubTarballExtraction, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("invalid gzip stream: %w", err)
@@ -576,12 +647,20 @@ func extractGithubTarball(r io.Reader, sourceProfile string) (*githubTarballExtr
 	}
 	tr := tar.NewReader(gzr)
 	for {
+		if progress != nil {
+			if err := progress(); err != nil {
+				return nil, err
+			}
+		}
 		header, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("invalid tar stream: %w", err)
+		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		repoPath := normalizeGithubTarballPath(header.Name)
 		completeSource := githubTarballCompleteSource(sourceProfile)
@@ -678,7 +757,7 @@ func githubTarballWorkspacePath(owner, repo, repoPath string) string {
 // importGithubTarballEntries writes extracted entries into the workspace via
 // the store bulk-write path so every file emits a filesystem event. Each file
 // is permission-checked the same way the /fs/bulk endpoint checks writes.
-func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, ref, jobID, sourceProfile, correlationID string, extraction *githubTarballExtraction, claims tokenClaims) githubTarImportSummary {
+func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, ref, jobID, sourceProfile, correlationID string, extraction *githubTarballExtraction, claims tokenClaims, job *githubTarImportJob) githubTarImportSummary {
 	summary := githubTarImportSummary{
 		Errors:        []relayfile.BulkWriteError{},
 		Skipped:       extraction.skipped,
@@ -687,7 +766,12 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 
 	allowed := make([]relayfile.BulkWriteFile, 0, len(extraction.entries))
 	sizeByPath := make(map[string]int64, len(extraction.entries))
-	for _, entry := range extraction.entries {
+	for i, entry := range extraction.entries {
+		if job != nil && i%githubTarballBulkChunkSize == 0 {
+			if !s.setGithubTarballJobStatus(job, "importing") {
+				return summary
+			}
+		}
 		workspacePath := githubTarballWorkspacePath(owner, repo, entry.repoPath)
 		if writeErr := s.githubTarballWritePermissionError(workspaceID, workspacePath, claims); writeErr != nil {
 			summary.Errors = append(summary.Errors, relayfile.BulkWriteError{
@@ -708,7 +792,11 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 		if end > len(allowed) {
 			end = len(allowed)
 		}
+		if !s.beginGithubTarballWrite(job) {
+			return summary
+		}
 		written, results, storeErrors := s.store.BulkWrite(workspaceID, allowed[start:end])
+		s.endGithubTarballWrite(job)
 		summary.Imported += written
 		summary.Errors = append(summary.Errors, storeErrors...)
 		for _, result := range results {
@@ -728,8 +816,36 @@ func (s *Server) importGithubTarballEntries(workspaceID, owner, repo, headSha, r
 		})
 		return summary
 	}
-	s.writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID)
+	if !s.beginGithubTarballWrite(job) {
+		return summary
+	}
+	defer s.endGithubTarballWrite(job)
+	s.writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID, summary)
 	return summary
+}
+
+// Fence each store mutation against expiry. Pruning skips an in-flight write.
+func (s *Server) beginGithubTarballWrite(job *githubTarImportJob) bool {
+	if job == nil {
+		return true
+	}
+	s.githubTarJobsMu.Lock()
+	defer s.githubTarJobsMu.Unlock()
+	if job.CompletedAt != "" {
+		return false
+	}
+	job.writing = true
+	return true
+}
+
+func (s *Server) endGithubTarballWrite(job *githubTarImportJob) {
+	if job == nil {
+		return
+	}
+	s.githubTarJobsMu.Lock()
+	job.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	job.writing = false
+	s.githubTarJobsMu.Unlock()
 }
 
 func (s *Server) githubTarballWritePermissionError(workspaceID, workspacePath string, claims tokenClaims) *relayfile.BulkWriteError {
@@ -767,12 +883,16 @@ func githubTarballCloneMarkerPath(owner, repo string) string {
 // writeGithubTarballCloneMarker records the imported head SHA as workspace
 // data. The marker is not counted in the import summary, but it does emit a
 // normal file event like any other provider mutation.
-func (s *Server) writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID string) {
-	marker := map[string]string{
+func (s *Server) writeGithubTarballCloneMarker(workspaceID, owner, repo, headSha, ref, jobID string, summary githubTarImportSummary) {
+	marker := map[string]any{
 		"owner":      owner,
 		"repo":       repo,
 		"headSha":    headSha,
 		"importedAt": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if githubTarballCompleteSource(summary.SourceProfile) {
+		marker["sourceProfile"] = summary.SourceProfile
+		marker["filesExpected"] = summary.FilesExpected
 	}
 	if ref != "" {
 		marker["ref"] = ref

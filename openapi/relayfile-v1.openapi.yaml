@@ -1003,7 +1003,7 @@ paths:
         `tarballUrl` (authenticated with the `X-GitHub-Token` header when
         provided) and imports it into the workspace. Returns the job snapshot
         immediately; poll the jobs endpoint for completion. If an active job
-        already exists for the same owner/repo/headSha, that job is returned
+        already exists for the same owner/repo/headSha and source profile, that job is returned
         instead of starting a duplicate.
       security:
         - BearerAuth: [fs:write]
@@ -1035,6 +1035,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
@@ -4883,7 +4885,7 @@ components:
         filesExpected:
           type: integer
           minimum: 0
-          description: Exact imported file count for complete-v1 imports.
+          description: Number of entries selected for complete-v1 import before write errors.
         sourceProfile:
           type: string
           enum: [filtered-v1, complete-v1]
@@ -4909,7 +4911,7 @@ components:
         tarballUrl:
           type: string
           format: uri
-          description: Absolute http(s) URL of the GitHub source tarball.
+          description: HTTPS api.github.com tarball URL for the requested owner and repo. Redirects may use api.github.com, github.com, or codeload.github.com. Authorization is stripped on cross-host redirects.
         sourceProfile:
           type: string
           enum: [filtered-v1, complete-v1]
@@ -4959,7 +4961,7 @@ components:
         filesExpected:
           type: integer
           minimum: 0
-          description: Exact imported file count for complete-v1 jobs.
+          description: Number of entries selected for complete-v1 import before write errors.
         sourceProfile:
           type: string
           enum: [filtered-v1, complete-v1]

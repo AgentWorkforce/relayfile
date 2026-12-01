@@ -19,12 +19,31 @@ import (
 	"github.com/agentworkforce/relayfile/internal/relayfile"
 )
 
+type tarballTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f tarballTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func routeGithubTarballTestRequests(t *testing.T, server *Server, upstream *httptest.Server) {
+	t.Helper()
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.githubTarballClient = &http.Client{Transport: tarballTransportFunc(func(req *http.Request) (*http.Response, error) {
+		local := req.Clone(req.Context())
+		local.URL.Scheme, local.URL.Host = target.Scheme, target.Host
+		return upstream.Client().Transport.RoundTrip(local)
+	})}
+}
+
 type tarballTestEntry struct {
 	path     string
 	content  []byte
 	mode     int64
 	linkname string
 	typeflag byte
+	pax      map[string]string
 }
 
 func buildTestGithubTarball(t *testing.T, entries []tarballTestEntry) []byte {
@@ -38,15 +57,16 @@ func buildTestGithubTarball(t *testing.T, entries []tarballTestEntry) []byte {
 			typeflag = tar.TypeReg
 		}
 		mode := entry.mode
-		if mode == 0 {
+		if mode == 0 && typeflag != tar.TypeXGlobalHeader {
 			mode = 0o644
 		}
 		if err := tw.WriteHeader(&tar.Header{
-			Name:     entry.path,
-			Mode:     mode,
-			Size:     int64(len(entry.content)),
-			Typeflag: typeflag,
-			Linkname: entry.linkname,
+			PAXRecords: entry.pax,
+			Name:       entry.path,
+			Mode:       mode,
+			Size:       int64(len(entry.content)),
+			Typeflag:   typeflag,
+			Linkname:   entry.linkname,
 		}); err != nil {
 			t.Fatalf("write tar header: %v", err)
 		}
@@ -592,7 +612,7 @@ func TestGithubTarballFetchImportJobLifecycle(t *testing.T) {
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(archive)
 	}))
-	t.Cleanup(tarballServer.Close)
+	routeGithubTarballTestRequests(t, server, tarballServer)
 
 	startResp := doRequest(t, server, request{
 		method: http.MethodPost,
@@ -608,7 +628,7 @@ func TestGithubTarballFetchImportJobLifecycle(t *testing.T) {
 			"ref":        "main",
 			"headSha":    "abc123",
 			"jobId":      "job-fetch-1",
-			"tarballUrl": tarballServer.URL + "/repos/octo/demo/tarball/main",
+			"tarballUrl": "https://api.github.com/repos/octo/demo/tarball/main",
 		},
 	})
 	if startResp.Code != http.StatusAccepted {
@@ -669,7 +689,7 @@ func TestGithubTarballFetchDeduplicatesActiveJob(t *testing.T) {
 		<-release
 		_, _ = w.Write(archive)
 	}))
-	t.Cleanup(tarballServer.Close)
+	routeGithubTarballTestRequests(t, server, tarballServer)
 	t.Cleanup(func() {
 		select {
 		case <-release:
@@ -684,7 +704,7 @@ func TestGithubTarballFetchDeduplicatesActiveJob(t *testing.T) {
 		"ref":        "main",
 		"headSha":    "abc123",
 		"jobId":      "job-dedupe-a",
-		"tarballUrl": tarballServer.URL + "/tarball",
+		"tarballUrl": "https://api.github.com/repos/octo/demo/tarball/main",
 	}
 	first := doRequest(t, server, request{
 		method: http.MethodPost,
@@ -722,6 +742,12 @@ func TestGithubTarballFetchDeduplicatesActiveJob(t *testing.T) {
 		t.Fatalf("expected duplicate start to return active job job-dedupe-a, got %+v", duplicate)
 	}
 
+	body["jobId"] = "job-dedupe-a"
+	body["sourceProfile"] = "complete-v1"
+	conflict := doRequest(t, server, request{method: http.MethodPost, path: "/v1/workspaces/ws_tarball_dedupe/fs/import/github-tarball/fetch", headers: map[string]string{"Authorization": "Bearer " + token, "X-Correlation-Id": "corr_conflict"}, body: body})
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("incompatible job retry: %d %s", conflict.Code, conflict.Body.String())
+	}
 	close(release)
 	job := pollGithubTarballJob(t, server, "ws_tarball_dedupe", "job-dedupe-a", token)
 	if job["status"] != "completed" {
@@ -736,6 +762,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	token := mustTestJWT(t, "dev-secret", "ws_tarball_complete", "Worker1", []string{"fs:read", "fs:write"}, time.Now().Add(time.Hour))
 
 	archive := buildTestGithubTarball(t, []tarballTestEntry{
+		{path: "pax_global_header", typeflag: tar.TypeXGlobalHeader, pax: map[string]string{"comment": "archive metadata"}},
 		{path: "octo-demo-abc123/.env.example", content: []byte("A=1\n"), mode: 0o644},
 		{path: "octo-demo-abc123/node_modules/kept.js", content: []byte("module.exports = 1\n"), mode: 0o644},
 		{path: "octo-demo-abc123/bin/run.sh", content: []byte("#!/bin/sh\n"), mode: 0o755},
@@ -745,7 +772,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(archive)
 	}))
-	t.Cleanup(tarballServer.Close)
+	routeGithubTarballTestRequests(t, server, tarballServer)
 
 	startResp := doRequest(t, server, request{
 		method: http.MethodPost,
@@ -761,7 +788,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 			"ref":           "main",
 			"headSha":       "abc123",
 			"jobId":         "job-complete-1",
-			"tarballUrl":    tarballServer.URL + "/repos/octo/demo/tarball/main",
+			"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
 			"sourceProfile": "complete-v1",
 		},
 	})
@@ -774,6 +801,21 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	}
 	if job["sourceProfile"] != "complete-v1" || int(job["filesExpected"].(float64)) != 4 || int(job["imported"].(float64)) != 4 {
 		t.Fatalf("unexpected complete-v1 accounting: %+v", job)
+	}
+	marker, err := store.ReadFile("ws_tarball_complete", githubTarballCloneMarkerPath("octo", "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		SourceProfile string
+		FilesExpected *int
+		HeadSha       string
+	}
+	if err := json.Unmarshal([]byte(marker.Content), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.SourceProfile != "complete-v1" || manifest.FilesExpected == nil || *manifest.FilesExpected != 4 || manifest.HeadSha != "abc123" {
+		t.Fatalf("unexpected clone manifest: %s", marker.Content)
 	}
 	for _, path := range []string{
 		"/github/repos/octo/demo/contents/.env.example",
@@ -840,7 +882,7 @@ func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
 		<-release
 		_, _ = w.Write(buildTestGithubTarball(t, []tarballTestEntry{{path: "octo-demo-abc123/a.txt", content: []byte("a")}}))
 	}))
-	t.Cleanup(tarballServer.Close)
+	routeGithubTarballTestRequests(t, server, tarballServer)
 	t.Cleanup(func() {
 		select {
 		case <-release:
@@ -855,7 +897,7 @@ func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
 		"ref":           "main",
 		"headSha":       "abc123",
 		"jobId":         "job-stale-a",
-		"tarballUrl":    tarballServer.URL + "/tarball",
+		"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
 		"sourceProfile": "complete-v1",
 	}
 	first := doRequest(t, server, request{
@@ -915,6 +957,23 @@ func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
 	if replacement["jobId"] != "job-stale-b" {
 		t.Fatalf("expected stale active job to be replaced by job-stale-b, got %+v", replacement)
 	}
+	close(release)
+	next := pollGithubTarballJob(t, server, "ws_tarball_stale", "job-stale-b", token)
+	if next["status"] != "completed" {
+		t.Fatalf("replacement failed: %v", next)
+	}
+	expired := server.githubTarJobs[githubTarballJobKey("ws_tarball_stale", "job-stale-a")]
+	server.setGithubTarballJobStatus(expired, "importing")
+	if server.beginGithubTarballWrite(expired) {
+		t.Fatal("expired job admitted to write")
+	}
+	server.completeGithubTarballJob(expired, githubTarImportSummary{})
+	server.failGithubTarballJob(expired, "late failure")
+	old := pollGithubTarballJob(t, server, "ws_tarball_stale", "job-stale-a", token)
+	if old["status"] != "failed" || old["lastError"] != "github tarball import job expired while active" {
+		t.Fatalf("expiry overwritten: %v", old)
+	}
+
 }
 
 func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
@@ -957,7 +1016,7 @@ func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
 	tarballServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such tarball", http.StatusNotFound)
 	}))
-	t.Cleanup(tarballServer.Close)
+	routeGithubTarballTestRequests(t, server, tarballServer)
 
 	startResp := doRequest(t, server, request{
 		method: http.MethodPost,
@@ -972,7 +1031,7 @@ func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
 			"repo":       "demo",
 			"headSha":    "abc123",
 			"jobId":      "job-fetch-404",
-			"tarballUrl": tarballServer.URL + "/missing",
+			"tarballUrl": "https://api.github.com/repos/octo/demo/tarball/missing",
 		},
 	})
 	if startResp.Code != http.StatusAccepted {
@@ -997,5 +1056,46 @@ func TestGithubTarballFetchValidationAndFailure(t *testing.T) {
 	})
 	if unknown.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown job, got %d (%s)", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestGithubTarballDestinationPolicy(t *testing.T) {
+	server := &Server{}
+	origin := httptest.NewRequest("GET", "https://api.github.com/repos/octo/demo/tarball/main", nil)
+	if !validGithubTarballSource(origin.URL, "octo", "demo") || validGithubTarballSource(origin.URL, "octo", "other") {
+		t.Fatal("source URL must match the requested repository")
+	}
+	for _, raw := range []string{"https://archive.example/archive", "http://api.github.com/archive", "https://api.github.com:8080/archive", "https://user@api.github.com/archive"} {
+		req := httptest.NewRequest("GET", raw, nil)
+		if trustedGithubTarballURL(req.URL) || server.githubTarballFetchClient().CheckRedirect(req, []*http.Request{origin}) == nil {
+			t.Errorf("accepted destination %s", raw)
+		}
+	}
+	next := httptest.NewRequest("GET", "https://codeload.github.com/archive", nil)
+	next.Header.Set("Authorization", "test")
+	if err := server.githubTarballFetchClient().CheckRedirect(next, []*http.Request{origin}); err != nil || next.Header.Get("Authorization") != "" {
+		t.Fatal("expected unauthenticated codeload redirect", err)
+	}
+}
+
+func TestGithubTarballExpiryWaitsForAdmittedWrite(t *testing.T) {
+	now := time.Now().UTC()
+	job := &githubTarImportJob{Status: "importing", UpdatedAt: now.Add(-2 * githubTarballActiveJobTTL).Format(time.RFC3339Nano)}
+	server := &Server{githubTarJobs: map[string]*githubTarImportJob{"job": job}}
+	if !server.beginGithubTarballWrite(job) {
+		t.Fatal("active job could not start its write")
+	}
+	server.pruneGithubTarballJobsLocked(now)
+	if job.Status != "importing" {
+		t.Fatalf("job expired during an admitted write: %s", job.Status)
+	}
+	server.endGithubTarballWrite(job)
+	server.pruneGithubTarballJobsLocked(now)
+	if job.Status != "importing" {
+		t.Fatal("completed chunk did not refresh job progress")
+	}
+	server.pruneGithubTarballJobsLocked(now.Add(2 * githubTarballActiveJobTTL))
+	if job.Status != "failed" || server.beginGithubTarballWrite(job) {
+		t.Fatal("stale job was allowed a subsequent write")
 	}
 }
