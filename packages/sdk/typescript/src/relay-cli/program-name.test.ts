@@ -41,7 +41,7 @@ async function programNameSeenByBinary(
 ): Promise<string> {
   const chunks: Buffer[] = []
   await createRelayCliSurface({
-    resolve: { binDirs: [echoEnvBinDir()] },
+    resolve: { binDirs: [echoEnvBinDir()], resolveFrom: [] },
     skipCloudPreflight: true,
     ...(env ? { env } : {})
   }).run(["status"], {

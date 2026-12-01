@@ -7,3 +7,5 @@ Relayfile turns connected work tools into a shared file tree. Agents can read wh
 ## Get started
 
 Start with the [Agent Relay getting-started guide](https://agentrelay.com/docs/getting-started). See the [repository guide](docs/repository-guide.md) for hosted integrations, local mounts, SDKs and development.
+
+[Feature catalog and verification runbook](.agentworkforce/features/README.md)
