@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,75 +172,6 @@ func TestHealthyWebSocketAvoidsStopTheWorldReconcile(t *testing.T) {
 			t.Fatalf("unhealthy real-time cycle %d did not fall back to reconcile", cycle)
 		}
 	}
-}
-
-func TestObserverPrintsFragmentLaunchURL(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	clearRelayfileEnv(t)
-	token := testJWTWithWorkspace("ws_observer")
-	t.Setenv("RELAYFILE_TOKEN", token)
-	t.Setenv("RELAYFILE_SERVER", "https://api.example.test")
-
-	var stdout bytes.Buffer
-	if err := run([]string{"observer", "--no-open", "--url", "https://files.example.test/app"}, strings.NewReader(""), &stdout, &stdout); err != nil {
-		t.Fatalf("run observer failed: %v", err)
-	}
-
-	launchURL := strings.TrimSpace(stdout.String())
-	parsed, err := url.Parse(launchURL)
-	if err != nil {
-		t.Fatalf("parse observer url failed: %v", err)
-	}
-	if parsed.Scheme != "https" || parsed.Host != "files.example.test" || parsed.Path != "/app" {
-		t.Fatalf("unexpected observer url: %s", parsed.String())
-	}
-	fragment := parseBrowserFragment(t, launchURL)
-	if fragment.Get("baseUrl") != "https://api.example.test" {
-		t.Fatalf("expected baseUrl fragment, got %q", fragment.Get("baseUrl"))
-	}
-	if fragment.Get("workspaceId") != "ws_observer" {
-		t.Fatalf("expected workspaceId fragment, got %q", fragment.Get("workspaceId"))
-	}
-	if fragment.Get("token") != token {
-		t.Fatalf("expected token fragment to match")
-	}
-}
-
-func TestBuildObserverURLDefaultsToHostedRouterPath(t *testing.T) {
-	got, err := buildObserverURL("", "https://api.example.test", "test-token", "ws_observer")
-	if err != nil {
-		t.Fatalf("build observer url failed: %v", err)
-	}
-
-	parsed, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("parse observer url failed: %v", err)
-	}
-	if parsed.Scheme != "https" || parsed.Host != "agentrelay.com" || parsed.Path != "/observer/file" {
-		t.Fatalf("unexpected default observer url: %s", parsed.String())
-	}
-
-	fragment := parseBrowserFragment(t, got)
-	if fragment.Get("baseUrl") != "https://api.example.test" {
-		t.Fatalf("expected browser-decoded baseUrl fragment, got %q", fragment.Get("baseUrl"))
-	}
-}
-
-func parseBrowserFragment(t *testing.T, rawURL string) url.Values {
-	t.Helper()
-
-	_, rawFragment, ok := strings.Cut(rawURL, "#")
-	if !ok {
-		t.Fatalf("expected observer url to include a fragment: %s", rawURL)
-	}
-	if strings.Contains(rawFragment, "%25") {
-		t.Fatalf("observer fragment appears double-encoded: %s", rawFragment)
-	}
-	fragment, err := url.ParseQuery(rawFragment)
-	if err != nil {
-		t.Fatalf("parse observer fragment failed: %v", err)
-	}
-	return fragment
 }
 
 func TestQuickStartUsesProjectNameGitHubAndLocalMountDefaults(t *testing.T) {
@@ -428,7 +358,6 @@ func TestHelpFlagPrintsUsageForCommandsAndSubcommands(t *testing.T) {
 		{name: "stop", args: []string{"stop", "-h"}, want: "Usage: relayfile stop"},
 		{name: "off alias", args: []string{"off", "-h"}, want: "Usage: relayfile stop"},
 		{name: "logs", args: []string{"logs", "-h"}, want: "Usage: relayfile logs"},
-		{name: "observer", args: []string{"observer", "-h"}, want: "Usage: relayfile observer"},
 	}
 
 	for _, tc := range cases {
@@ -1655,10 +1584,15 @@ func TestSetupCreatesWorkspaceConnectsIntegrationAndSkipsMount(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_test" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			if got := r.URL.Query().Get("connectionId"); got != "conn_123" {
+			switch got := r.URL.Query().Get("connectionId"); got {
+			case "":
+				// Pre-mint baseline poll: nothing is connected yet.
+				_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","connectionMatched":false}`))
+			case "conn_123":
+				_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_123"}`))
+			default:
 				t.Fatalf("unexpected connectionId: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -2028,7 +1962,7 @@ func TestSetupJiraRunsSitePickerAfterFreshConnect(t *testing.T) {
 			_, _ = w.Write([]byte(`{"connectionId":"conn_jira","connectLink":"","backend":"nango"}`))
 		case "/api/v1/workspaces/ws_123/integrations/jira/status":
 			seen["status"] = true
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_jira"}`))
 		case "/api/v1/workspaces/ws_123/integrations/jira/accessible-resources":
 			seen["accessible-resources"] = true
 			_, _ = w.Write([]byte(`{"ok":true,"resources":[{"id":"cloud-1","url":"https://foo.atlassian.net","name":"Foo"}]}`))
@@ -2121,10 +2055,15 @@ func TestIntegrationConnectRefreshesCloudAccessTokenAndReusesWorkspace(t *testin
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			if got := r.URL.Query().Get("connectionId"); got != "conn_789" {
+			switch got := r.URL.Query().Get("connectionId"); got {
+			case "":
+				// Pre-mint baseline poll: nothing is connected yet.
+				_, _ = w.Write([]byte(`{"ready":false,"state":"pending","connectionMatched":false}`))
+			case "conn_789":
+				_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_789"}`))
+			default:
 				t.Fatalf("unexpected connectionId: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true}`))
 		case "/v1/workspaces/ws_123/sync/status":
 			seen["sync"] = true
 			t.Fatalf("integration connect should not poll sync status unless --wait-sync is set")
@@ -2203,7 +2142,7 @@ func TestIntegrationConnectWaitSyncPreservesInitialSyncGate(t *testing.T) {
 			_, _ = w.Write([]byte(`{"connectLink":"https://connect.test/notion","connectionId":"conn_789","backend":"composio"}`))
 		case "/api/v1/workspaces/ws_123/integrations/notion/status":
 			seen["status"] = true
-			_, _ = w.Write([]byte(`{"ready":true}`))
+			_, _ = w.Write([]byte(`{"ready":true,"connectionMatched":true,"currentConnectionId":"conn_789"}`))
 		case "/v1/workspaces/ws_123/sync/status":
 			seen["sync"] = true
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
@@ -2247,6 +2186,7 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 	localDir := t.TempDir()
 	var seenConnectionScopedStatus atomic.Bool
 	var seenWorkspaceStatus atomic.Bool
+	var minted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -2254,6 +2194,7 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 			if r.Method != http.MethodPost {
 				t.Fatalf("expected connect POST, got %s", r.Method)
 			}
+			minted.Store(true)
 			_, _ = w.Write([]byte(`{"connectLink":"https://connect.test/github","connectionId":"conn_session","backend":"nango"}`))
 		case "/api/v1/workspaces/ws_123/integrations/github/status":
 			switch r.URL.Query().Get("connectionId") {
@@ -2261,6 +2202,11 @@ func TestConnectCloudIntegrationAcceptsWorkspaceScopedGitHubStatus(t *testing.T)
 				seenConnectionScopedStatus.Store(true)
 				_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","connectionId":"conn_session"}`))
 			case "":
+				if !minted.Load() {
+					// Pre-mint baseline: the workspace-scoped row does not exist yet.
+					_, _ = w.Write([]byte(`{"ready":false,"state":"not_connected","provider":"github"}`))
+					return
+				}
 				seenWorkspaceStatus.Store(true)
 				_, _ = w.Write([]byte(`{"ready":false,"state":"oauth_connected","provider":"github","connectionId":"conn_actual"}`))
 			default:
@@ -3174,19 +3120,61 @@ func TestMountMirrorsRepeatedRemotePathsUnderScopedLayout(t *testing.T) {
 	}
 }
 
-func TestMountRejectsRepeatedRemotePathsWithoutScopedLayout(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	clearRelayfileEnv(t)
+func TestMountRejectsRepeatedRemotePathsWithOneMessageForEveryLayout(t *testing.T) {
+	var messages []string
+	for _, layoutArgs := range [][]string{
+		nil,
+		{"--local-layout", mountscope.LayoutExact},
+		{"--local-layout", mountscope.LayoutScoped},
+	} {
+		t.Setenv("HOME", t.TempDir())
+		clearRelayfileEnv(t)
+		t.Setenv("RELAYFILE_REMOTE_PATH", "")
+		t.Setenv("RELAYFILE_MOUNT_PATHS_FILE", "")
+		localRoot := filepath.Join(t.TempDir(), "mirror")
+		// An active mount holds the start lock for its lifetime; the
+		// multi-path refusal must not be masked by the lock error.
+		releaseLock, lockErr := acquireMountStartLock(localRoot)
+		if lockErr != nil {
+			t.Fatalf("hold mount-start lock: %v", lockErr)
+		}
 
-	err := run([]string{
-		"mount", "ws_demo", t.TempDir(),
-		"--token", testJWTWithWorkspace("ws_demo"),
-		"--remote-path", "/github",
-		"--remote-path", "/slack",
-		"--once",
-	}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "--local-layout=scoped") {
-		t.Fatalf("expected scoped-layout guidance, got %v", err)
+		args := append([]string{
+			"mount", "ws_demo", localRoot,
+			"--token", testJWTWithWorkspace("ws_demo"),
+			"--remote-path", "/github",
+			"--remote-path", "/slack",
+			"--once",
+		}, layoutArgs...)
+		err := run(args, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+		releaseLock()
+		if err == nil ||
+			!strings.Contains(err.Error(), "multiple remote paths (/github, /slack) are temporarily unavailable") ||
+			!strings.Contains(err.Error(), "pass one --remote-path (or a --paths-file with one root)") ||
+			strings.Contains(err.Error(), "require --local-layout") {
+			t.Fatalf("%v: expected one multi-path refusal with a single-path remedy, got %v", layoutArgs, err)
+		}
+		if _, statErr := os.Stat(localRoot); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%v: multi-path refusal initialized mirror: %v", layoutArgs, statErr)
+		}
+		messages = append(messages, err.Error())
+	}
+	for _, message := range messages[1:] {
+		if message != messages[0] {
+			t.Fatalf("multi-path refusal differs by layout:\n%s\n%s", messages[0], message)
+		}
+	}
+}
+
+func TestMountHelpDoesNotOfferExactLayoutForMultiplePaths(t *testing.T) {
+	var buf bytes.Buffer
+	printMountHelp(&buf)
+	got := buf.String()
+	if strings.Contains(got, "required with multiple remote paths") {
+		t.Fatalf("mount --help still claims exact layout supports multiple remote paths:\n%s", got)
+	}
+	if !strings.Contains(got, "one path; multiple paths need") {
+		t.Fatalf("mount --help does not explain the single-path limit:\n%s", got)
 	}
 }
 
@@ -4777,7 +4765,7 @@ func agentRelayCloudLoginStub(t *testing.T, apiURL, accessToken string) string {
 		t.Fatalf("stage login stub payload: %v", err)
 	}
 	return fmt.Sprintf(`
-if [ "$*" = "cloud login --no-open" ] || [ "$*" = "cloud login" ]; then
+if [ "$*" = "cloud login --device" ] || [ "$*" = "cloud login" ]; then
   mkdir -p '%s'
   cp '%s' '%s'
   chmod 600 '%s'
@@ -5214,7 +5202,7 @@ func TestLoginCanProvisionSeparateWorkspaceForMessagingOnlyRelaycastWorkspace(t 
 	resolverFailure := agentRelayResolver404Error(workspaceKey, relayfileCLITestFixture(t, "cloud-workspace-not-found.json"))
 	writeAgentRelayCloudAuthForTest(t, cloud.URL, "cld_access")
 	installFakeAgentRelay(t, fmt.Sprintf(`
-if [ "$*" = "cloud login --no-open" ]; then
+if [ "$*" = "cloud login --device" ]; then
   echo "agent-relay login ok"
   exit 0
 fi
@@ -7695,10 +7683,14 @@ exit 2
 		t.Fatalf("read fake agent-relay log failed: %v", err)
 	}
 	gotLog := strings.TrimSpace(string(logBytes))
-	for _, want := range []string{"cloud login --no-open", "workspace active --json"} {
+	for _, want := range []string{"cloud login --device", "workspace active --json"} {
 		if !strings.Contains(gotLog, want) {
 			t.Fatalf("expected agent-relay %s call, got %q", want, string(logBytes))
 		}
+	}
+	// `agent-relay cloud login` rejects --no-open; it must be mapped to --device.
+	if strings.Contains(gotLog, "--no-open") {
+		t.Fatalf("relayfile must not forward --no-open to agent-relay, got %q", string(logBytes))
 	}
 	// The cloud session is read from the canonical credential file, so the CLI
 	// must never be asked for it.
@@ -9538,7 +9530,7 @@ func newConnectJiraTestServer(t *testing.T, sites []accessibleResourceEntry, cho
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"jira","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_jira"}`))
 		case r.URL.Path == "/api/v1/workspaces/ws_123/integrations/jira/accessible-resources":
 			seen["accessible-resources"]++
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
@@ -9804,7 +9796,7 @@ func TestIntegrationConnectNonAtlassianSkipsPicker(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"github","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"github","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_github"}`))
 		case r.URL.Path == "/v1/workspaces/ws_123/sync/status":
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
 				t.Fatalf("unexpected sync Authorization: %q", got)
@@ -9860,7 +9852,7 @@ func TestIntegrationConnectKeepsSelectedWorkspaceAndUsesJoinedRelayWorkspaceForS
 			if got := r.Header.Get("Authorization"); got != "Bearer cld_new" {
 				t.Fatalf("unexpected status Authorization: %q", got)
 			}
-			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"slack","backend":"nango"}`))
+			_, _ = w.Write([]byte(`{"ready":true,"state":"ready","provider":"slack","backend":"nango","connectionMatched":true,"currentConnectionId":"conn_slack"}`))
 		case "/v1/workspaces/rw_7ccfea89/sync/status":
 			if got := r.Header.Get("Authorization"); got != "Bearer rf_join" {
 				t.Fatalf("unexpected sync Authorization: %q", got)

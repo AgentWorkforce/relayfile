@@ -16,6 +16,20 @@ func TestPlanRequiresScopedLayoutForMultiplePaths(t *testing.T) {
 	}
 }
 
+func TestValidateSingleRemotePath(t *testing.T) {
+	for _, paths := range [][]string{nil, {"/"}, {"/github"}} {
+		if err := ValidateSingleRemotePath(paths); err != nil {
+			t.Fatalf("ValidateSingleRemotePath(%v) = %v, want nil", paths, err)
+		}
+	}
+	err := ValidateSingleRemotePath(NormalizePaths([]string{"/github", "/slack", "/github/repos"}, "/"))
+	if err == nil ||
+		!strings.Contains(err.Error(), "multiple remote paths (/github, /slack) are temporarily unavailable") ||
+		!strings.Contains(err.Error(), "pass one --remote-path (or a --paths-file with one root)") {
+		t.Fatalf("expected single-path remedy, got %v", err)
+	}
+}
+
 func TestPlanRejectsWorkspaceRootWithScopedLayout(t *testing.T) {
 	_, err := Plan(t.TempDir(), LayoutScoped, []string{"/"}, "/", "")
 	if err == nil || !strings.Contains(err.Error(), "has no isolated child root") || !strings.Contains(err.Error(), "--local-layout=exact") {
@@ -299,6 +313,8 @@ func TestProviderRootMatchesPublicProviderStorage(t *testing.T) {
 		"slack-sage":             "slack",
 		"slack-my-senior-dev":    "slack-msd",
 		"slack-nightcto":         "slack-nightcto",
+		"gitlab-pat":             "gitlab",
+		"gitlab-group-token":     "gitlab",
 		"  SLACK-MY-SENIOR-DEV ": "slack-msd",
 	} {
 		if got := ProviderRoot(provider); got != want {
@@ -309,10 +325,12 @@ func TestProviderRootMatchesPublicProviderStorage(t *testing.T) {
 
 func TestNormalizeProviderIDOwnsPublicAliases(t *testing.T) {
 	for provider, want := range map[string]string{
-		"github":        "github",
-		"slack":         "slack",
-		"slack-sage":    "slack",
-		"  SLACK-SAGE ": "slack",
+		"github":             "github",
+		"slack":              "slack",
+		"slack-sage":         "slack",
+		"gitlab-pat":         "gitlab",
+		"gitlab-group-token": "gitlab",
+		"  SLACK-SAGE ":      "slack",
 	} {
 		if got := NormalizeProviderID(provider); got != want {
 			t.Fatalf("NormalizeProviderID(%q) = %q, want %q", provider, got, want)

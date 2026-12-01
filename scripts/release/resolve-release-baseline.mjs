@@ -42,7 +42,6 @@ export const RELEASE_PACKAGE_PATHS = [
   "packages/client/package.json",
   "packages/agents/package.json",
   "packages/cli/package.json",
-  "packages/file-observer/package.json",
   "packages/local-mount/package.json",
   "packages/mount-darwin-arm64/package.json",
   "packages/mount-darwin-x64/package.json",
@@ -70,7 +69,6 @@ export const RELEASE_COMMIT_PATHS = new Set([
   "packages/client/CHANGELOG.md",
   "packages/agents/CHANGELOG.md",
   "packages/cli/CHANGELOG.md",
-  "packages/file-observer/CHANGELOG.md",
   "packages/local-mount/CHANGELOG.md",
 ]);
 
@@ -562,8 +560,10 @@ export function verifyReleaseTagAttestation({
           artifact,
           "--repo",
           repository,
-          "--signer-repo",
-          repository,
+          // gh >= 2.101 rejects --signer-repo alongside --signer-workflow, and
+          // the error was swallowed below, so no release verified. The signer
+          // workflow names the repository as well as the workflow, so it is
+          // the stricter of the two identity checks; nothing is relaxed.
           "--signer-workflow",
           `${repository}/${workflowPath}`,
           "--source-digest",
@@ -593,7 +593,13 @@ export function verifyReleaseTagAttestation({
     })
       ? attestation
       : null;
-  } catch {
+  } catch (error) {
+    // Still untrusted, but say why: a silent failure here pinned every
+    // release baseline to package.json without anyone noticing.
+    const detail = String(error?.stderr ?? error?.message ?? "").trim();
+    console.error(
+      `release attestation for ${candidate.tag} did not verify${detail ? `: ${detail.slice(0, 300)}` : ""}`,
+    );
     return null;
   } finally {
     rmSync(directory, { recursive: true, force: true });

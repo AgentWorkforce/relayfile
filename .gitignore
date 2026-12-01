@@ -74,10 +74,10 @@ opencode.json
 site/node_modules/
 site/dist/
 
-# observer
-.next/
-packages/file-observer/out/
 packages/agents/dist
 .scratch/
 .agentworkforce/
 packages/**/.claude/
+
+# Backend-neutral conformance evidence is uploaded by CI, never committed.
+artifacts/conformance/

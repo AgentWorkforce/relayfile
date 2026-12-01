@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"mime"
 	"net"
 	"net/http"
@@ -50,7 +51,7 @@ var (
 	ErrCheckpointNonConverged       = errors.New("local and durable Relayfile state did not converge")
 	checkpointSessionPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
 	checkpointRevisionPattern       = regexp.MustCompile(`^(?:0|rev_[0-9]+)$`)
-	checkpointEventCursorPattern    = regexp.MustCompile(`^(?:0|evt_[0-9]+)$`)
+	checkpointEventCursorPattern    = regexp.MustCompile(`^(?:0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$`)
 	mountCorrelationIDPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`)
 )
 
@@ -179,6 +180,14 @@ const (
 	// #1499/#1516 non-convergence loop). Must stay strictly under
 	// defaultBootstrapIdleTimeout.
 	defaultExportTimeout = 45 * time.Second
+	// defaultGithubTarSeedTimeout bounds the retained GitHub archive seed with
+	// its own deadline. The seed performs several reads and then one atomic tar
+	// download without reporting applied-file progress; if it consumes the
+	// outer bootstrap idle window, the resumable tree fallback never gets a
+	// live parent context in the same cycle. Agent37 raises the outer idle
+	// window to 240s, leaving two minutes for the fallback to establish and
+	// persist its first checkpoint when this 120s seed deadline fires.
+	defaultGithubTarSeedTimeout = 120 * time.Second
 	// defaultOutboxFlushTimeout bounds a durable writeback/outbox flush with
 	// its OWN deadline derived from rootCtx (see outboxContext), independent of
 	// the tiny per-cycle RELAYFILE_MOUNT_TIMEOUT. A small outbound write (e.g. a
@@ -191,7 +200,7 @@ const (
 	defaultIncrementalReadNotReadyTTL = 5 * time.Minute
 	defaultCursorResolutionAttempts   = 3
 	defaultCursorRetryBaseDelay       = 250 * time.Millisecond
-	defaultBootstrapReadWorkers       = 16
+	defaultBootstrapReadWorkers       = 4
 	// Bulk bootstrap reads deliberately match the tree checkpoint size. One
 	// request therefore replaces at most 32 point reads without creating a new
 	// unbounded response surface. The decoded aggregate stays below 32 MiB and
@@ -205,7 +214,7 @@ const (
 	defaultBulkReadMaxPathBytes           = 4096
 	defaultBulkReadMaxPathsBytes          = 32 << 10
 	defaultBulkReadMaxRequestBytes  int64 = 64 << 10
-	defaultIncrementalReadWorkers         = 16
+	defaultIncrementalReadWorkers         = 4
 	defaultReceiptSettlementWorkers       = 16
 	// fullTreeTraversalDepth bounds each tree request so the client can see and
 	// prune a reserved .relay directory before the server reaches deep
@@ -326,13 +335,18 @@ type HTTPError struct {
 	Code       string
 	Message    string
 	Action     string
+	Reason     string
 }
 
 func (e *HTTPError) Error() string {
-	if e.Code != "" {
-		return fmt.Sprintf("http %d %s: %s", e.StatusCode, e.Code, e.Message)
+	reason := ""
+	if e.Reason != "" {
+		reason = " (reason: " + e.Reason + ")"
 	}
-	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
+	if e.Code != "" {
+		return fmt.Sprintf("http %d %s: %s%s", e.StatusCode, e.Code, e.Message, reason)
+	}
+	return fmt.Sprintf("http %d: %s%s", e.StatusCode, e.Message, reason)
 }
 
 // MalformedPaginationError reports a server response that cannot make a
@@ -525,6 +539,14 @@ type RemoteFile struct {
 	Content     string `json:"content"`
 	Encoding    string `json:"encoding,omitempty"`
 	ContentHash string `json:"contentHash,omitempty"`
+	// Semantics carries structured file semantics — for `.relayfile.acl`
+	// markers this is the authoritative permissions list, which the Content
+	// field may not contain.
+	Semantics *RemoteFileSemantics `json:"semantics,omitempty"`
+}
+
+type RemoteFileSemantics struct {
+	Permissions []string `json:"permissions,omitempty"`
 }
 
 type BulkReadFileError struct {
@@ -623,6 +645,17 @@ type RemoteClient interface {
 	MergeFile(ctx context.Context, workspaceID, path, strategy, baseRevision, baseContent, content, contentType string) (MergeResult, error)
 }
 
+// descendingEventClient is an optional extension used when a bootstrap needs
+// the event cursor for one specific file. Implementations must honor
+// newest-first pagination. Newer Relayfile servers support this directly,
+// which lets the mount find a recently-written clone sentinel from the tip
+// instead of walking the retained feed from its oldest page. Keep this
+// optional so older/custom RemoteClient implementations remain
+// source-compatible.
+type descendingEventClient interface {
+	ListEventsDescending(ctx context.Context, workspaceID, provider, cursor string, limit int) (EventFeed, error)
+}
+
 // bulkReadClient is optional so custom RemoteClient implementations and old
 // servers remain source-compatible. The mount only falls back to ReadFile when
 // the server explicitly answers 501 bulk_read_unsupported; ordinary 404s,
@@ -706,11 +739,13 @@ type GithubWorkingTreeSeedRequest struct {
 	HeadSHA       string
 	SourceProfile string
 	Gzip          bool
+	SourceArchive bool
 }
 
 type GithubWorkingTreeTar struct {
-	Body        io.ReadCloser
-	ContentType string
+	Body            io.ReadCloser
+	ContentType     string
+	StripComponents int
 }
 
 type LazyMaterializeClient interface {
@@ -931,6 +966,23 @@ func (c *HTTPClient) ListEvents(ctx context.Context, workspaceID, provider, curs
 	if limit > 0 {
 		q.Set("limit", fmt.Sprintf("%d", limit))
 	}
+	var out EventFeed
+	err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/workspaces/%s/fs/events?%s", url.PathEscape(workspaceID), q.Encode()), nil, nil, &out)
+	return out, err
+}
+
+func (c *HTTPClient) ListEventsDescending(ctx context.Context, workspaceID, provider, cursor string, limit int) (EventFeed, error) {
+	q := url.Values{}
+	if strings.TrimSpace(provider) != "" {
+		q.Set("provider", strings.TrimSpace(provider))
+	}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	q.Set("direction", "desc")
 	var out EventFeed
 	err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/workspaces/%s/fs/events?%s", url.PathEscape(workspaceID), q.Encode()), nil, nil, &out)
 	return out, err
@@ -1239,6 +1291,9 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 	if !seed.Gzip {
 		q.Set("gzip", "0")
 	}
+	if seed.SourceArchive {
+		q.Set("sourceArchive", "1")
+	}
 	requestPath := fmt.Sprintf("/v1/workspaces/%s/fs/export?%s", url.PathEscape(workspaceID), q.Encode())
 
 	authRefreshTried := false
@@ -1261,10 +1316,18 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 			return GithubWorkingTreeTar{}, err
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			stripComponents, stripErr := parseTarStripComponents(
+				resp.Header.Get("X-Relayfile-Tar-Strip-Components"),
+			)
+			if stripErr != nil {
+				_ = resp.Body.Close()
+				return GithubWorkingTreeTar{}, stripErr
+			}
 			c.logHTTPStatus(http.MethodGet, requestPath, resp.StatusCode, resp.Header.Get("Retry-After"), attempt)
 			return GithubWorkingTreeTar{
-				Body:        resp.Body,
-				ContentType: resp.Header.Get("Content-Type"),
+				Body:            resp.Body,
+				ContentType:     resp.Header.Get("Content-Type"),
+				StripComponents: stripComponents,
 			}, nil
 		}
 		payloadBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -1289,14 +1352,30 @@ func (c *HTTPClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID
 			Code    string `json:"code"`
 			Message string `json:"message"`
 			Action  string `json:"action"`
+			Details struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
 		}
 		_ = json.Unmarshal(payloadBytes, &errPayload)
 		return GithubWorkingTreeTar{}, &HTTPError{
 			StatusCode: resp.StatusCode,
 			Code:       errPayload.Code,
 			Message:    errPayload.Message,
+			Reason:     errPayload.Details.Reason,
 		}
 	}
+}
+
+func parseTarStripComponents(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	value, err := strconv.Atoi(trimmed)
+	if err != nil || value != 1 {
+		return 0, fmt.Errorf("invalid X-Relayfile-Tar-Strip-Components value %q", raw)
+	}
+	return value, nil
 }
 
 func (c *HTTPClient) LazyMaterialize(ctx context.Context, workspaceID, owner, repo string) error {
@@ -1449,6 +1528,9 @@ func (c *HTTPClient) doBytesWithLimit(ctx context.Context, method, requestPath s
 			Code    string `json:"code"`
 			Message string `json:"message"`
 			Action  string `json:"action"`
+			Details struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
 		}
 		_ = json.Unmarshal(payloadBytes, &errPayload)
 
@@ -1494,6 +1576,7 @@ func (c *HTTPClient) doBytesWithLimit(ctx context.Context, method, requestPath s
 			Code:       errPayload.Code,
 			Message:    errPayload.Message,
 			Action:     errPayload.Action,
+			Reason:     errPayload.Details.Reason,
 		}
 	}
 }
@@ -1535,14 +1618,17 @@ func (c *HTTPClient) refreshTokenAfterUnauthorized(attemptedToken string) bool {
 }
 
 type SyncerOptions struct {
-	WorkspaceID   string
-	RemoteRoot    string
-	LocalRoot     string
-	StateFile     string
-	StateDir      string
-	MountKind     string
-	ValidateState bool
-	EventProvider string
+	// ObjectCacheRoot overrides the content-addressed cache directory. The
+	// default HTTP mount cache is ~/.relayfile/cache/objects.
+	ObjectCacheRoot string
+	WorkspaceID     string
+	RemoteRoot      string
+	LocalRoot       string
+	StateFile       string
+	StateDir        string
+	MountKind       string
+	ValidateState   bool
+	EventProvider   string
 	// ScopedChild identifies a Syncer whose local root is one child beneath a
 	// catalog root. Provider paths that resemble catalog-only artifacts are
 	// ordinary content there; exact mounts keep those artifacts reserved.
@@ -1601,6 +1687,12 @@ type SyncerOptions struct {
 	// RELAYFILE_EXPORT_TIMEOUT, default 45s; values >= bootstrapIdleTimeout are
 	// clamped below it so the fall-through always fires before the watchdog.
 	ExportTimeout time.Duration
+	// GithubTarSeedTimeout bounds the retained GitHub archive seed with its OWN
+	// deadline derived from the bootstrap ctx. When it expires while the parent
+	// remains live, the syncer falls through to pullRemoteFullTree in the same
+	// cycle. 0 uses RELAYFILE_GITHUB_TAR_SEED_TIMEOUT, default 120s; it is
+	// clamped below the active bootstrap idle/hard-cap window.
+	GithubTarSeedTimeout time.Duration
 	// OutboxFlushTimeout bounds a durable writeback/outbox flush with its OWN
 	// deadline derived from RootCtx (see outboxContext), so the tiny per-cycle
 	// RELAYFILE_MOUNT_TIMEOUT that bounds a mirror cycle cannot starve an
@@ -1747,6 +1839,7 @@ func formatBytes(value uint64) string {
 
 type Syncer struct {
 	client               RemoteClient
+	objectCache          *objectCache
 	workspace            string
 	remoteRoot           string
 	localRoot            string
@@ -1787,6 +1880,11 @@ type Syncer struct {
 	localMutationMu           sync.Mutex
 	websocket                 bool
 	rootCtx                   context.Context
+	backgroundCtx             context.Context
+	backgroundCancel          context.CancelFunc
+	backgroundMu              sync.Mutex
+	backgroundClosed          bool
+	backgroundWG              sync.WaitGroup
 	wsConn                    *websocket.Conn
 	wsCancel                  context.CancelFunc
 	wsNextAttempt             time.Time
@@ -1798,6 +1896,7 @@ type Syncer struct {
 	wsLastPingAt              time.Time
 	listenerHeartbeatAt       time.Time
 	bulkFlushThreshold        int
+	bulkUploadConcurrency     int
 	mode                      string
 	interval                  time.Duration
 	fullPullEvery             int
@@ -1805,6 +1904,7 @@ type Syncer struct {
 	bootstrapMaxFilesPerCycle int
 	cursorTimeout             time.Duration
 	exportTimeout             time.Duration
+	githubTarSeedTimeout      time.Duration
 	outboxFlushTimeout        time.Duration
 	bootstrapTimeout          time.Duration
 	bootstrapIdleTimeout      time.Duration
@@ -1852,10 +1952,20 @@ type Syncer struct {
 	circuit               *CloudErrorCircuit
 	maxOutboxAttempts     int
 	nowFn                 func() time.Time
+
+	// retainPushLocalScan asks pushLocal to keep its hash-only scan in
+	// lastPushLocalScan so a one-shot caller can derive the public state from
+	// it instead of re-hashing the whole tree (PushLocalAndFlushOnce).
+	retainPushLocalScan bool
+	lastPushLocalScan   map[string]localSnapshot
+
 	// Test seam for proving that background local-tree hashing yields the
 	// real-time state lock. Production uses readLocalSnapshot directly.
 	readLocalSnapshotFn func(string, bool) (localSnapshot, error)
 	checkpointTestHook  func(string)
+	// checkpointDeferred records a coalesced checkpoint that could not be
+	// scheduled because shutdown already began; Close flushes it synchronously.
+	checkpointDeferred bool
 	// credExpiresAt is the RFC3339 expiry of the delegated access token,
 	// set by the CLI layer via SetCredentialExpiry and included in the
 	// public state as credExpiresInSecs so operators get advance warning.
@@ -2005,7 +2115,13 @@ type mountState struct {
 	// from FilesSynced because denied, skipped, and already-materialized files
 	// do not all advance that progress counter in the same way.
 	BootstrapStrictFilesSeen int `json:"bootstrapStrictFilesSeen,omitempty"`
-	BootstrapFilesTotal      int `json:"bootstrapFilesTotal,omitempty"`
+	// BootstrapAclMarkers durably records live `.relayfile.acl` rows observed
+	// during a resumable strict traversal. The count persists across cycles
+	// (BootstrapStrictFilesSeen), so the marker evidence must too — otherwise
+	// a resume that started after the marker's page would lose the only proof
+	// that an undercount is ACL-filtered rather than corrupt.
+	BootstrapAclMarkers []string `json:"bootstrapAclMarkers,omitempty"`
+	BootstrapFilesTotal int      `json:"bootstrapFilesTotal,omitempty"`
 	// BootstrapFilesTotalUnavailable is persisted once traversal prunes a
 	// reserved runtime subtree. The server's total includes those descendants,
 	// but the mount intentionally never enumerates them, so retaining that
@@ -2510,6 +2626,10 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 	if exportTimeout <= 0 {
 		exportTimeout = defaultExportTimeout
 	}
+	githubTarSeedTimeout := resolveDurationEnv(opts.GithubTarSeedTimeout, "RELAYFILE_GITHUB_TAR_SEED_TIMEOUT", defaultGithubTarSeedTimeout, opts.Logger)
+	if githubTarSeedTimeout <= 0 {
+		githubTarSeedTimeout = defaultGithubTarSeedTimeout
+	}
 	outboxFlushTimeout := resolveDurationEnv(opts.OutboxFlushTimeout, "RELAYFILE_OUTBOX_TIMEOUT", defaultOutboxFlushTimeout, opts.Logger)
 	if outboxFlushTimeout <= 0 {
 		outboxFlushTimeout = defaultOutboxFlushTimeout
@@ -2522,18 +2642,24 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 	// RELAYFILE_BOOTSTRAP_TIMEOUT would otherwise cancel the parent ctx before
 	// the export sub-deadline, defeating the same-cycle tree fall-through and
 	// re-creating the #1499/#1516 stall loop).
-	maxExportTimeout := bootstrapIdleTimeout * 3 / 4
+	maxBootstrapSubdeadline := bootstrapIdleTimeout * 3 / 4
 	if bootstrapTimeout > 0 {
 		hardCapMax := bootstrapTimeout * 3 / 4
-		if maxExportTimeout <= 0 || hardCapMax < maxExportTimeout {
-			maxExportTimeout = hardCapMax
+		if maxBootstrapSubdeadline <= 0 || hardCapMax < maxBootstrapSubdeadline {
+			maxBootstrapSubdeadline = hardCapMax
 		}
 	}
-	if maxExportTimeout > 0 && exportTimeout > maxExportTimeout {
+	if maxBootstrapSubdeadline > 0 && exportTimeout > maxBootstrapSubdeadline {
 		if opts.Logger != nil {
-			opts.Logger.Printf("clamping exportTimeout from %s to %s (must stay strictly under the active bootstrap window — no-progress watchdog %s, hard cap %s — so the export yields to the resumable tree pull before the bootstrap ctx is canceled)", exportTimeout, maxExportTimeout, bootstrapIdleTimeout, bootstrapTimeout)
+			opts.Logger.Printf("clamping exportTimeout from %s to %s (must stay strictly under the active bootstrap window — no-progress watchdog %s, hard cap %s — so the export yields to the resumable tree pull before the bootstrap ctx is canceled)", exportTimeout, maxBootstrapSubdeadline, bootstrapIdleTimeout, bootstrapTimeout)
 		}
-		exportTimeout = maxExportTimeout
+		exportTimeout = maxBootstrapSubdeadline
+	}
+	if maxBootstrapSubdeadline > 0 && githubTarSeedTimeout > maxBootstrapSubdeadline {
+		if opts.Logger != nil {
+			opts.Logger.Printf("clamping githubTarSeedTimeout from %s to %s (must stay strictly under the active bootstrap window — no-progress watchdog %s, hard cap %s — so the seed yields to the resumable tree pull before the bootstrap ctx is canceled)", githubTarSeedTimeout, maxBootstrapSubdeadline, bootstrapIdleTimeout, bootstrapTimeout)
+		}
+		githubTarSeedTimeout = maxBootstrapSubdeadline
 	}
 	readNotReadyTTL := resolveDurationEnv(opts.IncrementalReadNotReadyTTL, "RELAYFILE_INCREMENTAL_READ_NOT_READY_TTL", defaultIncrementalReadNotReadyTTL, opts.Logger)
 	if readNotReadyTTL <= 0 {
@@ -2609,8 +2735,19 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		}
 	}
 	githubWorkingTree := detectGithubWorkingTreeMount(remoteRoot)
+	var cache *objectCache
+	if root := strings.TrimSpace(opts.ObjectCacheRoot); root != "" {
+		cache = &objectCache{root: root}
+	} else if _, ok := client.(*HTTPClient); ok {
+		cache = defaultObjectCache()
+	}
+	// Create the owned lifecycle context only after every constructor path that
+	// can still return an error. From here it is transferred directly to the
+	// Syncer and released by Close.
+	backgroundCtx, backgroundCancel := context.WithCancel(rootCtx)
 	return &Syncer{
 		client:                    client,
+		objectCache:               cache,
 		workspace:                 workspace,
 		remoteRoot:                remoteRoot,
 		localRoot:                 localRoot,
@@ -2628,9 +2765,12 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		websocket:                 websocketEnabled,
 		recoverStartupDrift:       true,
 		rootCtx:                   rootCtx,
+		backgroundCtx:             backgroundCtx,
+		backgroundCancel:          backgroundCancel,
 		logger:                    opts.Logger,
 		denialLogPath:             filepath.Join(localRoot, ".relay", "permissions-denied.log"),
 		bulkFlushThreshold:        bulkFlushThreshold,
+		bulkUploadConcurrency:     bulkUploadConcurrencyFromEnv(opts.Logger),
 		mode:                      strings.TrimSpace(opts.Mode),
 		pullOnly:                  normalizeSyncMode(opts.SyncMode) == "pull-only",
 		writeOnly:                 normalizeSyncMode(opts.SyncMode) == "write-only",
@@ -2640,6 +2780,7 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		bootstrapMaxFilesPerCycle: bootstrapMaxFilesPerCycle,
 		cursorTimeout:             cursorTimeout,
 		exportTimeout:             exportTimeout,
+		githubTarSeedTimeout:      githubTarSeedTimeout,
 		outboxFlushTimeout:        outboxFlushTimeout,
 		bootstrapTimeout:          bootstrapTimeout,
 		bootstrapIdleTimeout:      bootstrapIdleTimeout,
@@ -2666,6 +2807,78 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 			Files:       map[string]trackedFile{},
 		},
 	}, nil
+}
+
+// Close cancels and joins every deferred receipt and checkpoint writer owned by
+// the Syncer. Callers must stop admitting foreground work before calling Close.
+// Close is idempotent and does not return until no owned background task can
+// write beneath the mount root.
+func (s *Syncer) Close() {
+	if s == nil {
+		return
+	}
+	s.backgroundMu.Lock()
+	if !s.backgroundClosed {
+		s.backgroundClosed = true
+		if s.backgroundCancel != nil {
+			s.backgroundCancel()
+		}
+	}
+	s.backgroundMu.Unlock()
+	// A websocket reader owns a second receive goroutine and may be blocked in
+	// the transport even after its context is canceled. Closing the connection
+	// wakes that read; both goroutines are joined through backgroundWG below.
+	s.ResetWebSocket()
+
+	// Prevent a pending checkpoint timer from becoming a writer after shutdown.
+	// Timers whose callbacks already started remain counted in backgroundWG and
+	// are joined below.
+	s.checkpointMu.Lock()
+	s.checkpointVersion++
+	if s.checkpointTimer != nil && s.checkpointTimer.Stop() {
+		s.backgroundWG.Done()
+		s.checkpointDeferred = true
+	}
+	s.checkpointTimer = nil
+	s.checkpointStarted = time.Time{}
+	s.checkpointMu.Unlock()
+
+	s.backgroundWG.Wait()
+
+	// A coalesced checkpoint that was still pending (or was requested while
+	// workers drained) must not be discarded: it carries private recovery
+	// state the next mount reads before its first reconcile. Flush it once,
+	// synchronously, now that no background writer remains.
+	s.checkpointMu.Lock()
+	flush := s.checkpointDeferred
+	s.checkpointDeferred = false
+	s.checkpointMu.Unlock()
+	if flush {
+		s.mu.Lock()
+		err := s.savePrivateState()
+		s.mu.Unlock()
+		if err != nil {
+			s.logf("final local-write checkpoint failed during shutdown: %v", err)
+		}
+	}
+}
+
+func (s *Syncer) startBackground(run func(context.Context)) bool {
+	s.backgroundMu.Lock()
+	defer s.backgroundMu.Unlock()
+	if s.backgroundClosed {
+		return false
+	}
+	ctx := s.backgroundCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.backgroundWG.Add(1)
+	go func() {
+		defer s.backgroundWG.Done()
+		run(ctx)
+	}()
+	return true
 }
 
 // Circuit returns the cloud-error breaker for tests and status reporters.
@@ -2859,6 +3072,12 @@ func (s *Syncer) PushLocalAndFlushOnce(ctx context.Context) error {
 	if err := s.loadState(); err != nil {
 		return err
 	}
+	s.retainPushLocalScan = true
+	s.lastPushLocalScan = nil
+	defer func() {
+		s.retainPushLocalScan = false
+		s.lastPushLocalScan = nil
+	}()
 	conflicted, err := s.pushLocal(ctx)
 	if err != nil {
 		s.markSyncError(err)
@@ -2884,6 +3103,14 @@ func (s *Syncer) PushLocalAndFlushOnce(ctx context.Context) error {
 		return err
 	}
 	s.markSyncSuccess()
+	if s.lastPushLocalScan != nil {
+		// pushLocal just walked and hashed the tree. Reuse that scan rather
+		// than hashing every file a third time. The public state reads only
+		// presence and skip status from it, and the flush can remove local
+		// files (e.g. materializeSchemaInvalid deletes a rejected new draft),
+		// so first drop entries whose files have since vanished.
+		return s.saveStateWithLocalFiles(s.dropVanishedPushScanEntries(s.lastPushLocalScan))
+	}
 	return s.saveState()
 }
 
@@ -3152,7 +3379,7 @@ func (s *Syncer) HandbackCheckpoint(ctx context.Context, consumed CheckpointSeal
 	// requiring a second (impossible) transition.
 	if prepared.Status == "released" {
 		if prepared.SealID != consumed.SealID || prepared.WorkspaceID != s.workspace || prepared.Root != "/" || prepared.SessionID != consumed.SessionID || prepared.Generation != consumed.Generation ||
-			prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(prepared.EventCursor)) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || strings.TrimSpace(prepared.ReleasedAt) == "" || prepared.SourceResumedAt != "" {
+			prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(prepared.EventCursor) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || strings.TrimSpace(prepared.ReleasedAt) == "" || prepared.SourceResumedAt != "" {
 			return CheckpointSealOwnership{}, health, fmt.Errorf("%w: server returned a changed released handback replay", ErrCheckpointNonConverged)
 		}
 		for _, raw := range []string{prepared.PreparedAt, prepared.ReleasedAt} {
@@ -3171,7 +3398,7 @@ func (s *Syncer) HandbackCheckpoint(ctx context.Context, consumed CheckpointSeal
 		return prepared, health, nil
 	}
 	if prepared.Status != "prepared" || prepared.SealID != consumed.SealID || prepared.WorkspaceID != s.workspace || prepared.Root != "/" || prepared.SessionID != consumed.SessionID || prepared.Generation != consumed.Generation ||
-		prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(prepared.EventCursor)) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || prepared.ReleasedAt != "" || prepared.SourceResumedAt != "" {
+		prepared.Digest != secondDigest || !checkpointEventCursorPattern.MatchString(prepared.EventCursor) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(prepared.WorkspaceRevision)) || prepared.ConsumedAt != consumed.ConsumedAt || strings.TrimSpace(prepared.PreparedAt) == "" || prepared.ReleasedAt != "" || prepared.SourceResumedAt != "" {
 		return CheckpointSealOwnership{}, health, fmt.Errorf("%w: server returned a changed handback preparation", ErrCheckpointNonConverged)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(prepared.PreparedAt)); err != nil {
@@ -3342,7 +3569,7 @@ func (s *Syncer) VerifyCheckpointOwnership(ctx context.Context, proof Checkpoint
 	}
 	if proof.Status != "source-resumed" || strings.TrimSpace(proof.SealID) == "" || proof.WorkspaceID != s.workspace || proof.Root != "/" || s.remoteRoot != "/" ||
 		!checkpointSessionPattern.MatchString(strings.TrimSpace(proof.SessionID)) || proof.Generation == 0 || !validCheckpointDigestString(proof.Digest) ||
-		!checkpointRevisionPattern.MatchString(strings.TrimSpace(proof.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(proof.EventCursor)) ||
+		!checkpointRevisionPattern.MatchString(strings.TrimSpace(proof.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(proof.EventCursor) ||
 		strings.TrimSpace(proof.ReleasedAt) == "" || strings.TrimSpace(proof.SourceResumedAt) == "" {
 		return verification, fmt.Errorf("%w: malformed or mismatched source-resume proof", ErrCheckpointNonConverged)
 	}
@@ -3405,7 +3632,7 @@ func (s *Syncer) VerifyCheckpointOwnership(ctx context.Context, proof Checkpoint
 
 func validateConsumedCheckpointReceipt(seal CheckpointSeal) error {
 	if strings.TrimSpace(seal.SealID) == "" || strings.TrimSpace(seal.SealToken) != "" || strings.TrimSpace(seal.WorkspaceID) == "" || seal.Root != "/" ||
-		!checkpointSessionPattern.MatchString(strings.TrimSpace(seal.SessionID)) || seal.Generation == 0 || !validCheckpointDigestString(seal.Digest) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(seal.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(strings.TrimSpace(seal.EventCursor)) || strings.TrimSpace(seal.ConsumedAt) == "" {
+		!checkpointSessionPattern.MatchString(strings.TrimSpace(seal.SessionID)) || seal.Generation == 0 || !validCheckpointDigestString(seal.Digest) || !checkpointRevisionPattern.MatchString(strings.TrimSpace(seal.WorkspaceRevision)) || !checkpointEventCursorPattern.MatchString(seal.EventCursor) || strings.TrimSpace(seal.ConsumedAt) == "" {
 		return errors.New("receipt must be an exact consumed full-root seal without sealToken")
 	}
 	for _, raw := range []string{seal.IssuedAt, seal.ExpiresAt, seal.ConsumedAt} {
@@ -4010,12 +4237,7 @@ func (s *Syncer) flushSelectedOutboxRecords(ctx context.Context, records []outbo
 	}
 	flushCtx, cancel := s.outboxContext(ctx)
 	defer cancel()
-	for _, chunk := range chunkOutboxRecords(due, maxWritebackBatchBytes()) {
-		if err := s.flushOutboxRecordChunk(flushCtx, chunk, conflicted, settleReceipts, unlockDuringUpload); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.flushOutboxChunks(flushCtx, chunkOutboxRecords(due, maxWritebackBatchBytes()), conflicted, settleReceipts, unlockDuringUpload)
 }
 
 func (s *Syncer) flushDueOutboxRecords(ctx context.Context, conflicted map[string]struct{}) error {
@@ -4063,19 +4285,190 @@ func (s *Syncer) flushOutboxRecords(ctx context.Context, conflicted map[string]s
 	// writeback mid-flight and leave it retrying for minutes (see outboxContext).
 	flushCtx, cancel := s.outboxContext(ctx)
 	defer cancel()
-	for _, chunk := range chunkOutboxRecords(due, maxWritebackBatchBytes()) {
-		if err := s.flushOutboxRecordChunk(flushCtx, chunk, conflicted, settleReceipts, false); err != nil {
-			return err
+	return s.flushOutboxChunks(flushCtx, chunkOutboxRecords(due, maxWritebackBatchBytes()), conflicted, settleReceipts, false)
+}
+
+// flushOutboxChunks flushes chunks in order. With a single chunk, a
+// concurrency of 1, or unlockDuringUpload (the watcher path, whose state lock
+// handoff is per request), it is the original serial loop.
+//
+// Otherwise it pipelines up to bulkUploadConcurrency POSTs while keeping
+// every state transition serial and in chunk order on the calling goroutine,
+// which holds s.mu throughout:
+//
+//   - prepare (receipt settlement, capability gate) runs under s.mu, in order;
+//   - only the immutable request upload runs on a worker goroutine;
+//   - responses are applied under s.mu strictly in chunk order, so acks,
+//     failures, backoff and conflict handling see the same sequence as the
+//     serial loop, and a record is acked only after the server confirmed it;
+//   - a chunk sharing any path with an in-flight chunk waits for it, so two
+//     commands for one path are never in flight together;
+//   - completed uploads (not only the head) are inspected before every
+//     refill: a transport error or a failed receipt stops dispatch for good,
+//     and a completed chunk with per-path errors pauses dispatch until it has
+//     been applied, so no chunk is sent once a failure is observable (the
+//     serial loop's stop-on-first-error). Uploads already in flight are
+//     still applied, so a write the server accepted is acked, not re-sent.
+func (s *Syncer) flushOutboxChunks(ctx context.Context, chunks [][]outboxRecord, conflicted map[string]struct{}, settleReceipts, unlockDuringUpload bool) error {
+	limit := s.bulkUploadConcurrencyValue()
+	if len(chunks) <= 1 || limit <= 1 || unlockDuringUpload {
+		for _, chunk := range chunks {
+			if err := s.flushOutboxRecordChunk(ctx, chunk, conflicted, settleReceipts, unlockDuringUpload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type uploadResult struct {
+		response BulkWriteResponse
+		err      error
+	}
+	type inflightChunk struct {
+		upload  outboxChunkUpload
+		paths   []string
+		started time.Time
+		done    chan uploadResult
+		result  *uploadResult // set once the upload has completed
+	}
+	var (
+		queue        []*inflightChunk
+		inflightBy   = map[string]int{}
+		next         int
+		firstErr     error
+		stopDispatch bool
+	)
+	conflictsInflight := func(chunk []outboxRecord) bool {
+		for _, record := range chunk {
+			if inflightBy[normalizeRemotePath(record.RemotePath)] > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	// observeCompleted collects every upload that has already finished —
+	// not only the head — so a failure is acted on before any refill. It
+	// returns true while dispatch must pause: a completed chunk carries
+	// per-path errors whose handling (applied in order) may still fail the
+	// flush. A transport error always fails its chunk, so it stops dispatch
+	// for good, exactly as the serial loop stops at the first failed chunk.
+	observeCompleted := func() (hold bool) {
+		for _, item := range queue {
+			if item.result == nil {
+				select {
+				case result := <-item.done:
+					item.result = &result
+				default:
+					continue
+				}
+			}
+			if item.result.err != nil {
+				stopDispatch = true
+			}
+			if len(item.result.response.Errors) > 0 || item.result.response.ErrorCount > 0 {
+				hold = true
+			}
+		}
+		return hold
+	}
+	for {
+		for next < len(chunks) && len(queue) < limit && !conflictsInflight(chunks[next]) {
+			if hold := observeCompleted(); hold || stopDispatch {
+				break
+			}
+			chunk := chunks[next]
+			next++
+			upload, done, err := s.prepareOutboxChunkUpload(ctx, chunk, settleReceipts)
+			if done {
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					stopDispatch = true
+				}
+				continue
+			}
+			if upload.firstErr != nil {
+				// A receipt in this chunk already failed; the chunk's own new
+				// records still upload (as in the serial loop), but nothing
+				// after it may be sent.
+				stopDispatch = true
+			}
+			item := &inflightChunk{upload: upload, started: time.Now(), done: make(chan uploadResult, 1)}
+			for _, record := range upload.records {
+				path := normalizeRemotePath(record.RemotePath)
+				item.paths = append(item.paths, path)
+				inflightBy[path]++
+			}
+			queue = append(queue, item)
+			go func(files []BulkWriteFile, done chan<- uploadResult) {
+				response, err := s.client.WriteFilesBulk(ctx, s.workspace, files)
+				done <- uploadResult{response: response, err: err}
+			}(upload.files, item.done)
+		}
+		if len(queue) == 0 {
+			break
+		}
+		head := queue[0]
+		queue = queue[1:]
+		if head.result == nil {
+			result := <-head.done
+			head.result = &result
+		}
+		result := *head.result
+		for _, path := range head.paths {
+			if inflightBy[path]--; inflightBy[path] <= 0 {
+				delete(inflightBy, path)
+			}
+		}
+		s.traceLatency("bulk_response", head.started, "records", len(head.upload.records))
+		if err := s.applyOutboxChunkResponse(ctx, head.upload, result.response, result.err, conflicted, settleReceipts); err != nil && firstErr == nil {
+			firstErr = err
+			stopDispatch = true
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Syncer) flushOutboxRecordChunk(ctx context.Context, records []outboxRecord, conflicted map[string]struct{}, settleReceipts, unlockDuringUpload bool) error {
 	traceStarted := time.Now()
+	upload, done, err := s.prepareOutboxChunkUpload(ctx, records, settleReceipts)
+	if done {
+		return err
+	}
+	var response BulkWriteResponse
+	if unlockDuringUpload {
+		// The watcher has already persisted immutable outbox records, so the
+		// network wait no longer needs exclusive access to mount state. Let the
+		// WebSocket apply loop materialize peer edits while our own POST is in
+		// flight; reacquire before interpreting the response or mutating state.
+		s.mu.Unlock()
+		response, err = s.client.WriteFilesBulk(ctx, s.workspace, upload.files)
+		s.mu.Lock()
+	} else {
+		response, err = s.client.WriteFilesBulk(ctx, s.workspace, upload.files)
+	}
+	s.traceLatency("bulk_response", traceStarted, "records", len(upload.records))
+	return s.applyOutboxChunkResponse(ctx, upload, response, err, conflicted, settleReceipts)
+}
+
+// outboxChunkUpload is the network-only part of one outbox chunk flush: the
+// records that still need a POST and their immutable request files. The
+// upload itself touches no Syncer state, so it may run without s.mu and
+// concurrently with other chunks' uploads (see flushOutboxChunks).
+type outboxChunkUpload struct {
+	records  []outboxRecord
+	files    []BulkWriteFile
+	firstErr error
+}
+
+// prepareOutboxChunkUpload runs the state-touching pre-upload half of a chunk
+// flush under s.mu: control-path skips, receipt settlement for records that
+// already hold an opId, and the symlink capability gate. done reports that
+// nothing remains to upload, in which case err is the chunk's result.
+func (s *Syncer) prepareOutboxChunkUpload(ctx context.Context, records []outboxRecord, settleReceipts bool) (outboxChunkUpload, bool, error) {
 	var firstErr error
 	uploadRecords := make([]outboxRecord, 0, len(records))
-	deferredReceipts := make([]outboxRecord, 0, len(records))
 	for _, record := range records {
 		if isMountRuntimeRemotePath(record.RemotePath) {
 			s.logMountControlPathSkipped(strings.TrimPrefix(normalizeRemotePath(record.RemotePath), "/"))
@@ -4095,14 +4488,14 @@ func (s *Syncer) flushOutboxRecordChunk(ctx context.Context, records []outboxRec
 		uploadRecords = append(uploadRecords, record)
 	}
 	if len(uploadRecords) == 0 {
-		return firstErr
+		return outboxChunkUpload{}, true, firstErr
 	}
 
 	files := outboxRecordsAsBulkFiles(uploadRecords)
 	if hasSymlinkBulkWrite(files) {
 		capabilityClient, ok := s.client.(symlinkCapabilityClient)
 		if !ok {
-			return fmt.Errorf("%w: client did not advertise a capability check", ErrSymlinkUnsupported)
+			return outboxChunkUpload{}, true, fmt.Errorf("%w: client did not advertise a capability check", ErrSymlinkUnsupported)
 		}
 		if err := capabilityClient.EnsureSymlinkSupport(ctx); err != nil {
 			for _, record := range uploadRecords {
@@ -4111,25 +4504,22 @@ func (s *Syncer) flushOutboxRecordChunk(ctx context.Context, records []outboxRec
 				}
 			}
 			if firstErr != nil {
-				return firstErr
+				return outboxChunkUpload{}, true, firstErr
 			}
-			return err
+			return outboxChunkUpload{}, true, err
 		}
 	}
-	var response BulkWriteResponse
-	var err error
-	if unlockDuringUpload {
-		// The watcher has already persisted immutable outbox records, so the
-		// network wait no longer needs exclusive access to mount state. Let the
-		// WebSocket apply loop materialize peer edits while our own POST is in
-		// flight; reacquire before interpreting the response or mutating state.
-		s.mu.Unlock()
-		response, err = s.client.WriteFilesBulk(ctx, s.workspace, files)
-		s.mu.Lock()
-	} else {
-		response, err = s.client.WriteFilesBulk(ctx, s.workspace, files)
-	}
-	s.traceLatency("bulk_response", traceStarted, "records", len(uploadRecords))
+	return outboxChunkUpload{records: uploadRecords, files: files, firstErr: firstErr}, false, nil
+}
+
+// applyOutboxChunkResponse is the post-upload half of a chunk flush, run under
+// s.mu: it records the cloud outcome and acks, fails, or schedules a retry
+// for every uploaded record. Records are acknowledged only from a server
+// response; a transport error leaves them pending with backoff.
+func (s *Syncer) applyOutboxChunkResponse(ctx context.Context, upload outboxChunkUpload, response BulkWriteResponse, err error, conflicted map[string]struct{}, settleReceipts bool) error {
+	firstErr := upload.firstErr
+	uploadRecords := upload.records
+	deferredReceipts := make([]outboxRecord, 0, len(uploadRecords))
 	if err != nil {
 		s.recordCloudFailure(err)
 		for _, record := range uploadRecords {
@@ -4357,16 +4747,12 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 		sem := s.receiptSem
 		s.receiptMu.Unlock()
 
-		go func() {
+		started := s.startBackground(func(root context.Context) {
 			defer func() {
 				s.receiptMu.Lock()
 				delete(s.receiptActive, opID)
 				s.receiptMu.Unlock()
 			}()
-			root := s.rootCtx
-			if root == nil {
-				root = context.Background()
-			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -4380,6 +4766,11 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 			ctx, cancel := context.WithTimeout(root, timeout)
 			op, opErr := s.client.GetOperation(ctx, s.workspace, opID)
 			cancel()
+			// Owner shutdown leaves the durable receipt pending for the next
+			// mount; it must not consume retries or affect cloud health.
+			if root.Err() != nil {
+				return
+			}
 
 			s.mu.Lock()
 			current, readErr := s.readOutboxRecord(s.pendingOutboxPath(record.CommandID))
@@ -4405,7 +4796,12 @@ func (s *Syncer) scheduleOutboxReceiptSettlements(records []outboxRecord) {
 			// derived state document instead of making every receipt worker hold
 			// the main state mutex through a full outbox summary scan.
 			s.scheduleLocalWriteCheckpoint()
-		}()
+		})
+		if !started {
+			s.receiptMu.Lock()
+			delete(s.receiptActive, opID)
+			s.receiptMu.Unlock()
+		}
 	}
 }
 
@@ -4427,9 +4823,22 @@ func (s *Syncer) scheduleLocalWriteCheckpoint() {
 		delay = time.Nanosecond
 	}
 	if s.checkpointTimer != nil {
-		s.checkpointTimer.Stop()
+		if s.checkpointTimer.Stop() {
+			s.backgroundWG.Done()
+		}
 	}
+	s.backgroundMu.Lock()
+	if s.backgroundClosed {
+		s.backgroundMu.Unlock()
+		s.checkpointTimer = nil
+		s.checkpointStarted = time.Time{}
+		s.checkpointDeferred = true
+		return
+	}
+	s.backgroundWG.Add(1)
+	s.backgroundMu.Unlock()
 	s.checkpointTimer = time.AfterFunc(delay, func() {
+		defer s.backgroundWG.Done()
 		s.checkpointMu.Lock()
 		if s.checkpointVersion != version {
 			s.checkpointMu.Unlock()
@@ -4439,6 +4848,7 @@ func (s *Syncer) scheduleLocalWriteCheckpoint() {
 		s.checkpointStarted = time.Time{}
 		s.checkpointMu.Unlock()
 
+		s.runCheckpointTestHook("local-write-checkpoint-before-save")
 		s.mu.Lock()
 		// Match the WebSocket checkpoint contract: persist only the private
 		// recovery cursor/state on the burst path. The public .relay/state.json
@@ -4459,15 +4869,24 @@ func chunkOutboxRecords(records []outboxRecord, maxBytes int64) [][]outboxRecord
 	if maxBytes <= 0 {
 		return [][]outboxRecord{records}
 	}
+	// Each record is encoded exactly once and the request size is tracked
+	// incrementally. The boundaries are byte-identical to measuring
+	// bulkWriteRequestSize(current+record) on every append (see
+	// TestChunkOutboxRecordsMatchesLegacyBoundaries), without re-encoding the
+	// whole pending chunk per record — that was O(n^2) in bytes and dominated
+	// large --push-local-once seeds.
 	chunks := make([][]outboxRecord, 0, 1)
 	current := make([]outboxRecord, 0, len(records))
+	var sizer bulkWriteRequestSizer
 	for _, record := range records {
-		candidate := append(append([]outboxRecord(nil), current...), record)
-		if len(current) > 0 && bulkWriteRequestSize(outboxRecordsAsBulkFiles(candidate)) > maxBytes {
+		itemSize, ok := bulkWriteFileEncodedSize(outboxRecordAsBulkFile(record))
+		if len(current) > 0 && sizer.sizeWith(itemSize, ok) > maxBytes {
 			chunks = append(chunks, append([]outboxRecord(nil), current...))
 			current = current[:0]
+			sizer = bulkWriteRequestSizer{}
 		}
 		current = append(current, record)
+		sizer.add(itemSize, ok)
 	}
 	if len(current) > 0 {
 		chunks = append(chunks, current)
@@ -4478,19 +4897,23 @@ func chunkOutboxRecords(records []outboxRecord, maxBytes int64) [][]outboxRecord
 func outboxRecordsAsBulkFiles(records []outboxRecord) []BulkWriteFile {
 	files := make([]BulkWriteFile, 0, len(records))
 	for _, record := range records {
-		files = append(files, BulkWriteFile{
-			Path:            record.RemotePath,
-			Type:            normalizeRemoteType(record.Type),
-			Target:          record.Target,
-			Mode:            record.Mode,
-			ContentType:     record.ContentType,
-			Content:         record.Content,
-			Encoding:        record.Encoding,
-			ContentIdentity: outboxRecordContentIdentity(record),
-			IfMatch:         record.ExpectedRevision,
-		})
+		files = append(files, outboxRecordAsBulkFile(record))
 	}
 	return files
+}
+
+func outboxRecordAsBulkFile(record outboxRecord) BulkWriteFile {
+	return BulkWriteFile{
+		Path:            record.RemotePath,
+		Type:            normalizeRemoteType(record.Type),
+		Target:          record.Target,
+		Mode:            record.Mode,
+		ContentType:     record.ContentType,
+		Content:         record.Content,
+		Encoding:        record.Encoding,
+		ContentIdentity: outboxRecordContentIdentity(record),
+		IfMatch:         record.ExpectedRevision,
+	}
 }
 
 // outboxRecordContentIdentity derives the server-side dedupe key for a durable
@@ -4516,18 +4939,22 @@ func outboxRecordContentIdentity(record outboxRecord) *ContentIdentity {
 func bulkWriteFilesForPending(workspaceID string, pending []pendingBulkWrite) []BulkWriteFile {
 	files := make([]BulkWriteFile, 0, len(pending))
 	for _, pendingWrite := range pending {
-		files = append(files, BulkWriteFile{
-			Path:            pendingWrite.remotePath,
-			Type:            normalizeRemoteType(pendingWrite.snapshot.Type),
-			Target:          pendingWrite.snapshot.Target,
-			Mode:            pendingWrite.snapshot.Mode,
-			ContentType:     pendingWrite.snapshot.ContentType,
-			Content:         pendingWrite.snapshot.WireContent,
-			Encoding:        pendingWrite.snapshot.Encoding,
-			ContentIdentity: mountWritebackCreateDraftContentIdentity(workspaceID, pendingWrite.remotePath, pendingWrite.snapshot.Hash),
-		})
+		files = append(files, bulkWriteFileForPending(workspaceID, pendingWrite))
 	}
 	return files
+}
+
+func bulkWriteFileForPending(workspaceID string, pendingWrite pendingBulkWrite) BulkWriteFile {
+	return BulkWriteFile{
+		Path:            pendingWrite.remotePath,
+		Type:            normalizeRemoteType(pendingWrite.snapshot.Type),
+		Target:          pendingWrite.snapshot.Target,
+		Mode:            pendingWrite.snapshot.Mode,
+		ContentType:     pendingWrite.snapshot.ContentType,
+		Content:         pendingWrite.snapshot.WireContent,
+		Encoding:        pendingWrite.snapshot.Encoding,
+		ContentIdentity: mountWritebackCreateDraftContentIdentity(workspaceID, pendingWrite.remotePath, pendingWrite.snapshot.Hash),
+	}
 }
 
 func hasSymlinkBulkWrite(files []BulkWriteFile) bool {
@@ -4589,13 +5016,16 @@ func chunkPendingBulkWrites(workspaceID string, pending []pendingBulkWrite, maxB
 	}
 	chunks := make([][]pendingBulkWrite, 0, 1)
 	current := make([]pendingBulkWrite, 0, len(pending))
+	var sizer bulkWriteRequestSizer
 	for _, item := range pending {
-		candidate := append(append([]pendingBulkWrite(nil), current...), item)
-		if len(current) > 0 && bulkWriteRequestSize(bulkWriteFilesForPending(workspaceID, candidate)) > maxBytes {
+		itemSize, ok := bulkWriteFileEncodedSize(bulkWriteFileForPending(workspaceID, item))
+		if len(current) > 0 && sizer.sizeWith(itemSize, ok) > maxBytes {
 			chunks = append(chunks, append([]pendingBulkWrite(nil), current...))
 			current = current[:0]
+			sizer = bulkWriteRequestSizer{}
 		}
 		current = append(current, item)
+		sizer.add(itemSize, ok)
 	}
 	if len(current) > 0 {
 		chunks = append(chunks, current)
@@ -4612,6 +5042,55 @@ func bulkWriteRequestSize(files []BulkWriteFile) int64 {
 		return 0
 	}
 	return int64(len(data))
+}
+
+// bulkWriteRequestEnvelopeBytes is len(`{"files":[`) + len(`]}`): the fixed
+// framing json.Marshal emits around a non-empty files array.
+const bulkWriteRequestEnvelopeBytes int64 = int64(len(`{"files":[`) + len(`]}`))
+
+// bulkWriteFileEncodedSize returns the length of file's JSON encoding as an
+// element of the bulk request array. encoding/json encodes slice elements
+// with the same encoder state (including HTML escaping) as a standalone
+// json.Marshal of the element, so the request body is exactly the envelope
+// plus each element plus one comma between elements.
+func bulkWriteFileEncodedSize(file BulkWriteFile) (int64, bool) {
+	data, err := json.Marshal(file)
+	if err != nil {
+		return 0, false
+	}
+	return int64(len(data)), true
+}
+
+// bulkWriteRequestSizer incrementally tracks bulkWriteRequestSize for a
+// growing files slice. It reproduces bulkWriteRequestSize exactly, including
+// its "0 on encode error" result, so callers keep identical batch boundaries.
+type bulkWriteRequestSizer struct {
+	count     int
+	itemBytes int64
+	invalid   bool
+}
+
+func (z *bulkWriteRequestSizer) add(itemSize int64, ok bool) {
+	if !ok {
+		z.invalid = true
+	}
+	z.count++
+	z.itemBytes += itemSize
+}
+
+// size is bulkWriteRequestSize of the files added so far (non-empty).
+func (z bulkWriteRequestSizer) size() int64 {
+	if z.invalid || z.count == 0 {
+		return 0
+	}
+	return bulkWriteRequestEnvelopeBytes + z.itemBytes + int64(z.count-1)
+}
+
+// sizeWith is bulkWriteRequestSize of the files added so far plus one more
+// element of itemSize bytes.
+func (z bulkWriteRequestSizer) sizeWith(itemSize int64, ok bool) int64 {
+	z.add(itemSize, ok)
+	return z.size()
 }
 
 func (s *Syncer) reconcileBulkWrite(ctx context.Context, pendingWrite pendingBulkWrite, revision string) error {
@@ -5077,6 +5556,43 @@ func bulkWriteErrorAsError(writeErr BulkWriteError) error {
 	return fmt.Errorf("bulk write failed for %s", normalizeRemotePath(writeErr.Path))
 }
 
+// defaultBulkUploadConcurrency bounds concurrent /fs/bulk POSTs while one
+// flush drains several outbox chunks. Two full 8 MiB chunks fit the Cloud
+// workspace's 16 MiB in-flight body budget; a third would only trade time for
+// 429 workspace_busy retries.
+const defaultBulkUploadConcurrency = 2
+
+// maxBulkUploadConcurrency caps RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY.
+const maxBulkUploadConcurrency = 8
+
+func (s *Syncer) bulkUploadConcurrencyValue() int {
+	if s.bulkUploadConcurrency > 0 {
+		return s.bulkUploadConcurrency
+	}
+	return defaultBulkUploadConcurrency
+}
+
+// bulkUploadConcurrencyFromEnv reads RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY:
+// a positive integer (1 restores strictly serial uploads), clamped to
+// maxBulkUploadConcurrency. Invalid values keep the default.
+func bulkUploadConcurrencyFromEnv(logger Logger) int {
+	raw := strings.TrimSpace(os.Getenv("RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY"))
+	if raw == "" {
+		return defaultBulkUploadConcurrency
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		if logger != nil {
+			logger.Printf("ignoring invalid RELAYFILE_MOUNT_BULK_UPLOAD_CONCURRENCY=%q", raw)
+		}
+		return defaultBulkUploadConcurrency
+	}
+	if v > maxBulkUploadConcurrency {
+		return maxBulkUploadConcurrency
+	}
+	return v
+}
+
 func (s *Syncer) bulkFlushThresholdValue() int {
 	if s.bulkFlushThreshold > 0 {
 		return s.bulkFlushThreshold
@@ -5462,7 +5978,7 @@ func (s *Syncer) connectWebSocket(ctx context.Context) error {
 	}
 	conn.SetReadLimit(maxWebSocketMessageBytes)
 
-	readCtx, cancel := context.WithCancel(s.rootCtx)
+	readCtx, cancel := context.WithCancel(s.backgroundCtx)
 
 	s.mu.Lock()
 	if s.wsGeneration != generation || s.wsConn != nil {
@@ -5482,16 +5998,25 @@ func (s *Syncer) connectWebSocket(ctx context.Context) error {
 	s.wsLastConnectedAt = time.Now().UTC()
 	s.mu.Unlock()
 
-	go s.readWebSocketLoop(readCtx, conn)
+	if !s.startBackground(func(context.Context) {
+		s.readWebSocketLoop(readCtx, conn)
+	}) {
+		cancel()
+		s.ResetWebSocket()
+	}
 	return nil
 }
 
 func (s *Syncer) readWebSocketLoop(ctx context.Context, conn *websocket.Conn) {
 	defer s.handleWebSocketDisconnect(conn)
+	ctx, cancelReader := context.WithCancel(ctx)
 
 	eventCh := make(chan websocketEvent, webSocketApplyQueueSize)
 	readErrCh := make(chan error, 1)
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
 	go func() {
+		defer readerWG.Done()
 		for {
 			var event websocketEvent
 			if err := wsjson.Read(ctx, conn, &event); err != nil {
@@ -5507,6 +6032,13 @@ func (s *Syncer) readWebSocketLoop(ctx context.Context, conn *websocket.Conn) {
 				return
 			}
 		}
+	}()
+	defer func() {
+		// The apply loop can stop before the transport read does (for example,
+		// after a persistence failure). Cancel first, then join, so the nested
+		// reader cannot survive the lifecycle owner or deadlock its return path.
+		cancelReader()
+		readerWG.Wait()
 	}()
 
 	var checkpointTimer *time.Timer
@@ -5976,9 +6508,6 @@ func (s *Syncer) scheduleWebSocketReconnectLocked(retryAfter time.Duration) {
 	if delay <= 0 {
 		delay = websocketReconnectDelay(s.wsReconnectFailures)
 	}
-	if delay > defaultWebSocketReconnectMax {
-		delay = defaultWebSocketReconnectMax
-	}
 	s.wsNextAttempt = time.Now().Add(delay)
 }
 
@@ -6007,15 +6536,7 @@ func websocketReconnectDelay(failures int) time.Duration {
 			break
 		}
 	}
-	jitter := time.Duration(time.Now().UnixNano()%int64(defaultWebSocketReconnectJitter*2)) - defaultWebSocketReconnectJitter
-	delay += jitter
-	if delay < defaultWebSocketReconnectBase {
-		return defaultWebSocketReconnectBase
-	}
-	if delay > defaultWebSocketReconnectMax {
-		return defaultWebSocketReconnectMax
-	}
-	return delay
+	return time.Duration(rand.Float64() * float64(delay))
 }
 
 // listenerHealthLocked returns listener state independently of LastEventAt.
@@ -6153,7 +6674,9 @@ func (s *Syncer) bootstrapContext(parent context.Context) (context.Context, cont
 		pollEvery = 10 * time.Millisecond
 	}
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		ticker := time.NewTicker(pollEvery)
 		defer ticker.Stop()
 		for {
@@ -6178,6 +6701,7 @@ func (s *Syncer) bootstrapContext(parent context.Context) (context.Context, cont
 	wrapped := func() {
 		close(done)
 		cancel()
+		<-stopped
 	}
 	return ctx, wrapped, prog, nil
 }
@@ -6562,8 +7086,21 @@ func (s *Syncer) pullRemoteFull(ctx context.Context, conflicted map[string]struc
 		}()
 	}
 	var seedErr error
+	seedTimedOut := false
 	if client, ok := s.client.(githubWorkingTreeTarClient); ok {
-		used, err := s.pullRemoteFullGithubTarSeed(ctx, client, conflicted, prog)
+		seedCtx := ctx
+		var cancelSeed context.CancelFunc
+		if s.githubTarSeedTimeout > 0 {
+			seedCtx, cancelSeed = context.WithTimeout(ctx, s.githubTarSeedTimeout)
+		}
+		used, err := s.pullRemoteFullGithubTarSeed(seedCtx, client, conflicted, prog)
+		seedTimedOut = err != nil && ctx.Err() == nil && seedCtx.Err() != nil
+		if cancelSeed != nil {
+			cancelSeed()
+		}
+		if seedTimedOut {
+			s.logf("github tar seed did not complete within %s; falling back to resumable tree pull", s.githubTarSeedTimeout)
+		}
 		if used {
 			if err == nil {
 				return nil
@@ -6574,7 +7111,9 @@ func (s *Syncer) pullRemoteFull(ctx context.Context, conflicted map[string]struc
 			seedErr = err
 		}
 	}
-	if !s.state.BootstrapComplete {
+	if seedTimedOut {
+		s.logf("skipping atomic export after github tar seed deadline; using bounded resumable tree pull")
+	} else if !s.state.BootstrapComplete {
 		s.logf("skipping atomic export for initial bootstrap; using bounded resumable tree pull")
 	} else if client, ok := s.client.(exportSnapshotClient); ok {
 		used, err := s.pullRemoteFullExport(ctx, client, conflicted, prog)
@@ -6599,6 +7138,7 @@ type githubCloneManifest struct {
 	SourceProfile string
 	FilesExpected *int
 	Path          string
+	Revision      string
 }
 
 func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubWorkingTreeTarClient, conflicted map[string]struct{}, prog bootstrapProgress) (bool, error) {
@@ -6608,7 +7148,11 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 	var manifest githubCloneManifest
 	var err error
 	s.runFullPullIO(func() {
-		manifest, err = s.readGithubCloneManifest(ctx)
+		err = fullPullReadGate.do(ctx, func() error {
+			var readErr error
+			manifest, readErr = s.readGithubCloneManifest(ctx)
+			return readErr
+		})
 	})
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
@@ -6654,28 +7198,66 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 
 	var tree map[string]githubTreeFile
 	var maxObservedRevision string
+	var aclMarkers []string
 	s.runFullPullIO(func() {
-		tree, maxObservedRevision, err = s.githubWorkingTreeSnapshot(ctx, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
+		tree, maxObservedRevision, aclMarkers, err = s.githubWorkingTreeSnapshot(ctx, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
 	})
 	if err != nil {
 		s.logf("github tar seed unavailable: tree verification snapshot failed: %v", err)
 		return false, err
 	}
 	if manifest.FilesExpected != nil && len(tree) != *manifest.FilesExpected {
-		return true, fmt.Errorf("github tar seed verification failed: tree listed %d entries, clone manifest expected %d", len(tree), *manifest.FilesExpected)
+		countErr := fmt.Errorf("github tar seed verification failed: tree listed %d entries, clone manifest expected %d", len(tree), *manifest.FilesExpected)
+		if len(tree) > *manifest.FilesExpected {
+			return true, countErr
+		}
+		// An undercount is only legitimate when workspace ACL markers can hide
+		// part of the caller's view — the tar↔tree checks below still verify
+		// every visible entry against the downloaded archive.
+		aclMayFilter, aclErr := s.workspaceAclMayFilterView(ctx, s.githubWorkingTree.ContentsRoot, aclMarkers)
+		if aclErr != nil {
+			return true, fmt.Errorf("%w; acl marker probe failed: %v", countErr, aclErr)
+		}
+		if !aclMayFilter {
+			return true, countErr
+		}
+		s.logf("github tar seed: tree listed %d of %d manifest entries; workspace ACL markers filter this caller's view — continuing with strict tar verification", len(tree), *manifest.FilesExpected)
 	}
 
+	// The tar stream is the largest full-pull read: hold one process-wide slot
+	// from the export request until its body is closed, not just until the
+	// response headers arrive. Wait for the slot inside runFullPullIO so the
+	// Syncer mutex is free while sibling scopes own every slot.
 	var tarBody GithubWorkingTreeTar
+	var releaseTarSlot func()
+	var slotErr error
 	s.runFullPullIO(func() {
+		releaseTarSlot, slotErr = fullPullReadGate.acquire(ctx)
+		if slotErr != nil {
+			return
+		}
 		tarBody, err = client.ExportGithubWorkingTreeTar(ctx, s.workspace, GithubWorkingTreeSeedRequest{
 			Owner:         s.githubWorkingTree.Owner,
 			Repo:          s.githubWorkingTree.Repo,
 			PathPrefix:    s.githubWorkingTree.ContentsRoot,
 			HeadSHA:       headSHA,
 			SourceProfile: manifest.SourceProfile,
+			// Raw tar, not gzip: the flag only affects server-generated
+			// tars — the retained source archive is served from R2 either
+			// way. A gzipped generated tar is held to the server's 128 MiB
+			// buffered ceiling, so any repo past that size 413s on the
+			// merged/base-snapshot paths (including the ACL deny
+			// fall-through) and drops to per-file pulls. Raw tar gets the
+			// multi-GiB streaming ceiling and skips the CompressionStream
+			// CPU the ceiling exists to protect.
 			Gzip:          false,
+			SourceArchive: true,
 		})
 	})
+	if slotErr != nil {
+		return true, slotErr
+	}
+	defer releaseTarSlot()
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
 			return false, nil
@@ -6688,8 +7270,11 @@ func (s *Syncer) pullRemoteFullGithubTarSeed(ctx context.Context, client githubW
 	}()
 	s.recordCloudSuccess()
 
-	remotePaths, err := s.applyGithubWorkingTreeTarSeedStrict(tarBody, tree, conflicted, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
+	remotePaths, err := s.applyGithubWorkingTreeTarSeedStrict(ctx, tarBody, tree, conflicted, prog, strings.EqualFold(strings.TrimSpace(manifest.SourceProfile), "complete-v1"))
 	if err != nil {
+		return true, err
+	}
+	if err := ctx.Err(); err != nil {
 		return true, err
 	}
 	if len(remotePaths) != len(tree) {
@@ -6733,7 +7318,11 @@ func (s *Syncer) pullRemoteFullExport(ctx context.Context, client exportSnapshot
 	var files []RemoteFile
 	var err error
 	s.runFullPullIO(func() {
-		files, err = client.ExportFiles(exportCtx, s.workspace, s.remoteRoot)
+		err = fullPullReadGate.do(exportCtx, func() error {
+			var exportErr error
+			files, exportErr = client.ExportFiles(exportCtx, s.workspace, s.remoteRoot)
+			return exportErr
+		})
 	})
 	if err != nil {
 		if exportSnapshotUnsupported(err) {
@@ -6765,6 +7354,7 @@ func (s *Syncer) pullRemoteFullExport(ctx context.Context, client exportSnapshot
 	if !s.state.BootstrapComplete {
 		s.state.BootstrapFilesSynced = 0
 		s.state.BootstrapStrictFilesSeen = 0
+		s.state.BootstrapAclMarkers = nil
 		if s.lazyRepos {
 			// The export total includes intentionally-unhydrated GitHub repo
 			// contents, so it is not a valid materialization denominator.
@@ -6862,6 +7452,7 @@ func (s *Syncer) readGithubCloneManifest(ctx context.Context) (githubCloneManife
 			continue
 		}
 		manifest.Path = manifestPath
+		manifest.Revision = strings.TrimSpace(file.Revision)
 		return manifest, nil
 	}
 	if lastErr != nil {
@@ -6925,22 +7516,93 @@ func (s *Syncer) resolveGithubCloneManifestCursor(ctx context.Context, manifest 
 	if manifestPath == "/" {
 		return "", nil
 	}
+	manifestRevision := strings.TrimSpace(manifest.Revision)
+	matchesManifest := func(event FilesystemEvent) bool {
+		if normalizeRemotePath(event.Path) != manifestPath || strings.TrimSpace(event.EventID) == "" {
+			return false
+		}
+		return manifestRevision == "" || strings.TrimSpace(event.Revision) == manifestRevision
+	}
+	// Without an exact revision, a server that silently ignores direction=desc
+	// could make the first path match the oldest sentinel event. Preserve the
+	// legacy full scan in that compatibility case so it selects the latest
+	// matching event instead.
+	if client, ok := s.client.(descendingEventClient); ok && manifestRevision != "" {
+		cursor := ""
+		seenCursors := make(map[string]struct{})
+		for {
+			feed, err := client.ListEventsDescending(ctx, s.workspace, s.eventProvider, cursor, 200)
+			if err != nil {
+				var httpErr *HTTPError
+				if !errors.As(err, &httpErr) || (httpErr.StatusCode != http.StatusBadRequest && httpErr.StatusCode != http.StatusNotFound) {
+					return "", err
+				}
+				// Older servers do not understand direction=desc. Preserve the
+				// legacy oldest-to-newest scan below for compatibility.
+				break
+			}
+			for _, event := range feed.Events {
+				if matchesManifest(event) {
+					return strings.TrimSpace(event.EventID), nil
+				}
+			}
+			nextCursor := ""
+			if feed.NextCursor != nil {
+				nextCursor = strings.TrimSpace(*feed.NextCursor)
+			}
+			if nextCursor == "" {
+				return "", nil
+			}
+			reason := "next cursor did not advance"
+			if nextCursor != cursor {
+				reason = "next cursor repeated a previous page"
+			}
+			if _, seen := seenCursors[nextCursor]; seen || nextCursor == cursor {
+				return "", &MalformedPaginationError{
+					Feed:       "github clone manifest events",
+					Cursor:     cursor,
+					NextCursor: nextCursor,
+					Reason:     reason,
+				}
+			}
+			seenCursors[nextCursor] = struct{}{}
+			cursor = nextCursor
+		}
+	}
 	cursor := ""
 	latest := ""
+	seenCursors := make(map[string]struct{})
 	for {
 		feed, err := s.client.ListEvents(ctx, s.workspace, s.eventProvider, cursor, 200)
 		if err != nil {
 			return "", err
 		}
 		for _, event := range feed.Events {
-			if normalizeRemotePath(event.Path) == manifestPath && strings.TrimSpace(event.EventID) != "" {
+			if matchesManifest(event) {
 				latest = strings.TrimSpace(event.EventID)
 			}
 		}
-		if feed.NextCursor == nil || strings.TrimSpace(*feed.NextCursor) == "" {
+		nextCursor := ""
+		if feed.NextCursor != nil {
+			nextCursor = strings.TrimSpace(*feed.NextCursor)
+		}
+		if nextCursor == "" {
 			break
 		}
-		cursor = strings.TrimSpace(*feed.NextCursor)
+		reason := "next cursor did not advance"
+		if nextCursor != cursor {
+			reason = "next cursor repeated a previous page"
+		}
+		if _, seen := seenCursors[nextCursor]; seen || nextCursor == cursor {
+			return "", &MalformedPaginationError{
+				Feed:       "github clone manifest events",
+				Cursor:     cursor,
+				NextCursor: nextCursor,
+				Reason:     reason,
+			}
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
 	}
 	return latest, nil
 }
@@ -6956,25 +7618,45 @@ type githubTreeFile struct {
 	Mode        uint32
 }
 
-func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapProgress, strictComplete bool) (map[string]githubTreeFile, string, error) {
+// githubWorkingTreeSnapshot returns the caller-visible projection of one
+// GitHub snapshot head: the working-tree files, the maximum observed
+// revision, and whether the listing saw a live (unencoded) `.relayfile.acl`
+// row inside the contents subtree — live markers filter the caller's view,
+// so their presence means an undercount against the manifest's filesExpected
+// may be legitimate rather than corrupt. Marker paths (capped) are returned
+// so the verifier can re-read each and confirm it carries a read-deny rule
+// covering the subtree.
+func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapProgress, strictComplete bool) (map[string]githubTreeFile, string, []string, error) {
 	files := map[string]githubTreeFile{}
 	cursor := ""
 	seenCursors := make(map[string]struct{})
 	maxObservedRevision := ""
+	var aclMarkers []string
 	for {
 		pageStartCursor := cursor
-		page, err := s.client.ListTree(ctx, s.workspace, s.githubWorkingTree.ContentsRoot, 200, cursor)
+		var page TreeResponse
+		err := fullPullReadGate.do(ctx, func() error {
+			var listErr error
+			page, listErr = s.client.ListTree(ctx, s.workspace, s.githubWorkingTree.ContentsRoot, 200, cursor)
+			return listErr
+		})
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		s.recordCloudSuccess()
 		prog.touch()
 		for _, entry := range page.Entries {
 			if !isMaterializableTreeEntryType(entry.Type) {
 				if strictComplete && entry.Type != "dir" {
-					return nil, "", fmt.Errorf("complete-v1 github tree contains unsupported entry type %q at %s", entry.Type, entry.Path)
+					return nil, "", nil, fmt.Errorf("complete-v1 github tree contains unsupported entry type %q at %s", entry.Type, entry.Path)
 				}
 				continue
+			}
+			// Live ACL markers inside the snapshot subtree appear as plain
+			// (unencoded) rows — a manifest-carried marker keeps the `@<sha>`
+			// suffix and fails closed server-side instead.
+			if remote := normalizeRemotePath(entry.Path); path.Base(remote) == relayfile.DirectoryPermissionMarkerFile && len(aclMarkers) < aclMarkerEvidenceLimit {
+				aclMarkers = append(aclMarkers, remote)
 			}
 			if revisionAdvances(maxObservedRevision, entry.Revision) {
 				maxObservedRevision = entry.Revision
@@ -6988,7 +7670,7 @@ func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapPr
 			}
 			contentHash := strings.TrimSpace(entry.ContentHash)
 			if contentHash == "" {
-				return nil, "", fmt.Errorf("tree entry %s missing contentHash", entry.Path)
+				return nil, "", nil, fmt.Errorf("tree entry %s missing contentHash", entry.Path)
 			}
 			files[rel] = githubTreeFile{
 				RemotePath:  normalizeRemotePath(entry.Path),
@@ -7013,7 +7695,7 @@ func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapPr
 			reason = "next cursor repeated a previous page"
 		}
 		if _, seen := seenCursors[nextCursor]; seen || nextCursor == pageStartCursor {
-			return nil, "", &MalformedPaginationError{
+			return nil, "", nil, &MalformedPaginationError{
 				Feed:       "github working-tree",
 				Cursor:     pageStartCursor,
 				NextCursor: nextCursor,
@@ -7023,14 +7705,286 @@ func (s *Syncer) githubWorkingTreeSnapshot(ctx context.Context, prog bootstrapPr
 		seenCursors[nextCursor] = struct{}{}
 		cursor = nextCursor
 	}
-	return files, maxObservedRevision, nil
+	return files, maxObservedRevision, aclMarkers, nil
+}
+
+// aclMarkerEvidenceLimit bounds how many marker paths one traversal records
+// for later probing. The probe loop early-exits on the first marker carrying
+// read-deny evidence, so the cap only bounds pathological marker-only trees —
+// it must be generous enough that legitimate markers beyond it are unlikely.
+const aclMarkerEvidenceLimit = 256
+
+// aclMarkerDeniesReadUnder reports whether marker content carries at least one
+// deny rule that can hide reads under root. Marker bodies carry rules either as
+// newline-delimited `deny:scope:...` text or as a
+// `{"semantics":{"permissions":[...]}}` JSON blob (bulk-write seeding). A
+// marker that exists but denies no reads under this subtree is NOT evidence —
+// presence alone cannot prove which manifest entries were filtered.
+func aclMarkerDeniesReadUnder(content, root string) bool {
+	for _, rule := range aclMarkerRules(content) {
+		if aclRuleDeniesReadUnder(rule, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// aclMarkerRules extracts raw permission rule strings from a marker body.
+func aclMarkerRules(content string) []string {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var decoded struct {
+			Semantics struct {
+				Permissions []string `json:"permissions"`
+			} `json:"semantics"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil && len(decoded.Semantics.Permissions) > 0 {
+			return decoded.Semantics.Permissions
+		}
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var asArray []string
+		if err := json.Unmarshal([]byte(trimmed), &asArray); err == nil && len(asArray) > 0 {
+			return asArray
+		}
+	}
+	var rules []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			rules = append(rules, line)
+		}
+	}
+	return rules
+}
+
+// aclRuleDeniesReadUnder reports whether one raw ACL rule denies reads beneath
+// root. Only `deny:scope:...` rules carry filesystem actions; the scope's path
+// glob must intersect the subtree — its literal prefix (everything before the
+// first glob metachar) must be a string-prefix of root or vice versa, because a
+// glob can match mid-segment. Rules without a path glob (e.g. `fs:read`) cover
+// the whole workspace.
+func aclRuleDeniesReadUnder(rule, root string) bool {
+	rule = strings.TrimSpace(rule)
+	lower := strings.ToLower(rule)
+	if !strings.HasPrefix(lower, "deny:") {
+		return false
+	}
+	rest := strings.TrimSpace(rule[len("deny:"):])
+	if !strings.HasPrefix(strings.ToLower(rest), "scope:") {
+		return false
+	}
+	scope := strings.TrimSpace(rest[len("scope:"):])
+	segs := strings.SplitN(scope, ":", 4)
+	var action, glob string
+	switch {
+	case len(segs) == 2 && segs[0] == "fs":
+		action = segs[1]
+	case len(segs) == 4:
+		action, glob = segs[2], segs[3]
+	default:
+		return false
+	}
+	if action != "read" && action != "manage" && action != "*" {
+		return false
+	}
+	if glob == "" {
+		return true
+	}
+	literalPrefix := glob
+	if idx := strings.IndexAny(glob, "*?["); idx >= 0 {
+		literalPrefix = glob[:idx]
+	}
+	normalizedRoot := normalizeRemotePath(root)
+	// literalPrefix extending past root must break on a path boundary —
+	// `.../contents-old/` must not count as covering `.../contents`. The
+	// reverse direction needs no boundary: a glob literal prefix can end
+	// mid-segment (`.../cont` still covers `.../contents/x`).
+	return strings.HasPrefix(normalizedRoot, literalPrefix) ||
+		strings.HasPrefix(literalPrefix, normalizedRoot+"/")
+}
+
+// workspaceAclMayFilterView reports whether workspace ACL markers could
+// legitimately hide part of the caller's view under root — the only reason a
+// strict complete-v1 listing may undercount the clone manifest's
+// filesExpected. Evidence requires a marker that actually denies reads under
+// root: a marker observed in the listing is re-read to confirm it carries a
+// read-deny rule covering this subtree, and markers at ancestors of root (which
+// never appear in the listing) are probed directly the same way. A denied
+// marker read (403) proves ACL enforcement is active on this caller. Probe
+// failures fail closed: the caller keeps the strict count check rather than
+// guessing.
+func (s *Syncer) workspaceAclMayFilterView(ctx context.Context, root string, subtreeMarkers []string) (bool, error) {
+	normalizedRoot := normalizeRemotePath(root)
+	probeMarker := func(markerPath string) (bool, error) {
+		var marker RemoteFile
+		var err error
+		s.runFullPullIO(func() {
+			err = fullPullReadGate.do(ctx, func() error {
+				var readErr error
+				marker, readErr = s.client.ReadFile(ctx, s.workspace, markerPath)
+				return readErr
+			})
+		})
+		if err == nil {
+			// Mirror the server's precedence: structured semantics is the
+			// authoritative rule source when populated; the body only
+			// carries rules when seeded as text or a semantics JSON blob.
+			rules := aclMarkerRules(marker.Content)
+			if marker.Semantics != nil && len(marker.Semantics.Permissions) > 0 {
+				rules = marker.Semantics.Permissions
+			}
+			for _, rule := range rules {
+				if aclRuleDeniesReadUnder(rule, normalizedRoot) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			return false, err
+		}
+		switch httpErr.StatusCode {
+		case http.StatusForbidden:
+			// The read itself was ACL-enforced — filtering is active.
+			return true, nil
+		case http.StatusNotFound:
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+	for _, markerPath := range subtreeMarkers {
+		filtered, err := probeMarker(markerPath)
+		if err != nil {
+			return false, err
+		}
+		if filtered {
+			return true, nil
+		}
+	}
+	dir := normalizedRoot
+	for {
+		markerPath := dir
+		if markerPath == "/" {
+			markerPath = "/" + relayfile.DirectoryPermissionMarkerFile
+		} else {
+			markerPath += "/" + relayfile.DirectoryPermissionMarkerFile
+		}
+		filtered, err := probeMarker(markerPath)
+		if err != nil {
+			return false, err
+		}
+		if filtered {
+			return true, nil
+		}
+		parent := path.Dir(dir)
+		if parent == dir || parent == "." {
+			break
+		}
+		dir = parent
+	}
+	return false, nil
 }
 
 func (s *Syncer) applyGithubWorkingTreeTarSeed(tarBody GithubWorkingTreeTar, tree map[string]githubTreeFile, conflicted map[string]struct{}, prog bootstrapProgress) (map[string]struct{}, error) {
-	return s.applyGithubWorkingTreeTarSeedStrict(tarBody, tree, conflicted, prog, false)
+	return s.applyGithubWorkingTreeTarSeedStrict(context.Background(), tarBody, tree, conflicted, prog, false)
 }
 
-func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTar, tree map[string]githubTreeFile, conflicted map[string]struct{}, prog bootstrapProgress, strictComplete bool) (map[string]struct{}, error) {
+func stripTarPathComponents(name string, count int) (string, error) {
+	normalized := strings.ReplaceAll(name, "\\", "/")
+	cleaned := path.Clean(normalized)
+	if count == 0 {
+		return cleaned, nil
+	}
+	if count != 1 || cleaned == "" || cleaned == "." || path.IsAbs(cleaned) || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "", fmt.Errorf("github source archive contains unsafe path %q", name)
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) <= count || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		return "", fmt.Errorf("github source archive path %q has no file after stripping %d component", name, count)
+	}
+	return strings.Join(parts[count:], "/"), nil
+}
+
+func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(ctx context.Context, tarBody GithubWorkingTreeTar, tree map[string]githubTreeFile, conflicted map[string]struct{}, prog bootstrapProgress, strictComplete bool) (map[string]struct{}, error) {
+	const maxAbandonedStagingEntries = 100000
+	type localPathObservation struct {
+		snapshot localSnapshot
+		existed  bool
+		readable bool
+		readErr  error
+	}
+	// Capture the local baseline before consuming any archive bytes. Otherwise
+	// an edit made while a large tar entry streams could become the baseline and
+	// then be overwritten during publication.
+	localBaselines := make(map[string]localPathObservation, len(tree))
+	baselinePaths := make([]string, 0, len(tree))
+	for rel := range tree {
+		baselinePaths = append(baselinePaths, rel)
+	}
+	sort.Strings(baselinePaths)
+	for _, rel := range baselinePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		localPath, err := safeLocalPath(s.localRoot, rel)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.assertNotMountRoot(localPath); err != nil {
+			return nil, err
+		}
+		snapshot, readErr := s.readLocalSnapshot(localPath, false)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		observation := localPathObservation{snapshot: snapshot, existed: readErr == nil, readable: readErr == nil || errors.Is(readErr, os.ErrNotExist), readErr: readErr}
+		localBaselines[rel] = observation
+		// A warm mount can hash thousands of local files here. Yield between
+		// paths so watcher/outbox work remains responsive, and expose liveness
+		// to both the internal and state-file watchdogs.
+		s.yieldFullPullStateLock()
+		prog.touch()
+	}
+	// Keep the unverified tree outside the visible mount root. Besides making
+	// publication explicit, this prevents the watcher from observing staging
+	// writes and avoids following a user-controlled infrastructure symlink.
+	stagingRoot := filepath.Join(
+		filepath.Dir(s.localRoot),
+		".relayfile-github-tar-stage-"+hashString(filepath.Clean(s.localRoot))[:16],
+	)
+	// The name is stable per mount root, so a restart after SIGKILL reclaims
+	// the abandoned tree instead of accumulating another full repository copy.
+	// Cleanup first verifies ownership and a fixed entry budget without following
+	// symlinks; subsequent secure writes also open every directory component
+	// with O_NOFOLLOW.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := removeOwnedStagingTreeBounded(stagingRoot, maxAbandonedStagingEntries); err != nil {
+		return nil, fmt.Errorf("remove abandoned github tar staging directory: %w", err)
+	}
+	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
+		return nil, fmt.Errorf("create github tar staging directory: %w", err)
+	}
+	defer os.RemoveAll(stagingRoot)
+	type pendingPublish struct {
+		remotePath    string
+		localPath     string
+		stagedPath    string
+		localObserved localSnapshot
+		localExisted  bool
+		state         trackedFile
+		observedState trackedFile
+		observed      bool
+		canWrite      bool
+		mode          uint32
+	}
+	pending := make([]pendingPublish, 0, len(tree))
 	reader := io.Reader(tarBody.Body)
 	buffered := bufio.NewReader(reader)
 	if strings.Contains(strings.ToLower(tarBody.ContentType), "gzip") {
@@ -7051,11 +8005,17 @@ func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTa
 	remotePaths := map[string]struct{}{}
 	seen := map[string]struct{}{}
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var header *tar.Header
 		var err error
 		s.runFullPullIO(func() {
 			header, err = tr.Next()
 		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -7063,6 +8023,11 @@ func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTa
 			return nil, err
 		}
 		if header == nil || header.FileInfo().IsDir() {
+			continue
+		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			// GitHub/git-archive source tarballs carry repository-wide PAX
+			// metadata (notably the commit id). It is not a working-tree entry.
 			continue
 		}
 		isRegular := header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA
@@ -7073,7 +8038,11 @@ func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTa
 			}
 			continue
 		}
-		rel := path.Clean(strings.ReplaceAll(header.Name, "\\", "/"))
+		rel, err := stripTarPathComponents(header.Name, tarBody.StripComponents)
+		if err != nil {
+			return nil, err
+		}
+		rel = path.Clean(strings.ReplaceAll(rel, "\\", "/"))
 		rel = strings.TrimPrefix(rel, "/")
 		if rel == "" || rel == "." || strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") {
 			return nil, fmt.Errorf("github tar seed contains unsafe path %q", header.Name)
@@ -7108,6 +8077,9 @@ func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTa
 			s.runFullPullIO(func() {
 				data, err = io.ReadAll(io.LimitReader(tr, header.Size+1))
 			})
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -7150,65 +8122,185 @@ func (s *Syncer) applyGithubWorkingTreeTarSeedStrict(tarBody GithubWorkingTreeTa
 				return nil, fmt.Errorf("github tar seed contains unsafe symlink %s: %w", rel, err)
 			}
 		}
-		tracked := s.state.Files[meta.RemotePath]
+		tracked, trackedExists := s.state.Files[meta.RemotePath]
 		canWrite := s.canWritePath(meta.RemotePath)
 		if tracked.Dirty {
-			if err := s.applyLocalPermissionsForMode(localPath, canWrite, tracked.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
 			tracked.ReadOnly = !canWrite
-			s.state.Files[meta.RemotePath] = tracked
+			pending = append(pending, pendingPublish{
+				remotePath:    meta.RemotePath,
+				localPath:     localPath,
+				state:         tracked,
+				observedState: tracked,
+				observed:      trackedExists,
+				canWrite:      canWrite,
+				mode:          tracked.Mode,
+			})
 			remotePaths[meta.RemotePath] = struct{}{}
+			prog.touch()
 			continue
 		}
-		if err := ensureSecureParentDirectory(s.localRoot, localPath); err != nil {
-			return nil, err
+		localBaseline := localBaselines[rel]
+		if !localBaseline.readable {
+			// A transient editor replacement, unsupported local type, or
+			// oversized local file is not evidence that the remote is invalid.
+			// Preserve this path and continue publishing unrelated entries.
+			s.recordGithubSourceArchiveSkipped(meta.RemotePath, "github source archive baseline snapshot", localBaseline.readErr)
+			remotePaths[meta.RemotePath] = struct{}{}
+			prog.touch()
+			continue
 		}
 		shouldWrite := true
-		if isSymlink {
-			if current, readErr := readLocalSymlinkNoFollow(s.localRoot, localPath, maxWritebackBytes()); readErr == nil && current == header.Linkname {
-				shouldWrite = false
-			}
-		} else if current, readErr := s.readLocalSnapshot(localPath, true); readErr == nil && current.Type == remoteTypeFile && current.Hash == hash {
+		if isSymlink && localBaseline.existed && isSymlinkType(localBaseline.snapshot.Type) && localBaseline.snapshot.Target == header.Linkname {
+			shouldWrite = false
+		} else if !isSymlink && localBaseline.existed && localBaseline.snapshot.Type == remoteTypeFile && localBaseline.snapshot.Hash == hash {
 			shouldWrite = false
 		}
+		stagedPath := ""
 		if shouldWrite {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			stagedPath, err = safeLocalPath(stagingRoot, rel)
+			if err != nil {
+				return nil, err
+			}
+			if err := ensureSecureParentDirectory(stagingRoot, stagedPath); err != nil {
+				return nil, err
+			}
 			var writeErr error
 			if isSymlink {
-				writeErr = writeSymlinkAtomicSecure(s.localRoot, localPath, header.Linkname)
+				writeErr = writeSymlinkAtomicSecure(stagingRoot, stagedPath, header.Linkname)
 			} else {
-				writeErr = writeFileAtomicSecure(s.localRoot, localPath, data, os.FileMode(meta.Mode&0o777))
+				// Staging is private and must remain readable by the publisher
+				// even when legacy metadata reports mode 0000. The authoritative
+				// mode is applied only to the final path after publication.
+				writeErr = writeFileAtomicSecure(stagingRoot, stagedPath, data, 0o600)
 			}
 			if writeErr != nil {
 				return nil, writeErr
 			}
-		}
-		if err := s.applyLocalPermissionsForMode(localPath, canWrite, meta.Mode); err != nil {
-			return nil, err
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		contentType := detectContentType(localPath)
-		s.state.Files[meta.RemotePath] = trackedFile{
-			Revision:    meta.Revision,
-			ContentType: contentType,
-			Encoding:    meta.Encoding,
-			Type:        meta.Type,
-			Target:      meta.Target,
-			Mode:        meta.Mode,
-			Hash:        hash,
-			Dirty:       false,
-			Denied:      false,
-			ReadOnly:    !canWrite,
-		}
+		pending = append(pending, pendingPublish{
+			remotePath:    meta.RemotePath,
+			localPath:     localPath,
+			stagedPath:    stagedPath,
+			localObserved: localBaseline.snapshot,
+			localExisted:  localBaseline.existed,
+			state: trackedFile{
+				Revision:    meta.Revision,
+				ContentType: contentType,
+				Encoding:    meta.Encoding,
+				Type:        meta.Type,
+				Target:      meta.Target,
+				Mode:        meta.Mode,
+				Hash:        hash,
+				Dirty:       false,
+				Denied:      false,
+				ReadOnly:    !canWrite,
+			},
+			observedState: tracked,
+			observed:      trackedExists,
+			canWrite:      canWrite,
+			mode:          meta.Mode,
+		})
 		remotePaths[meta.RemotePath] = struct{}{}
 		s.yieldFullPullStateLock()
 		prog.touch()
 	}
 	for rel, meta := range tree {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, ok := remotePaths[meta.RemotePath]; !ok {
 			return nil, fmt.Errorf("github tar seed missing tree file %s", rel)
 		}
 	}
+	// Nothing under the visible mount root changes until the complete archive
+	// has passed count/path/hash verification. Publish each staged entry with
+	// the existing secure atomic writer; a crash leaves only an ignored staging
+	// directory outside the mount, and the next bootstrap can restart cleanly.
+	for _, entry := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Give watcher/outbox work a turn between each disk publication, then
+		// fence on both accepted writes and pending/failed local edits. The
+		// archive entry was staged against observedState; any newer tracked
+		// state owns the path even if its cloud write has not succeeded yet.
+		s.yieldFullPullStateLock()
+		current, currentExists := s.state.Files[entry.remotePath]
+		if s.fullPullPathTouchedByUpPath(entry.remotePath) ||
+			current.Dirty ||
+			currentExists != entry.observed ||
+			(currentExists && current != entry.observedState) {
+			// A local writeback may have landed after this entry was staged but
+			// before the full archive finished verification. Preserve that newer
+			// local state just as the streaming path does before staging.
+			if currentExists {
+				current.ReadOnly = !entry.canWrite
+				s.state.Files[entry.remotePath] = current
+				if err := s.applyLocalPermissionsForMode(entry.localPath, entry.canWrite, current.Mode); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return nil, err
+				}
+			}
+			prog.touch()
+			continue
+		}
+		localNow, localReadErr := s.readLocalSnapshot(entry.localPath, false)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		localExistsNow := localReadErr == nil
+		if localReadErr != nil && !errors.Is(localReadErr, os.ErrNotExist) {
+			// Treat an unreadable final snapshot as a local concurrent change.
+			// Skipping one uncertain path must not discard the verified archive
+			// or prevent unrelated staged entries from being published.
+			s.recordGithubSourceArchiveSkipped(entry.remotePath, "github source archive final snapshot", localReadErr)
+			prog.touch()
+			continue
+		}
+		if localExistsNow != entry.localExisted ||
+			(localExistsNow && !sameLocalSnapshotIdentity(localNow, entry.localObserved)) {
+			// The watcher may still be inside its debounce window, so tracked
+			// state can look clean even though the destination changed after
+			// staging. Preserve the newer disk state and let the watcher own it.
+			prog.touch()
+			continue
+		}
+		if entry.stagedPath != "" {
+			if err := movePathAtomicSecure(stagingRoot, entry.stagedPath, s.localRoot, entry.localPath, localPermissionsForMode(entry.canWrite, entry.mode)); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := s.applyLocalPermissionsForMode(entry.localPath, entry.canWrite, entry.mode); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		}
+		s.state.Files[entry.remotePath] = entry.state
+		s.clearSkippedMaterialization(entry.remotePath)
+		prog.touch()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return remotePaths, nil
+}
+
+func (s *Syncer) recordGithubSourceArchiveSkipped(remotePath, operation string, err error) {
+	s.recordSkippedMaterialization(remotePath, operation, err)
+	s.state.Counters.PathMaterializationSkipped++
+	s.logf("warning: preserving local file %s because %s failed: %v; queued for retry", normalizeRemotePath(remotePath), operation, err)
+}
+
+func sameLocalSnapshotIdentity(left, right localSnapshot) bool {
+	return normalizeRemoteType(left.Type) == normalizeRemoteType(right.Type) &&
+		left.Target == right.Target &&
+		left.Mode == right.Mode &&
+		left.Hash == right.Hash
 }
 
 func exportSnapshotUnsupported(err error) bool {
@@ -7350,6 +8442,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		)
 	}()
 	remotePaths := map[string]struct{}{}
+	var traversalAclMarkers []string
 	// Traverse in bounded-depth chunks. A depth=200 ListTree request makes the
 	// server enumerate every descendant before the client can reject reserved
 	// runtime paths. A small fixed depth sees a nested .relay directory before
@@ -7382,6 +8475,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				expectedFiles = s.state.BootstrapFilesTotal
 			}
 			strictFilesSeen = s.state.BootstrapStrictFilesSeen
+			traversalAclMarkers = append(traversalAclMarkers, s.state.BootstrapAclMarkers...)
 			if strictCompleteGithubSource && strictFilesSeen == 0 && s.state.BootstrapFilesSynced > 0 {
 				// Older checkpoints predate the strict counter. Their synced
 				// count is a safe lower-bound compatibility signal; any denied
@@ -7483,7 +8577,11 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		if !pageLoaded || loadedDirectory != currentDirectory || loadedCursor != cursor {
 			var err error
 			s.runFullPullIO(func() {
-				page, err = s.client.ListTree(ctx, s.workspace, currentDirectory, fullTreeTraversalDepth, cursor)
+				err = fullPullReadGate.do(ctx, func() error {
+					var listErr error
+					page, listErr = s.client.ListTree(ctx, s.workspace, currentDirectory, fullTreeTraversalDepth, cursor)
+					return listErr
+				})
 			})
 			metrics.listCalls++
 			if err != nil {
@@ -7504,6 +8602,8 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 						queuedDirectories = map[string]struct{}{s.remoteRoot: {}}
 						strictFilesSeen = 0
 						filesThisTraversal = 0
+						traversalAclMarkers = nil
+						s.state.BootstrapAclMarkers = nil
 						s.state.BootstrapStrictFilesSeen = 0
 						s.state.BootstrapFilesSynced = 0
 						s.state.BootstrapDirectoriesDiscovered = 1
@@ -7617,6 +8717,14 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				if entry.Size > 0 {
 					metrics.bytesSeen += entry.Size
 				}
+				// A live `.relayfile.acl` row inside the mounted subtree can
+				// legitimately filter the caller's view below the manifest's
+				// filesExpected count.
+				if path.Base(remotePath) == relayfile.DirectoryPermissionMarkerFile &&
+					len(traversalAclMarkers) < aclMarkerEvidenceLimit {
+					traversalAclMarkers = append(traversalAclMarkers, remotePath)
+					s.state.BootstrapAclMarkers = traversalAclMarkers
+				}
 			case "dir":
 				metrics.directoriesSeen++
 			}
@@ -7633,7 +8741,12 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				s.githubWorkingTreeRemotePathHasStaleHead(remotePath) {
 				continue
 			}
-			if strictCompleteGithubSource && (entry.Type == remoteTypeFile || entry.Type == remoteTypeSymlink) && runtimeRoot == "" {
+			// Live markers are not manifest entries — counting them would
+			// mask a missing snapshot file or force a false overcount.
+			if strictCompleteGithubSource &&
+				(entry.Type == remoteTypeFile || entry.Type == remoteTypeSymlink) &&
+				runtimeRoot == "" &&
+				path.Base(remotePath) != relayfile.DirectoryPermissionMarkerFile {
 				strictFilesThisChunk++
 			}
 			if runtimeRoot != "" {
@@ -7721,6 +8834,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 				Index:      len(readJobs),
 				RemotePath: remotePath,
 				Size:       entry.Size,
+				Entry:      entry,
 			})
 		}
 		var readErr error
@@ -7797,6 +8911,7 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 		strictFilesSeen += strictFilesThisChunk
 		if strictCompleteGithubSource {
 			s.state.BootstrapStrictFilesSeen = strictFilesSeen
+			s.state.BootstrapAclMarkers = traversalAclMarkers
 		}
 		pageOffset = entryEnd
 		filesThisTraversal += fileEntriesThisChunk
@@ -7861,10 +8976,26 @@ func (s *Syncer) pullRemoteFullTree(ctx context.Context, conflicted map[string]s
 	// positive server total independently proves an empty listing is incomplete.
 	// A resumed final page may legitimately contain no files after earlier
 	// cycles mirrored the prefix, and pruned/lazy totals are not comparable.
+	aclFilteredUndercount := false
 	if strictCompleteGithubSource && strictFilesSeen != expectedFiles {
-		return fmt.Errorf("complete-v1 github tree verification failed: listed %d files, manifest expected %d", strictFilesSeen, expectedFiles)
+		countErr := fmt.Errorf("complete-v1 github tree verification failed: listed %d files, manifest expected %d", strictFilesSeen, expectedFiles)
+		if strictFilesSeen > expectedFiles {
+			return countErr
+		}
+		// An undercount is only legitimate when workspace ACL markers can hide
+		// part of the caller's view — every listed file was still verified
+		// against the snapshot above.
+		aclMayFilter, aclErr := s.workspaceAclMayFilterView(ctx, s.githubWorkingTree.ContentsRoot, traversalAclMarkers)
+		if aclErr != nil {
+			return fmt.Errorf("%w; acl marker probe failed: %v", countErr, aclErr)
+		}
+		if !aclMayFilter {
+			return countErr
+		}
+		aclFilteredUndercount = true
+		s.logf("complete-v1 github tree listed %d of %d manifest files; workspace ACL markers filter this caller's view", strictFilesSeen, expectedFiles)
 	}
-	if len(remotePaths) == 0 && (startedFromEmpty || s.state.BootstrapFilesSynced == 0) && !s.lazyRepos && !(strictCompleteGithubSource && expectedFiles == 0) {
+	if len(remotePaths) == 0 && (startedFromEmpty || s.state.BootstrapFilesSynced == 0) && !s.lazyRepos && !aclFilteredUndercount && !(strictCompleteGithubSource && expectedFiles == 0) {
 		if s.state.BootstrapFilesTotalUnavailable {
 			expectedFiles = 0
 		}
@@ -7938,6 +9069,7 @@ type bootstrapReadJob struct {
 	RemotePath     string
 	Size           int64
 	ForcePointRead bool
+	Entry          TreeEntry
 }
 
 type bootstrapReadResult struct {
@@ -8016,6 +9148,20 @@ func (s *Syncer) readBootstrapFiles(ctx context.Context, jobs []bootstrapReadJob
 	return results
 }
 
+// cachedBootstrapFile materializes a bootstrap job from the local
+// content-addressed store when the authorizing tree entry names a hash the
+// store already holds. The store holds bytes only; every piece of path
+// metadata comes from this mount's own tree entry.
+func (s *Syncer) cachedBootstrapFile(job bootstrapReadJob) (RemoteFile, bool) {
+	cached, ok := s.objectCache.get(job.Entry.ContentHash, job.Entry.Encoding)
+	if !ok {
+		return RemoteFile{}, false
+	}
+	cached.Path, cached.Revision = job.RemotePath, job.Entry.Revision
+	cached.Type, cached.Target, cached.Mode = job.Entry.Type, job.Entry.Target, job.Entry.Mode
+	return cached, true
+}
+
 // readBootstrapFilesEach dispatches bulk reads and oversized point reads in
 // index order. Oversized point reads are each passed as a singleton, so their
 // response body is released before the next oversized read begins. The
@@ -8023,6 +9169,22 @@ func (s *Syncer) readBootstrapFiles(ctx context.Context, jobs []bootstrapReadJob
 // complete; callers that need incremental oversized reads stay on the bulk
 // path above.
 func (s *Syncer) readBootstrapFilesEach(ctx context.Context, jobs []bootstrapReadJob, prog bootstrapProgress, handle func(bootstrapReadResult) error) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	remaining := make([]bootstrapReadJob, 0, len(jobs))
+	for _, job := range jobs {
+		cached, ok := s.cachedBootstrapFile(job)
+		if !ok {
+			remaining = append(remaining, job)
+			continue
+		}
+		prog.touch()
+		if err := handle(bootstrapReadResult{Index: job.Index, RemotePath: job.RemotePath, File: cached}); err != nil {
+			return err
+		}
+	}
+	jobs = remaining
 	if len(jobs) == 0 {
 		return nil
 	}
@@ -8051,7 +9213,12 @@ func (s *Syncer) readBootstrapFilesBulkEach(ctx context.Context, client bulkRead
 		for index, job := range batch {
 			paths[index] = job.RemotePath
 		}
-		response, err := client.ReadFilesBulk(ctx, s.workspace, paths)
+		var response BulkReadResponse
+		err := fullPullReadGate.do(ctx, func() error {
+			var readErr error
+			response, readErr = client.ReadFilesBulk(ctx, s.workspace, paths)
+			return readErr
+		})
 		if err != nil {
 			if isBulkReadUnsupported(err) {
 				unsupported = &bulkReadUnsupportedError{remaining: append([]bootstrapReadJob(nil), remaining...)}
@@ -8102,20 +9269,16 @@ func (s *Syncer) readBootstrapFilesBulkEach(ctx context.Context, client bulkRead
 				continue
 			}
 			prog.touch()
+			file := RemoteFile{
+				Path: result.Path, Type: result.Type, Target: result.Target, Mode: result.Mode,
+				Revision: result.Revision, ContentType: result.ContentType, Content: result.Content,
+				Encoding: result.Encoding, ContentHash: result.ContentHash,
+			}
+			s.objectCache.put(file)
 			if callbackErr := handle(bootstrapReadResult{
 				Index:      job.Index,
 				RemotePath: job.RemotePath,
-				File: RemoteFile{
-					Path:        result.Path,
-					Type:        result.Type,
-					Target:      result.Target,
-					Mode:        result.Mode,
-					Revision:    result.Revision,
-					ContentType: result.ContentType,
-					Content:     result.Content,
-					Encoding:    result.Encoding,
-					ContentHash: result.ContentHash,
-				},
+				File:       file,
 			}); callbackErr != nil {
 				return callbackErr
 			}
@@ -8276,8 +9439,19 @@ func (s *Syncer) readBootstrapFilesIndividuallyBatchEach(ctx context.Context, jo
 		go func() {
 			defer wg.Done()
 			for job := range jobCh {
-				file, err := s.client.ReadFile(readCtx, s.workspace, job.RemotePath)
+				if cached, ok := s.cachedBootstrapFile(job); ok {
+					prog.touch()
+					resultCh <- bootstrapReadResult{Index: job.Index, RemotePath: job.RemotePath, File: cached}
+					continue
+				}
+				var file RemoteFile
+				err := fullPullReadGate.do(readCtx, func() error {
+					var readErr error
+					file, readErr = s.client.ReadFile(readCtx, s.workspace, job.RemotePath)
+					return readErr
+				})
 				if err == nil {
+					s.objectCache.put(file)
 					prog.touch()
 				}
 				resultCh <- bootstrapReadResult{
@@ -8315,8 +9489,8 @@ func bootstrapReadWorkers() int {
 	if err != nil || v <= 0 {
 		return defaultBootstrapReadWorkers
 	}
-	if v > 64 {
-		return 64
+	if v > 4 {
+		return 4
 	}
 	return v
 }
@@ -8333,6 +9507,7 @@ func (s *Syncer) markBootstrapComplete() {
 	s.state.BootstrapStartedAt = ""
 	s.state.BootstrapFilesSynced = 0
 	s.state.BootstrapStrictFilesSeen = 0
+	s.state.BootstrapAclMarkers = nil
 	s.state.BootstrapFilesTotal = 0
 	s.state.BootstrapFilesTotalUnavailable = false
 	s.state.BootstrapStallCycles = 0
@@ -9325,8 +10500,8 @@ func incrementalReadWorkers() int {
 	if err != nil || workers <= 0 {
 		return defaultIncrementalReadWorkers
 	}
-	if workers > 64 {
-		return 64
+	if workers > 4 {
+		return 4
 	}
 	return workers
 }
@@ -9865,6 +11040,10 @@ func (s *Syncer) applyLocalPermissionsForMode(localPath string, canWrite bool, r
 		// symlink, even when a remote event races a local type replacement.
 		return nil
 	}
+	return os.Chmod(localPath, localPermissionsForMode(canWrite, remoteMode))
+}
+
+func localPermissionsForMode(canWrite bool, remoteMode uint32) os.FileMode {
 	mode := os.FileMode(remoteMode & 0o7777)
 	if mode.Perm() == 0 {
 		mode = 0o644
@@ -9872,7 +11051,7 @@ func (s *Syncer) applyLocalPermissionsForMode(localPath string, canWrite bool, r
 	if !canWrite {
 		mode &^= 0o222
 	}
-	return os.Chmod(localPath, mode.Perm())
+	return mode.Perm()
 }
 
 // enforceSyncModePermissionsOnTransition applies the current scope-derived
@@ -10077,9 +11256,12 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 	if !s.recoverStartupDrift && s.localWatcherActive && !s.pollLocalChanges {
 		return conflicted, nil
 	}
-	localFiles, err := s.scanLocalFiles()
+	localFiles, capturedContent, err := s.scanLocalFilesCapturing(true)
 	if err != nil {
 		return nil, err
+	}
+	if s.retainPushLocalScan {
+		s.lastPushLocalScan = localFiles
 	}
 
 	localRemotePaths := make([]string, 0, len(localFiles))
@@ -10214,11 +11396,23 @@ func (s *Syncer) pushLocal(ctx context.Context) (map[string]struct{}, error) {
 			s.state.Files[remotePath] = tracked
 			continue
 		}
-		fullSnapshot, err := s.readLocalSnapshot(localPath, true)
-		if err != nil {
-			return nil, err
+		if captured, ok := capturedContent[remotePath]; ok && !exists && captured.fresh(localPath) {
+			// The scan already read this untracked file whole and it is
+			// provably unchanged since (same inode, size and mtime as before
+			// that read). Release the map's reference so content is retained
+			// only as long as the pending batch needs it.
+			delete(capturedContent, remotePath)
+			snapshot = captured.snapshot
+		} else {
+			// Not captured, or the file changed after the scan read it: read
+			// the current bytes, exactly as before content capture existed.
+			delete(capturedContent, remotePath)
+			fullSnapshot, err := s.readLocalSnapshot(localPath, true)
+			if err != nil {
+				return nil, err
+			}
+			snapshot = fullSnapshot
 		}
-		snapshot = fullSnapshot
 		pendingWrite, err := s.preparePendingBulkWrite(ctx, remotePath, localPath, snapshot, tracked, exists)
 		if err != nil {
 			return nil, err
@@ -10340,11 +11534,65 @@ func (s *Syncer) applyWriteDenied(ctx context.Context, remotePath, localPath str
 }
 
 func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
+	results, _, err := s.scanLocalFilesCapturing(false)
+	return results, err
+}
+
+// capturedLocalFile is a full snapshot read during pushLocal's scan plus the
+// Lstat taken immediately before that read.
+type capturedLocalFile struct {
+	snapshot localSnapshot
+	info     os.FileInfo
+}
+
+// fresh reports whether localPath is still the same regular file, with the
+// same size and modification time, that was observed before the captured
+// read. Any write that began during or after the read moves mtime past the
+// pre-read stat, so a match proves the captured bytes are still current.
+func (c capturedLocalFile) fresh(localPath string) bool {
+	if c.info == nil {
+		return false
+	}
+	current, err := os.Lstat(localPath)
+	if err != nil || !current.Mode().IsRegular() {
+		return false
+	}
+	return os.SameFile(c.info, current) &&
+		current.Size() == c.info.Size() &&
+		current.ModTime().Equal(c.info.ModTime()) &&
+		current.Mode() == c.info.Mode()
+}
+
+const (
+	// localScanCaptureMaxFileBytes bounds which untracked files pushLocal's
+	// scan keeps in memory instead of hashing and then re-reading them.
+	localScanCaptureMaxFileBytes int64 = 1 << 20
+	// localScanCaptureBudgetBytes bounds the total raw bytes captured by one
+	// scan. Beyond it the scan falls back to hash-only reads, so a huge
+	// untracked tree costs no more memory than before.
+	localScanCaptureBudgetBytes int64 = 64 << 20
+)
+
+// scanLocalFilesCapturing is scanLocalFiles that, when captureUntracked is
+// set, reads small untracked regular files whole during the walk and returns
+// those full snapshots in captured (keyed by remote path), together with the
+// file's pre-read Lstat. pushLocal must read every untracked file in full
+// anyway; capturing it here turns the hash-then-reread double read into one
+// read. The scan map keeps its usual hash-only shape, derived from the very
+// same read, so the hash and the captured content always agree. Consumers
+// must check capturedLocalFile.fresh before using the content; a file that
+// changed after the scan read it is re-read, so the latest bytes are pushed.
+func (s *Syncer) scanLocalFilesCapturing(captureUntracked bool) (map[string]localSnapshot, map[string]capturedLocalFile, error) {
 	results := map[string]localSnapshot{}
+	var captured map[string]capturedLocalFile
+	captureBudget := localScanCaptureBudgetBytes
+	if captureUntracked && !s.lowMemory {
+		captured = map[string]capturedLocalFile{}
+	}
 	githubPathIndex := s.githubWorkingTreePathIndex()
 	statePathAbs, err := filepath.Abs(s.stateFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = filepath.WalkDir(s.localRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -10457,9 +11705,15 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 			s.state.Counters.SkippedOversizeWriteback++
 			return nil
 		}
+		skipLazyUntracked := s.shouldSkipLazyUntrackedPush(remotePath)
+		capture := false
+		if captured != nil && !skipLazyUntracked && info.Size() <= localScanCaptureMaxFileBytes && info.Size() <= captureBudget {
+			_, tracked := s.state.Files[remotePath]
+			capture = !tracked
+		}
 		var snapshot localSnapshot
 		s.runReservedSyncIO(func() {
-			snapshot, err = s.readLocalSnapshot(path, false)
+			snapshot, err = s.readLocalSnapshot(path, capture)
 		})
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -10467,7 +11721,18 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 			}
 			return err
 		}
-		if s.shouldSkipLazyUntrackedPush(remotePath) {
+		if capture && !isSymlinkType(snapshot.Type) {
+			captureBudget -= int64(len(snapshot.RawContent))
+			captured[remotePath] = capturedLocalFile{snapshot: snapshot, info: info}
+			snapshot = localSnapshot{
+				ContentType: snapshot.ContentType,
+				Type:        snapshot.Type,
+				Mode:        snapshot.Mode,
+				Hash:        snapshot.Hash,
+				LocalPath:   snapshot.LocalPath,
+			}
+		}
+		if skipLazyUntracked {
 			// Only flag the snapshot here; do NOT increment
 			// Counters.SkippedLazyUntrackedPush in this function.
 			// scanLocalFiles also runs from savePublicState (status-display
@@ -10483,9 +11748,9 @@ func (s *Syncer) scanLocalFiles() (map[string]localSnapshot, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return results, nil
+	return results, captured, nil
 }
 
 // githubAdapterCreateCommandPathPatterns enumerate the GitHub Relayfile
@@ -10918,6 +12183,43 @@ func (s *Syncer) savePublicStateWithLocalScan(scanLocal bool) error {
 			return err
 		}
 	}
+	return s.savePublicStateWithLocalFiles(currentFiles, scanLocal)
+}
+
+// dropVanishedPushScanEntries removes, from a scan taken before a flush, the
+// paths whose local files no longer exist. Only entries the public state
+// would publish from the scan itself are checked — untracked paths (listed as
+// writeback-pending/skipped) and tracked DeletePending paths — so after a
+// successful drain this is a handful of Lstats, not a tree walk.
+func (s *Syncer) dropVanishedPushScanEntries(scan map[string]localSnapshot) map[string]localSnapshot {
+	for remotePath, snapshot := range scan {
+		if tracked, ok := s.state.Files[remotePath]; ok && !tracked.DeletePending {
+			continue
+		}
+		localPath := snapshot.LocalPath
+		if strings.TrimSpace(localPath) == "" {
+			var err error
+			if localPath, err = s.remoteToLocalPath(remotePath); err != nil {
+				continue
+			}
+		}
+		if _, err := os.Lstat(localPath); errors.Is(err, os.ErrNotExist) {
+			delete(scan, remotePath)
+		}
+	}
+	return scan
+}
+
+// saveStateWithLocalFiles is saveState with a caller-supplied local scan
+// (the hash-only map scanLocalFiles returns) instead of a fresh tree walk.
+func (s *Syncer) saveStateWithLocalFiles(currentFiles map[string]localSnapshot) error {
+	if err := s.savePrivateState(); err != nil {
+		return err
+	}
+	return s.savePublicStateWithLocalFiles(currentFiles, !s.lowMemory)
+}
+
+func (s *Syncer) savePublicStateWithLocalFiles(currentFiles map[string]localSnapshot, scanLocal bool) error {
 	conflictsByPath, pendingConflicts, err := s.listConflictArtifacts()
 	if err != nil {
 		return err
@@ -12495,12 +13797,7 @@ func (c *HTTPClient) retryDelay(attempt int, retryAfterHeader string) time.Durat
 	if maxDelay <= 0 {
 		maxDelay = defaultRetryAfterMaxDelay
 	}
-	if retryAfter := parseRetryAfter(retryAfterHeader); retryAfter > 0 {
-		if retryAfter > maxDelay {
-			return maxDelay
-		}
-		return retryAfter
-	}
+	retryAfter := parseRetryAfter(retryAfterHeader)
 	delay := c.baseDelay
 	if delay <= 0 {
 		delay = 100 * time.Millisecond
@@ -12508,13 +13805,18 @@ func (c *HTTPClient) retryDelay(attempt int, retryAfterHeader string) time.Durat
 	for i := 1; i < attempt; i++ {
 		delay *= 2
 		if delay >= maxDelay {
-			return maxDelay
+			delay = maxDelay
+			break
 		}
 	}
 	if delay > maxDelay {
-		return maxDelay
+		delay = maxDelay
 	}
-	return delay
+	jittered := time.Duration(rand.Float64() * float64(delay))
+	if retryAfter > jittered {
+		return retryAfter
+	}
+	return jittered
 }
 
 func parseRetryAfter(header string) time.Duration {

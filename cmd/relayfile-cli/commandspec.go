@@ -317,7 +317,7 @@ func relayfileCommands() []cliCommandSpec {
 					Options: []cliOptionSpec{
 						cloudAPIURLOption,
 						{Flags: "--backend <backend>", Description: "filter by backend (nango or composio)"},
-						{Flags: "--search <query>", Description: "search provider id, display name, category, or backend"},
+						{Flags: "--search <query>", Description: "search provider id, display name, category, backend, or event name"},
 						jsonFlagOption,
 						{Flags: "--refresh", Description: "refresh the cached provider catalog", DefaultValue: false},
 					},
@@ -332,6 +332,31 @@ func relayfileCommands() []cliCommandSpec {
 						{Flags: "--backend <backend>", Description: "filter by backend (nango or composio)"},
 						jsonFlagOption,
 						{Flags: "--refresh", Description: "refresh the cached provider catalog", DefaultValue: false},
+					},
+				},
+				{
+					Name:        "events",
+					Description: "List a provider's subscribable events from the cloud integration catalog",
+					flagSource:  "runIntegrationEvents",
+					Args:        []cliArgSpec{{Name: "provider", Description: "provider id, e.g. jira", Required: true}},
+					Options: []cliOptionSpec{
+						cloudAPIURLOption,
+						jsonFlagOption,
+						{Flags: "--refresh", Description: "refresh the cached provider catalog", DefaultValue: false},
+						{Flags: "--subscribable", Description: "only list events the catalog marks subscribable", DefaultValue: false},
+					},
+				},
+				{
+					Name:        "describe",
+					Description: "Describe a provider's events, subscription options, and delivered event envelope",
+					flagSource:  "runIntegrationDescribe",
+					Args:        []cliArgSpec{{Name: "provider", Description: "provider id, e.g. jira", Required: true}},
+					Options: []cliOptionSpec{
+						{Flags: "--event <event>", Description: "describe one event by normalized or native name, e.g. comment.created"},
+						cloudAPIURLOption,
+						jsonFlagOption,
+						{Flags: "--refresh", Description: "refresh the cached provider catalog", DefaultValue: false},
+						{Flags: "--subscribable", Description: "only describe events the catalog marks subscribable", DefaultValue: false},
 					},
 				},
 				{
@@ -371,15 +396,16 @@ func relayfileCommands() []cliCommandSpec {
 				},
 				{
 					Name:        "set-metadata",
-					Description: "Set provider connection metadata as KEY=VALUE pairs",
+					Description: "Set provider connection metadata from KEY=VALUE pairs or a JSON file",
 					flagSource:  "runIntegrationSetMetadata",
 					Args: []cliArgSpec{
 						{Name: "provider", Description: "provider id", Required: true},
-						{Name: "assignments", Description: "one or more KEY=VALUE metadata assignments", Required: true, Variadic: true},
+						{Name: "assignments", Description: "KEY=VALUE metadata assignments (or use --metadata-file)", Variadic: true},
 					},
 					Options: []cliOptionSpec{
 						workspaceFlagOption,
 						cloudAPIURLOption,
+						{Flags: "--metadata-file <file>", Description: "JSON object file (instead of KEY=VALUE pairs)"},
 						{Flags: "--yes", Description: "skip confirmation", DefaultValue: false},
 					},
 				},
@@ -680,9 +706,10 @@ func relayfileCommands() []cliCommandSpec {
 				{Flags: "--path <path>", Description: "remote path to list", DefaultValue: "/"},
 				{Flags: "--depth <n>", Description: "tree depth", DefaultValue: 1},
 				{Flags: "--json", Description: "print the raw JSON response", DefaultValue: false},
+				{Flags: "--no-retry", Description: "fail immediately on 429/503 instead of retrying", DefaultValue: false},
 			},
 			dispatch: func(inv cliInvocation) error {
-				return runTree(inv.args, inv.stdout)
+				return runTree(inv.args, inv.stdout, inv.stderr)
 			},
 		},
 		{
@@ -703,9 +730,10 @@ func relayfileCommands() []cliCommandSpec {
 				tokenFlagOption,
 				{Flags: "--output <file>", Description: "output file path or - for stdout", DefaultValue: "-"},
 				{Flags: "--json", Description: "print the raw JSON response", DefaultValue: false},
+				{Flags: "--no-retry", Description: "fail immediately on 429/503 instead of retrying", DefaultValue: false},
 			},
 			dispatch: func(inv cliInvocation) error {
-				return runRead(inv.args, inv.stdout)
+				return runRead(inv.args, inv.stdout, inv.stderr)
 			},
 		},
 		{
@@ -741,9 +769,14 @@ func relayfileCommands() []cliCommandSpec {
 			Description: "Show sync status and local mirror state for a workspace",
 			flagSource:  "runStatus",
 			Args:        []cliArgSpec{workspaceArg},
-			Options:     []cliOptionSpec{serverFlagOption, tokenFlagOption, jsonFlagOption},
+			Options: []cliOptionSpec{
+				serverFlagOption,
+				tokenFlagOption,
+				jsonFlagOption,
+				{Flags: "--no-retry", Description: "fail immediately on 429/503 instead of retrying", DefaultValue: false},
+			},
 			dispatch: func(inv cliInvocation) error {
-				return runStatus(inv.args, inv.stdout)
+				return runStatus(inv.args, inv.stdout, inv.stderr)
 			},
 		},
 		{
@@ -768,21 +801,6 @@ func relayfileCommands() []cliCommandSpec {
 			},
 			dispatch: func(inv cliInvocation) error {
 				return runLogs(inv.args, inv.stdout)
-			},
-		},
-		{
-			Name:        "observer",
-			Description: "Open the hosted file observer for a workspace",
-			flagSource:  "runObserver",
-			Args:        []cliArgSpec{workspaceArg},
-			Options: []cliOptionSpec{
-				serverFlagOption,
-				tokenFlagOption,
-				{Flags: "--url <url>", Description: "observer URL (default: $RELAYFILE_OBSERVER_URL or the hosted observer)"},
-				{Flags: "--no-open", Description: "print the observer URL without opening a browser", DefaultValue: false},
-			},
-			dispatch: func(inv cliInvocation) error {
-				return runObserver(inv.args, inv.stdout)
 			},
 		},
 		{
@@ -936,6 +954,7 @@ func mountOptions() []cliOptionSpec {
 		{Flags: "--mode <mode>", Description: "mount mode: poll (recommended) or fuse"},
 		{Flags: "--interval <duration>", Description: "sync interval"},
 		{Flags: "--interval-jitter <ratio>", Description: "sync interval jitter ratio (0.0-1.0)"},
+		{Flags: "--startup-jitter <duration>", Description: "maximum random delay before the first sync cycle, so mounts started together (scheduled sandboxes, scoped siblings) do not bootstrap in lockstep (0 disables)"},
 		{Flags: "--timeout <duration>", Description: "per-sync timeout"},
 		{Flags: "--bootstrap-timeout <duration>", Description: "hard cap for the one-time/full-tree bootstrap pull (0 = unbounded while making progress)"},
 		{Flags: "--bootstrap-max-files-per-cycle <n>", Description: "maximum files materialized per resumable tree-bootstrap cycle (-1 = legacy unbounded tree behavior)"},

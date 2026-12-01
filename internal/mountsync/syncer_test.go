@@ -3,6 +3,7 @@ package mountsync
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -65,8 +66,8 @@ func TestHTTPClientRetryDelayHonorsRetryAfter(t *testing.T) {
 	if got := client.retryDelay(1, "30"); got != 30*time.Second {
 		t.Fatalf("expected Retry-After 30s, got %s", got)
 	}
-	if got := client.retryDelay(1, "999"); got != defaultRetryAfterMaxDelay {
-		t.Fatalf("expected Retry-After cap %s, got %s", defaultRetryAfterMaxDelay, got)
+	if got := client.retryDelay(1, "999"); got != 999*time.Second {
+		t.Fatalf("expected Retry-After floor 999s, got %s", got)
 	}
 }
 
@@ -155,10 +156,10 @@ func TestRedactSensitiveLogQueryValues(t *testing.T) {
 }
 
 func TestWebSocketReconnectDelayBounds(t *testing.T) {
-	if got := websocketReconnectDelay(1); got < defaultWebSocketReconnectBase || got > defaultWebSocketReconnectBase+defaultWebSocketReconnectJitter {
+	if got := websocketReconnectDelay(1); got < 0 || got > defaultWebSocketReconnectBase {
 		t.Fatalf("first reconnect delay out of bounds: %s", got)
 	}
-	if got := websocketReconnectDelay(20); got < defaultWebSocketReconnectMax-defaultWebSocketReconnectJitter || got > defaultWebSocketReconnectMax {
+	if got := websocketReconnectDelay(20); got < 0 || got > defaultWebSocketReconnectMax {
 		t.Fatalf("capped reconnect delay out of bounds: %s", got)
 	}
 }
@@ -2231,6 +2232,161 @@ func TestReconcileUsesBoundedTreeForFreshScopedInitialPull(t *testing.T) {
 	}
 }
 
+func TestBootstrapCompleteFullRepullPreservesUntouchedSnapshotFilesAfterAgentEdit(t *testing.T) {
+	const (
+		workspaceID  = "ws_complete_snapshot_export"
+		contentsRoot = "/github/repos/AgentWorkforce/cloud/contents"
+		headSHA      = "head123"
+		editedRel    = "src/app.ts"
+	)
+	remotePath := func(rel string) string {
+		return contentsRoot + "/" + rel + "@" + headSHA + ".json"
+	}
+	initial := map[string]string{
+		"README.md":     "# Cloud\n",
+		"docs/guide.md": "# Guide\n",
+		editedRel:       "export const answer = 41;\n",
+		"src/config.ts": "export const enabled = true;\n",
+	}
+	const agentEdit = "export const answer = 42;\n"
+
+	newMountedSnapshot := func(t *testing.T) (*Syncer, *fakeJSONExportClient, string) {
+		t.Helper()
+		base := &fakeClient{
+			files:           make(map[string]RemoteFile, len(initial)),
+			revisionCounter: len(initial),
+		}
+		client := &fakeJSONExportClient{fakeClient: base}
+		localDir := t.TempDir()
+		syncer, err := NewSyncer(client, SyncerOptions{
+			WorkspaceID:   workspaceID,
+			RemoteRoot:    contentsRoot,
+			LocalRoot:     localDir,
+			WebSocket:     boolPtr(false),
+			FullPullEvery: -1,
+		})
+		if err != nil {
+			t.Fatalf("NewSyncer: %v", err)
+		}
+		syncer.githubWorkingTree.HeadSHA = headSHA
+		syncer.state.GithubWorkingTreeHeadSHA = headSHA
+		syncer.state.BootstrapComplete = true
+		syncer.state.LastAppliedRevision = "rev_4"
+
+		rels := make([]string, 0, len(initial))
+		for rel := range initial {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for index, rel := range rels {
+			content := initial[rel]
+			path := remotePath(rel)
+			revision := fmt.Sprintf("rev_%d", index+1)
+			base.files[path] = RemoteFile{
+				Path:        path,
+				Revision:    revision,
+				ContentType: detectContentType(rel),
+				Content:     content,
+				ContentHash: hashString(content),
+			}
+			localPath := filepath.Join(localDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(localPath, []byte(content), 0o644); err != nil {
+				t.Fatalf("seed %s: %v", rel, err)
+			}
+			syncer.state.Files[path] = trackedFile{
+				Revision:    revision,
+				ContentType: detectContentType(rel),
+				Hash:        hashString(content),
+			}
+		}
+		if err := syncer.saveState(); err != nil {
+			t.Fatalf("persist bootstrap-complete snapshot state: %v", err)
+		}
+
+		editedPath := filepath.Join(localDir, filepath.FromSlash(editedRel))
+		if err := os.WriteFile(editedPath, []byte(agentEdit), 0o644); err != nil {
+			t.Fatalf("write agent edit: %v", err)
+		}
+		if err := syncer.HandleLocalChange(context.Background(), editedRel, fsnotify.Write); err != nil {
+			t.Fatalf("push agent edit: %v", err)
+		}
+		if got := base.files[remotePath(editedRel)].Content; got != agentEdit {
+			t.Fatalf("agent edit was not written through before re-pull: got %q", got)
+		}
+		return syncer, client, localDir
+	}
+
+	t.Run("complete format=json export preserves every untouched file", func(t *testing.T) {
+		syncer, client, localDir := newMountedSnapshot(t)
+
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("full re-pull: %v", err)
+		}
+
+		if client.exportCalls != 1 || len(client.exportPaths) != 1 || client.exportPaths[0] != contentsRoot {
+			t.Fatalf("full re-pull did not use one ExportFiles format=json snapshot for %s: calls=%d paths=%v", contentsRoot, client.exportCalls, client.exportPaths)
+		}
+		if client.listTreeCalls != 0 {
+			t.Fatalf("full re-pull unexpectedly used tree fallback: calls=%d", client.listTreeCalls)
+		}
+		if got := len(syncer.state.Files); got != len(initial) {
+			t.Fatalf("tracked files after complete export = %d, want %d", got, len(initial))
+		}
+		for rel, content := range initial {
+			want := content
+			if rel == editedRel {
+				want = agentEdit
+			}
+			localPath := filepath.Join(localDir, filepath.FromSlash(rel))
+			assertLocalFileContent(t, localPath, want)
+			if _, err := os.Stat(syncer.tombstoneFile(remotePath(rel))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("complete export created a delete tombstone for %s: %v", rel, err)
+			}
+		}
+	})
+
+	t.Run("incomplete format=json export would delete an omitted untouched file", func(t *testing.T) {
+		syncer, client, localDir := newMountedSnapshot(t)
+		omittedRel := "docs/guide.md"
+		omittedRemote := remotePath(omittedRel)
+		client.omitPaths = map[string]struct{}{omittedRemote: {}}
+
+		advanceExportRevision := func(revision string) {
+			readmeRemote := remotePath("README.md")
+			readme := client.files[readmeRemote]
+			readme.Revision = revision
+			client.files[readmeRemote] = readme
+		}
+		advanceExportRevision("rev_6")
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("first incomplete full re-pull: %v", err)
+		}
+		omittedLocal := filepath.Join(localDir, filepath.FromSlash(omittedRel))
+		if _, err := os.Stat(omittedLocal); err != nil {
+			t.Fatalf("first incomplete observation must retain %s pending confirmation: %v", omittedRel, err)
+		}
+		pending, err := syncer.loadTombstone(omittedRemote)
+		if err != nil || pending == nil || pending.Attempts != 1 {
+			t.Fatalf("first incomplete export did not record one pending delete observation: tombstone=%+v err=%v", pending, err)
+		}
+
+		advanceExportRevision("rev_7")
+		if err := syncer.pullRemoteFull(context.Background(), nil, bootstrapProgress{}); err != nil {
+			t.Fatalf("second incomplete full re-pull: %v", err)
+		}
+		if _, tracked := syncer.state.Files[omittedRemote]; tracked {
+			t.Fatalf("omitted snapshot file remained tracked after confirmed incomplete exports")
+		}
+		if _, err := os.Stat(omittedLocal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("two advancing incomplete exports should demonstrate deletion of omitted %s; stat err=%v", omittedRel, err)
+		}
+		assertLocalFileContent(t, filepath.Join(localDir, filepath.FromSlash(editedRel)), agentEdit)
+	})
+}
+
 func TestReconcileSkipsAtomicExportForWorkspaceRoot(t *testing.T) {
 	base := &fakeClient{
 		files: map[string]RemoteFile{
@@ -2951,6 +3107,9 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 	if client.lastTarSeed.SourceProfile != "complete-v1" {
 		t.Fatalf("expected complete source profile on tar export, got %q", client.lastTarSeed.SourceProfile)
 	}
+	if !client.lastTarSeed.SourceArchive || client.lastTarSeed.Gzip {
+		t.Fatalf("expected source archive request with raw (gzip=0) generated tar, got %+v", client.lastTarSeed)
+	}
 	gotReadme, err := os.ReadFile(filepath.Join(localDir, "README.md"))
 	if err != nil {
 		t.Fatalf("read seeded README: %v", err)
@@ -2980,6 +3139,9 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 		ContentType: "application/json",
 		Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":3}`,
 	}
+	client.events = append(client.events, FilesystemEvent{
+		EventID: "evt_4", Type: "file.updated", Path: sentinelPath, Revision: "rev_4",
+	})
 	mismatchDir := t.TempDir()
 	mismatchSyncer, err := NewSyncer(client, SyncerOptions{
 		WorkspaceID:   "ws_tar_seed_count_mismatch",
@@ -2998,6 +3160,453 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedsAndStoresCursor(t *testing.T) {
 	}
 	if client.tarCalls != 1 {
 		t.Fatalf("count mismatch must fail before tar export; got %d total tar calls", client.tarCalls)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedToleratesAclFilteredCount(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	app := []byte("export const ok = true;\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	appRemote := contentsRoot + "/src/app.ts@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// The manifest counted 3 files but the workspace ACL hides one
+	// (credentials.ts) from this caller — the same shape production hit when a
+	// root `/.relayfile.acl` denied `**/credentials*` reads on the import
+	// workspace.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":3}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Content:     "deny:scope:workspace:noop:read:/**/credentials*",
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+				appRemote: {
+					Path:        appRemote,
+					Revision:    "rev_3",
+					ContentType: "application/json",
+					Content:     string(app),
+					ContentHash: hashBytes(app),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		// The merged tar export is ACL-filtered server-side, so it matches the
+		// caller-visible tree exactly (2 of 3 manifest files).
+		tarFiles: map[string][]byte{
+			"README.md":  readme,
+			"src/app.ts": app,
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_acl_filtered",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed with ACL-filtered view: %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export to be used once, got %d", client.tarCalls)
+	}
+	gotReadme, err := os.ReadFile(filepath.Join(localDir, "README.md"))
+	if err != nil {
+		t.Fatalf("read seeded README: %v", err)
+	}
+	if !bytes.Equal(gotReadme, readme) {
+		t.Fatalf("unexpected README content: %q", string(gotReadme))
+	}
+	if got := client.readFileCallsByPath[markerPath]; got != 1 {
+		t.Fatalf("expected one ancestor ACL marker probe, got %d", got)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedRejectsUndercountWithoutAclMarkers(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	// No ACL markers anywhere: the missing file must stay a hard failure so a
+	// broken server projection cannot silently materialize a partial tree.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_no_acl",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	err = syncer.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "tree listed 1 entries, clone manifest expected 2") {
+		t.Fatalf("expected strict count mismatch without ACL markers, got %v", err)
+	}
+	if client.tarCalls != 0 {
+		t.Fatalf("tar export must not run after the count check fails, got %d calls", client.tarCalls)
+	}
+}
+
+func TestAclMarkerDeniesReadUnder(t *testing.T) {
+	const root = "/github/repos/AgentWorkforce/cloud/contents"
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"read deny wildcard", "deny:scope:workspace:noop:read:/**/*.key", true},
+		{"read deny covering subtree", "deny:scope:relayfile:fs:read:" + root + "/private/**", true},
+		{"read deny unrelated subtree", "deny:scope:relayfile:fs:read:/other/repo/**", false},
+		{"write deny only", "deny:scope:workspace:noop:write:/**/*.key", false},
+		{"allow rule", "allow:scope:workspace:noop:read:/**/*.key", false},
+		{"agent deny", "deny:agent:code-agent", false},
+		{"fs shorthand read", "deny:scope:fs:read", true},
+		{"json semantics blob", `{"semantics":{"permissions":["deny:scope:workspace:noop:read:/**/*.pem"]}}`, true},
+		{"json semantics write-only", `{"semantics":{"permissions":["deny:scope:workspace:noop:write:/**"]}}`, false},
+		{"empty", "", false},
+		{"multiline mixed", "# comment\nallow:public\ndeny:scope:workspace:noop:read:/**/secret/*\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aclMarkerDeniesReadUnder(tc.content, root); got != tc.want {
+				t.Fatalf("aclMarkerDeniesReadUnder(%q, %q) = %v, want %v", tc.content, root, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedRejectsUndercountWithWriteOnlyMarker(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// A marker exists but denies only writes — it cannot explain the missing
+	// file, so the undercount must still fail closed.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Content:     "deny:scope:workspace:noop:write:/**",
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_write_marker",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	err = syncer.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "tree listed 1 entries, clone manifest expected 2") {
+		t.Fatalf("expected strict count mismatch for write-only marker, got %v", err)
+	}
+	if client.tarCalls != 0 {
+		t.Fatalf("tar export must not run after the count check fails, got %d calls", client.tarCalls)
+	}
+}
+
+func TestPullRemoteFullGithubTarSeedToleratesAclFilteredCountWithSemanticsMarker(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	markerPath := "/.relayfile.acl"
+	// Production markers keep rules in structured semantics; the body is not
+	// guaranteed to contain them.
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":2}`,
+				},
+				markerPath: {
+					Path:        markerPath,
+					Revision:    "rev_9",
+					ContentType: "application/json",
+					Semantics: &RemoteFileSemantics{
+						Permissions: []string{"deny:scope:workspace:noop:read:/**/credentials*"},
+					},
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarFiles: map[string][]byte{"README.md": readme},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:   "ws_tar_seed_semantics_marker",
+		RemoteRoot:    contentsRoot,
+		LocalRoot:     localDir,
+		StateFile:     filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:     boolPtr(false),
+		FullPullEvery: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed with semantics-only ACL marker: %v", err)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export to be used once, got %d", client.tarCalls)
+	}
+}
+
+type descendingManifestEventClient struct {
+	*fakeClient
+	feeds            []EventFeed
+	requestedCursors []string
+}
+
+func (c *descendingManifestEventClient) ListEventsDescending(_ context.Context, _, _ string, cursor string, _ int) (EventFeed, error) {
+	c.requestedCursors = append(c.requestedCursors, cursor)
+	if len(c.feeds) == 0 {
+		return EventFeed{}, errors.New("descending event feed exhausted")
+	}
+	feed := c.feeds[0]
+	c.feeds = c.feeds[1:]
+	return feed, nil
+}
+
+func TestResolveGithubCloneManifestCursorSearchesNewestEventsFirst(t *testing.T) {
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	older := "older-page"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{
+				Events: []FilesystemEvent{
+					{EventID: "evt_500", Path: "/github/repos/AgentWorkforce/other/.relayfile/clone.json"},
+					{EventID: "evt_499", Path: sentinelPath, Revision: "rev_newer"},
+				},
+				NextCursor: &older,
+			},
+			{
+				Events: []FilesystemEvent{
+					{EventID: "evt_498", Path: sentinelPath, Revision: "rev_manifest"},
+				},
+			},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	cursor, err := syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path:     sentinelPath,
+		Revision: "rev_manifest",
+	})
+	if err != nil {
+		t.Fatalf("resolveGithubCloneManifestCursor failed: %v", err)
+	}
+	if cursor != "evt_498" {
+		t.Fatalf("cursor = %q, want evt_498", cursor)
+	}
+	if len(client.requestedCursors) != 2 || client.requestedCursors[0] != "" || client.requestedCursors[1] != older {
+		t.Fatalf("descending cursors = %#v, want tip then %q", client.requestedCursors, older)
+	}
+	if client.listEventsCalls != 0 {
+		t.Fatalf("legacy oldest-first feed was called %d time(s)", client.listEventsCalls)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorRejectsRepeatedDescendingCursor(t *testing.T) {
+	repeated := "repeat"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{NextCursor: &repeated},
+			{NextCursor: &repeated},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_cycle",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	_, err = syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path:     "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json",
+		Revision: "rev_manifest",
+	})
+	var paginationErr *MalformedPaginationError
+	if !errors.As(err, &paginationErr) {
+		t.Fatalf("error = %v, want MalformedPaginationError", err)
+	}
+	if len(client.requestedCursors) != 2 {
+		t.Fatalf("descending cursors = %#v, want two bounded requests", client.requestedCursors)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorWithoutRevisionUsesLatestLegacyMatch(t *testing.T) {
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	client := &descendingManifestEventClient{
+		fakeClient: &fakeClient{events: []FilesystemEvent{
+			{EventID: "evt_1", Path: sentinelPath, Revision: "rev_1"},
+			{EventID: "evt_2", Path: sentinelPath, Revision: "rev_2"},
+		}},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_no_revision",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	cursor, err := syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{Path: sentinelPath})
+	if err != nil {
+		t.Fatalf("resolveGithubCloneManifestCursor failed: %v", err)
+	}
+	if cursor != "evt_2" {
+		t.Fatalf("cursor = %q, want latest legacy match evt_2", cursor)
+	}
+	if len(client.requestedCursors) != 0 {
+		t.Fatalf("descending feed used without an exact manifest revision: %#v", client.requestedCursors)
+	}
+	if client.listEventsCalls != 1 {
+		t.Fatalf("legacy feed calls = %d, want 1", client.listEventsCalls)
+	}
+}
+
+func TestResolveGithubCloneManifestCursorRejectsRepeatedLegacyCursor(t *testing.T) {
+	repeated := "repeat"
+	client := &scriptedEventFeedClient{
+		fakeClient: &fakeClient{},
+		feeds: []EventFeed{
+			{NextCursor: &repeated},
+			{NextCursor: &repeated},
+		},
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID: "ws_manifest_cursor_legacy_cycle",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   t.TempDir(),
+		WebSocket:   boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	_, err = syncer.resolveGithubCloneManifestCursor(context.Background(), githubCloneManifest{
+		Path: "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json",
+	})
+	var paginationErr *MalformedPaginationError
+	if !errors.As(err, &paginationErr) {
+		t.Fatalf("error = %v, want MalformedPaginationError", err)
+	}
+	if len(client.requestedCursors) != 2 {
+		t.Fatalf("legacy cursors = %#v, want two bounded requests", client.requestedCursors)
 	}
 }
 
@@ -3076,6 +3685,150 @@ func TestPullRemoteFullGithubWorkingTreeTarSeedFallsBackToTree(t *testing.T) {
 	}
 }
 
+func TestGithubWorkingTreeTarSeedDeadlineLeavesBootstrapFallbackBudget(t *testing.T) {
+	t.Run("agent37 idle window keeps the 120 second seed deadline", func(t *testing.T) {
+		t.Setenv("RELAYFILE_BOOTSTRAP_IDLE_TIMEOUT", "240s")
+		t.Setenv("RELAYFILE_BOOTSTRAP_TIMEOUT", "")
+		t.Setenv("RELAYFILE_GITHUB_TAR_SEED_TIMEOUT", "")
+		syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+			WorkspaceID: "ws_tar_seed_agent37_budget",
+			RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+			LocalRoot:   t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewSyncer failed: %v", err)
+		}
+		if got, want := syncer.githubTarSeedTimeout, 120*time.Second; got != want {
+			t.Fatalf("unexpected github tar seed timeout: got %s, want %s", got, want)
+		}
+	})
+
+	t.Run("shorter outer window clamps the seed below its parent", func(t *testing.T) {
+		t.Setenv("RELAYFILE_BOOTSTRAP_IDLE_TIMEOUT", "80s")
+		t.Setenv("RELAYFILE_BOOTSTRAP_TIMEOUT", "")
+		t.Setenv("RELAYFILE_GITHUB_TAR_SEED_TIMEOUT", "")
+		syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+			WorkspaceID:          "ws_tar_seed_clamped_budget",
+			RemoteRoot:           "/github/repos/AgentWorkforce/cloud/contents",
+			LocalRoot:            t.TempDir(),
+			GithubTarSeedTimeout: 2 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewSyncer failed: %v", err)
+		}
+		if got, want := syncer.githubTarSeedTimeout, 60*time.Second; got != want {
+			t.Fatalf("unexpected clamped github tar seed timeout: got %s, want %s", got, want)
+		}
+	})
+}
+
+func TestPullRemoteFullGithubWorkingTreeTarSeedDeadlineFallsBackToTreeInSameCycle(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	readme := []byte("# Cloud\n")
+	readmeRemote := contentsRoot + "/README.md@" + headSHA + ".json"
+	sentinelPath := "/github/repos/AgentWorkforce/cloud/.relayfile/clone.json"
+	client := &fakeExportClient{
+		fakeClient: &fakeClient{
+			files: map[string]RemoteFile{
+				sentinelPath: {
+					Path:        sentinelPath,
+					Revision:    "rev_1",
+					ContentType: "application/json",
+					Content:     `{"headSha":"` + headSHA + `","defaultBranch":"main","sourceProfile":"complete-v1","filesExpected":1}`,
+				},
+				readmeRemote: {
+					Path:        readmeRemote,
+					Revision:    "rev_2",
+					ContentType: "application/json",
+					Content:     string(readme),
+					ContentHash: hashBytes(readme),
+				},
+			},
+			events: []FilesystemEvent{
+				{EventID: "evt_1", Type: "file.created", Path: readmeRemote, Revision: "rev_2", ContentHash: hashBytes(readme)},
+				{EventID: "evt_2", Type: "file.updated", Path: sentinelPath, Revision: "rev_1"},
+			},
+		},
+		tarBlockUntilCancel:    true,
+		exportBlockUntilCancel: true,
+	}
+	syncer, err := NewSyncer(client, SyncerOptions{
+		WorkspaceID:          "ws_tar_seed_deadline_fallback",
+		RemoteRoot:           contentsRoot,
+		LocalRoot:            localDir,
+		StateFile:            filepath.Join(localDir, ".relayfile-mount-state.json"),
+		WebSocket:            boolPtr(false),
+		FullPullEvery:        -1,
+		GithubTarSeedTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	// A completed mount would normally try the atomic JSON export after a tar
+	// seed failure. A tar deadline must skip that second atomic request so the
+	// resumable tree receives the remaining parent bootstrap window.
+	syncer.state.BootstrapComplete = true
+
+	started := time.Now()
+	if err := syncer.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile should fall back to tree after tar seed deadline: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("tar seed deadline did not yield promptly to tree fallback: %s", elapsed)
+	}
+	if client.tarCalls != 1 {
+		t.Fatalf("expected github tar export once, got %d", client.tarCalls)
+	}
+	if client.exportCalls != 0 {
+		t.Fatalf("atomic export ran after tar seed deadline: %d calls", client.exportCalls)
+	}
+	if client.listTreeCalls < 2 {
+		t.Fatalf("expected verification snapshot plus same-cycle tree fallback, got %d list calls", client.listTreeCalls)
+	}
+	if client.readFileCalls == 0 {
+		t.Fatal("expected same-cycle tree fallback to read the remote file")
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "README.md"), string(readme))
+	if !syncer.state.BootstrapComplete {
+		t.Fatal("same-cycle tree fallback did not complete bootstrap")
+	}
+}
+
+func TestApplyGithubWorkingTreeTarSeedHonorsCanceledContext(t *testing.T) {
+	localDir := t.TempDir()
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_tar_seed_canceled_apply",
+		RemoteRoot:  "/github/repos/AgentWorkforce/cloud/contents",
+		LocalRoot:   localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(
+		ctx,
+		GithubWorkingTreeTar{Body: io.NopCloser(strings.NewReader(""))},
+		map[string]githubTreeFile{
+			"README.md": {
+				RemotePath: "/github/repos/AgentWorkforce/cloud/contents/README.md@head.json",
+				Type:       remoteTypeFile,
+			},
+		},
+		nil,
+		bootstrapProgress{},
+		true,
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("tar seed apply error = %v, want context canceled", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(localDir, "README.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled tar seed published README.md: %v", statErr)
+	}
+}
+
 type unsupportedGithubTreeClient struct{ *fakeClient }
 
 func (c *unsupportedGithubTreeClient) ListTree(context.Context, string, string, int, string) (TreeResponse, error) {
@@ -3092,7 +3845,7 @@ func TestGithubWorkingTreeSnapshotRejectsUnsupportedCompleteEntry(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewSyncer failed: %v", err)
 	}
-	_, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
+	_, _, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
 	if err == nil || !strings.Contains(err.Error(), `unsupported entry type "fifo"`) {
 		t.Fatalf("unsupported complete-v1 entry error = %v", err)
 	}
@@ -3120,7 +3873,7 @@ func TestGithubWorkingTreeSnapshotRejectsRepeatedCursor(t *testing.T) {
 		t.Fatalf("NewSyncer failed: %v", err)
 	}
 
-	_, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
+	_, _, _, err = syncer.githubWorkingTreeSnapshot(context.Background(), bootstrapProgress{}, true)
 	var paginationErr *MalformedPaginationError
 	if !errors.As(err, &paginationErr) {
 		t.Fatalf("error = %v, want MalformedPaginationError", err)
@@ -3587,6 +4340,541 @@ func TestGithubWorkingTreeTarSeedRejectsDuplicateEntries(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "duplicate file README.md") {
 		t.Fatalf("expected duplicate tar entry error, got %v", err)
 	}
+}
+
+func TestGithubWorkingTreeSourceArchiveStripsTopLevelDirectory(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	body := []byte("# Cloud\n")
+	remotePath := contentsRoot + "/README.md@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_source_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "pax_global_header", Typeflag: tar.TypeXGlobalHeader,
+		PAXRecords: map[string]string{"comment": headSHA},
+	}); err != nil {
+		t.Fatalf("write pax global header: %v", err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "cloud-head123/README.md", Mode: 0, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar", StripComponents: 1,
+	}, map[string]githubTreeFile{
+		"README.md": {RemotePath: remotePath, Revision: "rev_1", ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply source archive: %v", err)
+	}
+	if _, ok := remotePaths[remotePath]; !ok {
+		t.Fatalf("source archive did not materialize %s", remotePath)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "README.md"), string(body))
+	info, err := os.Stat(filepath.Join(localDir, "README.md"))
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("zero remote mode should publish with default 0644, info=%v err=%v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(localDir, "cloud-head123")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("top-level archive directory leaked into mount: %v", err)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedStagesBeforePublishing(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	firstBody := []byte("first\n")
+	secondBody := []byte("corrupt\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_staged_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"cloud-head123/first.txt", firstBody}, {"cloud-head123/second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar", StripComponents: 1,
+	}, map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(firstBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes([]byte("expected\n")), Type: remoteTypeFile, Mode: 0o644},
+	}, nil, bootstrapProgress{}, true)
+	if err == nil || !strings.Contains(err.Error(), "contentHash mismatch for second.txt") {
+		t.Fatalf("expected late hash mismatch, got %v", err)
+	}
+	for _, name := range []string{"first.txt", "second.txt"} {
+		if _, statErr := os.Stat(filepath.Join(localDir, name)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s became visible before archive verification completed: %v", name, statErr)
+		}
+	}
+	if len(syncer.state.Files) != 0 {
+		t.Fatalf("mount state changed before archive verification completed: %#v", syncer.state.Files)
+	}
+	stages, err := filepath.Glob(filepath.Join(filepath.Dir(localDir), ".relayfile-github-tar-stage-*"))
+	if err != nil {
+		t.Fatalf("glob staging directories: %v", err)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("failed archive left staging directories: %v", stages)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedReclaimsAbandonedPerMountStage(t *testing.T) {
+	localDir := t.TempDir()
+	stagingRoot := filepath.Join(
+		filepath.Dir(localDir),
+		".relayfile-github-tar-stage-"+hashString(filepath.Clean(localDir))[:16],
+	)
+	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
+		t.Fatalf("create abandoned stage: %v", err)
+	}
+	marker := filepath.Join(stagingRoot, "abandoned.txt")
+	if err := os.WriteFile(marker, []byte("old partial tree"), 0o600); err != nil {
+		t.Fatalf("write abandoned stage marker: %v", err)
+	}
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	body := []byte("fresh\n")
+	remotePath := contentsRoot + "/fresh.txt@head123.json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_reclaim_stage", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "fresh.txt", Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+	}, map[string]githubTreeFile{
+		"fresh.txt": {RemotePath: remotePath, Revision: "rev_1", ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0o644},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply archive after abandoned stage: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned staging marker survived restart cleanup: %v", err)
+	}
+	if _, err := os.Stat(stagingRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging root survived successful publish: %v", err)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "fresh.txt"), string(body))
+}
+
+func TestGithubWorkingTreeTarSeedPreservesEditThatBecomesDirtyAfterStaging(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale remote\n")
+	localBody := []byte("unsent local edit\n")
+	secondBody := []byte("second remote\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_dirty_during_stage", RemoteRoot: contentsRoot, LocalRoot: localDir,
+		SyncMode: "pull-only",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstPath := filepath.Join(localDir, "first.txt")
+	syncer.state.Files[firstRemote] = trackedFile{
+		Revision: "rev_old", Hash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644,
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", staleBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	secondEntryBlocked := make(chan struct{})
+	releaseSecondEntry := make(chan struct{})
+	body := &blockingOffsetReader{
+		reader: bytes.NewReader(buf.Bytes()), remaining: 1024,
+		blocked: secondEntryBlocked, release: releaseSecondEntry,
+	}
+	tree := map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644},
+	}
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+			Body: io.NopCloser(body), ContentType: "application/x-tar",
+		}, tree, nil, bootstrapProgress{}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	select {
+	case <-secondEntryBlocked:
+	case <-time.After(time.Second):
+		t.Fatal("archive did not block after staging first entry")
+	}
+	if err := os.WriteFile(firstPath, localBody, 0o644); err != nil {
+		t.Fatalf("write concurrent local edit: %v", err)
+	}
+	syncer.mu.Lock()
+	tracked := syncer.state.Files[firstRemote]
+	tracked.Hash = hashBytes(localBody)
+	tracked.Dirty = true
+	syncer.state.Files[firstRemote] = tracked
+	syncer.mu.Unlock()
+	close(releaseSecondEntry)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+
+	assertLocalFileContent(t, firstPath, string(localBody))
+	if tracked := syncer.state.Files[firstRemote]; !tracked.Dirty || tracked.Hash != hashBytes(localBody) || !tracked.ReadOnly {
+		t.Fatalf("pending local edit state was overwritten: %+v", tracked)
+	}
+	if info, err := os.Stat(firstPath); err != nil || info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("dirty skipped path did not receive pull-only permissions: mode=%v err=%v", info, err)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+}
+
+func TestGithubWorkingTreeTarSeedPreservesEditBeforeWatcherMarksDirty(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale remote\n")
+	updatedBody := bytes.Repeat([]byte("updated remote body\n"), 256)
+	localBody := []byte("edit still inside watcher debounce\n")
+	secondBody := []byte("second remote\n")
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	secondRemote := contentsRoot + "/second.txt@" + headSHA + ".json"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_edit_before_dirty", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstPath := filepath.Join(localDir, "first.txt")
+	if err := os.WriteFile(firstPath, staleBody, 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer.state.Files[firstRemote] = trackedFile{
+		Revision: "rev_old", Hash: hashBytes(staleBody), Type: remoteTypeFile, Mode: 0o644,
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", updatedBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	secondEntryBlocked := make(chan struct{})
+	releaseSecondEntry := make(chan struct{})
+	body := &blockingOffsetReader{
+		reader: bytes.NewReader(buf.Bytes()), remaining: 1024,
+		blocked: secondEntryBlocked, release: releaseSecondEntry,
+	}
+	tree := map[string]githubTreeFile{
+		"first.txt":  {RemotePath: firstRemote, Revision: "rev_1", ContentHash: hashBytes(updatedBody), Type: remoteTypeFile, Mode: 0o644},
+		"second.txt": {RemotePath: secondRemote, Revision: "rev_2", ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644},
+	}
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+			Body: io.NopCloser(body), ContentType: "application/x-tar",
+		}, tree, nil, bootstrapProgress{}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	select {
+	case <-secondEntryBlocked:
+	case <-time.After(time.Second):
+		t.Fatal("archive did not block after staging first entry")
+	}
+	if err := os.WriteFile(firstPath, localBody, 0o644); err != nil {
+		t.Fatalf("write concurrent local edit: %v", err)
+	}
+	// Deliberately do not update syncer.state: this is the watcher debounce
+	// window where the disk has changed but the tracked entry is still clean.
+	close(releaseSecondEntry)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+
+	assertLocalFileContent(t, firstPath, string(localBody))
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+}
+
+func TestGithubWorkingTreeTarSeedSkipsUnreadableChangedPathAndPublishesOthers(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head123"
+	staleBody := []byte("stale local\n")
+	updatedBody := []byte("updated remote\n")
+	secondBody := []byte("second remote\n")
+	firstPath := filepath.Join(localDir, "first.txt")
+	if err := os.WriteFile(firstPath, staleBody, 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_unreadable_publish_fence", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+	firstReads := 0
+	syncer.readLocalSnapshotFn = func(localPath string, includeContent bool) (localSnapshot, error) {
+		if localPath == firstPath {
+			firstReads++
+			if firstReads > 1 {
+				return localSnapshot{}, errors.New("transient editor replacement")
+			}
+		}
+		return readLocalSnapshotLimitedUnderRoot(localDir, localPath, includeContent, maxWritebackBytes())
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		body []byte
+	}{{"first.txt", updatedBody}, {"second.txt", secondBody}} {
+		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.body))}); err != nil {
+			t.Fatalf("write %s header: %v", entry.name, err)
+		}
+		if _, err := tw.Write(entry.body); err != nil {
+			t.Fatalf("write %s body: %v", entry.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	_, err = syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/x-tar",
+	}, map[string]githubTreeFile{
+		"first.txt": {
+			RemotePath: contentsRoot + "/first.txt@" + headSHA + ".json", Revision: "rev_1",
+			ContentHash: hashBytes(updatedBody), Type: remoteTypeFile, Mode: 0o644,
+		},
+		"second.txt": {
+			RemotePath: contentsRoot + "/second.txt@" + headSHA + ".json", Revision: "rev_2",
+			ContentHash: hashBytes(secondBody), Type: remoteTypeFile, Mode: 0o644,
+		},
+	}, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("unreadable changed path aborted archive publish: %v", err)
+	}
+	assertLocalFileContent(t, firstPath, string(staleBody))
+	assertLocalFileContent(t, filepath.Join(localDir, "second.txt"), string(secondBody))
+	firstRemote := contentsRoot + "/first.txt@" + headSHA + ".json"
+	retry, ok := syncer.state.SkippedMaterializations[firstRemote]
+	if !ok || retry.AttemptCount != 1 || retry.Operation != "github source archive final snapshot" {
+		t.Fatalf("unreadable path retry record = %+v, exists=%v", retry, ok)
+	}
+}
+
+func TestGithubWorkingTreeTarSeedPreScanYieldsAndTouchesProgress(t *testing.T) {
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	body := []byte("remote body\n")
+	localPath := filepath.Join(localDir, "file.txt")
+	if err := os.WriteFile(localPath, []byte("local body\n"), 0o644); err != nil {
+		t.Fatalf("write initial local file: %v", err)
+	}
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_prescan_yield", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var tarBytes bytes.Buffer
+	tw := tar.NewWriter(&tarBytes)
+	if err := tw.WriteHeader(&tar.Header{Name: "file.txt", Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	bodyStarted := make(chan struct{})
+	releaseBody := make(chan struct{})
+	reader := &blockingOffsetReader{
+		reader: bytes.NewReader(tarBytes.Bytes()), remaining: 0,
+		blocked: bodyStarted, release: releaseBody,
+	}
+	lastProgress := &atomic.Int64{}
+	lastProgress.Store(1)
+	lockHeld := make(chan struct{})
+	startApply := make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		syncer.mu.Lock()
+		syncer.fullPullActive = true
+		close(lockHeld)
+		<-startApply
+		_, applyErr := syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+			Body: io.NopCloser(reader), ContentType: "application/x-tar",
+		}, map[string]githubTreeFile{
+			"file.txt": {
+				RemotePath: contentsRoot + "/file.txt@head123.json", Revision: "rev_1",
+				ContentHash: hashBytes(body), Type: remoteTypeFile, Mode: 0o644,
+			},
+		}, nil, bootstrapProgress{last: lastProgress}, true)
+		syncer.fullPullActive = false
+		syncer.mu.Unlock()
+		applyDone <- applyErr
+	}()
+	<-lockHeld
+	lockYielded := make(chan struct{})
+	go func() {
+		syncer.mu.Lock()
+		close(lockYielded)
+		syncer.mu.Unlock()
+	}()
+	close(startApply)
+	select {
+	case <-bodyStarted:
+	case <-time.After(time.Second):
+		close(releaseBody)
+		t.Fatal("archive body read did not start")
+	}
+	yieldedBeforeBody := false
+	select {
+	case <-lockYielded:
+		yieldedBeforeBody = true
+	default:
+	}
+	touchedBeforeBody := lastProgress.Load() > 1
+	close(releaseBody)
+	if err := <-applyDone; err != nil {
+		t.Fatalf("apply staged tar: %v", err)
+	}
+	if !yieldedBeforeBody {
+		t.Fatal("pre-scan did not yield the full-pull state lock before reading the archive")
+	}
+	if !touchedBeforeBody {
+		t.Fatal("pre-scan did not touch bootstrap progress before reading the archive")
+	}
+}
+
+func TestGithubWorkingTreeSourceArchiveMaterializesRealisticTree(t *testing.T) {
+	const fileCount = 5_884
+	localDir := t.TempDir()
+	contentsRoot := "/github/repos/AgentWorkforce/cloud/contents"
+	headSHA := "head-realistic"
+	syncer, err := NewSyncer(&fakeClient{}, SyncerOptions{
+		WorkspaceID: "ws_realistic_archive", RemoteRoot: contentsRoot, LocalRoot: localDir,
+	})
+	if err != nil {
+		t.Fatalf("NewSyncer failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	tree := make(map[string]githubTreeFile, fileCount)
+	for index := 0; index < fileCount; index++ {
+		rel := fmt.Sprintf("src/file-%04d.txt", index)
+		body := []byte(fmt.Sprintf("content-%04d\n", index))
+		if err := tw.WriteHeader(&tar.Header{
+			Name: "cloud-head-realistic/" + rel, Mode: 0o644, Size: int64(len(body)),
+		}); err != nil {
+			t.Fatalf("write tar header %d: %v", index, err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write tar body %d: %v", index, err)
+		}
+		tree[rel] = githubTreeFile{
+			RemotePath: contentsRoot + "/" + rel + "@" + headSHA + ".json",
+			Revision:   fmt.Sprintf("rev_%d", index+1), ContentHash: hashBytes(body),
+			Type: remoteTypeFile, Mode: 0o644,
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+
+	remotePaths, err := syncer.applyGithubWorkingTreeTarSeedStrict(context.Background(), GithubWorkingTreeTar{
+		Body: io.NopCloser(bytes.NewReader(buf.Bytes())), ContentType: "application/gzip", StripComponents: 1,
+	}, tree, nil, bootstrapProgress{}, true)
+	if err != nil {
+		t.Fatalf("apply realistic source archive: %v", err)
+	}
+	if len(remotePaths) != fileCount || len(syncer.state.Files) != fileCount {
+		t.Fatalf("materialized=%d tracked=%d, want %d", len(remotePaths), len(syncer.state.Files), fileCount)
+	}
+	assertLocalFileContent(t, filepath.Join(localDir, "src", "file-0000.txt"), "content-0000\n")
+	assertLocalFileContent(t, filepath.Join(localDir, "src", "file-5883.txt"), "content-5883\n")
 }
 
 func TestReconcileBootstrapSkipsMatchingKeptMirrorBeforePushLocal(t *testing.T) {
@@ -9587,6 +10875,25 @@ func TestCheckpointOwnershipEndToEndHandbackPreservesDestinationTurn(t *testing.
 }
 
 func TestVerifyCheckpointRequiresLocalExactnessAndServerReattestation(t *testing.T) {
+	t.Run("upstream cursor is opaque and server-attested", func(t *testing.T) {
+		client := &fakeClient{}
+		syncer, _ := newManagedCheckpointSyncer(t, client)
+		receipt := consumedCheckpointReceiptForTest(t, syncer)
+		receipt.EventCursor = "upstream:v1:linear:issue_123:2"
+		client.checkpointVerifySeal = receipt
+		syncer.state.EventsCursor = receipt.EventCursor
+		if err := syncer.saveStateWithoutLocalScan(); err != nil {
+			t.Fatal(err)
+		}
+		verification, err := syncer.VerifyCheckpoint(context.Background(), receipt)
+		if err != nil {
+			t.Fatalf("verify upstream cursor: %v", err)
+		}
+		if verification.Observed.EventCursor != receipt.EventCursor || client.checkpointVerifyCalls != 1 {
+			t.Fatalf("verification=%+v calls=%d", verification, client.checkpointVerifyCalls)
+		}
+	})
+
 	t.Run("empty local cursor normalizes to canonical zero", func(t *testing.T) {
 		client := &fakeClient{}
 		syncer, _ := newManagedCheckpointSyncer(t, client)
@@ -9724,6 +11031,7 @@ func TestVerifyCheckpointRequiresLocalExactnessAndServerReattestation(t *testing
 		for name, mutate := range map[string]func(*CheckpointSeal){
 			"bare revision": func(receipt *CheckpointSeal) { receipt.WorkspaceRevision = "12" },
 			"bare cursor":   func(receipt *CheckpointSeal) { receipt.EventCursor = "12" },
+			"padded cursor": func(receipt *CheckpointSeal) { receipt.EventCursor = " evt_2 " },
 		} {
 			t.Run(name, func(t *testing.T) {
 				client := &fakeClient{}
@@ -9739,6 +11047,75 @@ func TestVerifyCheckpointRequiresLocalExactnessAndServerReattestation(t *testing
 			})
 		}
 	})
+}
+
+func TestUpstreamCheckpointHandbackAndResume(t *testing.T) {
+	client := &fakeClient{}
+	syncer, _ := newManagedCheckpointSyncer(t, client)
+	receipt := consumedCheckpointReceiptForTest(t, syncer)
+	cursor := "upstream:v1:" + strings.Repeat("p", 64) + ":" + strings.Repeat("i", 384) + ":2"
+	receipt.EventCursor = cursor
+	syncer.state.EventsCursor = cursor
+	if err := syncer.saveStateWithoutLocalScan(); err != nil {
+		t.Fatal(err)
+	}
+	preparedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	client.checkpointHandbackFunc = func(_ context.Context, workspaceID string, request CheckpointSealHandbackRequest) (CheckpointSealOwnership, error) {
+		now := preparedAt
+		proof := CheckpointSealOwnership{SealID: request.SealID, WorkspaceID: workspaceID, Root: request.Root,
+			SessionID: request.SessionID, Generation: request.Generation, Digest: request.ExpectedDigest,
+			WorkspaceRevision: "rev_1", EventCursor: cursor, ConsumedAt: request.ConsumedAt, PreparedAt: now, Status: "prepared"}
+		if request.Phase == CheckpointHandbackPhaseCommit {
+			proof.Status = "released"
+			proof.ReleasedAt = now
+		}
+		return proof, nil
+	}
+	proof, _, err := syncer.HandbackCheckpoint(context.Background(), receipt, "cutover-upstream", "handback-upstream")
+	if err != nil {
+		t.Fatalf("upstream prepare/commit: %v", err)
+	}
+	if client.checkpointHandbackCalls != 2 || proof.EventCursor != cursor {
+		t.Fatalf("proof=%+v calls=%d", proof, client.checkpointHandbackCalls)
+	}
+	proof.Status = "source-resumed"
+	proof.SourceResumedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	verification, err := syncer.VerifyCheckpointOwnership(context.Background(), proof)
+	if err != nil || verification.Observed.EventCursor != cursor {
+		t.Fatalf("upstream resume: %+v, %v", verification, err)
+	}
+}
+
+func TestCheckpointEventCursorPattern(t *testing.T) {
+	valid := []string{
+		"0",
+		"evt_42",
+		"upstream:v1:linear:issue_123",
+		"upstream:v1:linear:issue_123:2",
+		"upstream:v1:" + strings.Repeat("a", 500),
+	}
+	invalid := []string{
+		"",
+		"   ",
+		"evt_",
+		"12",
+		"upstream:v1:",
+		"upstream:v1:linear issue_123",
+		" upstream:v1:linear:issue_123 ",
+		"upstream:v1:linear/issue_123",
+		"upstream:v1:linear\nissue_123",
+		"upstream:v1:slack:bad\\id", "upstream:v1:slack:bad\x7fid", "upstream:v1:" + strings.Repeat("a", 501),
+	}
+	for _, cursor := range valid {
+		if !checkpointEventCursorPattern.MatchString(cursor) {
+			t.Errorf("valid cursor rejected: %q", cursor)
+		}
+	}
+	for _, cursor := range invalid {
+		if checkpointEventCursorPattern.MatchString(cursor) {
+			t.Errorf("invalid cursor accepted: %q", cursor)
+		}
+	}
 }
 
 func consumedCheckpointReceiptForTest(t *testing.T, syncer *Syncer) CheckpointSeal {
@@ -9929,13 +11306,16 @@ type deleteCall struct {
 
 type fakeExportClient struct {
 	*fakeClient
-	exportCalls   int
-	tarCalls      int
-	lastTarSeed   GithubWorkingTreeSeedRequest
-	tarFiles      map[string][]byte
-	tarErr        error
-	readFileCalls int
-	exportErr     error
+	exportCalls int
+	tarCalls    int
+	lastTarSeed GithubWorkingTreeSeedRequest
+	tarFiles    map[string][]byte
+	tarErr      error
+	// tarBlockUntilCancel simulates a retained archive whose headers/body do
+	// not arrive before the seed sub-deadline.
+	tarBlockUntilCancel bool
+	readFileCalls       int
+	exportErr           error
 	// exportBlockUntilCancel makes ExportFiles block until its ctx is
 	// cancelled, simulating a slow atomic export that exceeds the export
 	// sub-deadline (or the bootstrap watchdog).
@@ -9952,10 +11332,61 @@ type fakeExportClient struct {
 	exportRelease <-chan struct{}
 }
 
+// fakeJSONExportClient implements the atomic ExportFiles path without also
+// implementing the GitHub tar-seed interface. That lets post-bootstrap tests
+// exercise the same /fs/export?format=json dispatch used by published mounts.
+type fakeJSONExportClient struct {
+	*fakeClient
+	exportCalls int
+	exportPaths []string
+	omitPaths   map[string]struct{}
+}
+
+func (c *fakeJSONExportClient) ExportFiles(_ context.Context, _ string, path string) ([]RemoteFile, error) {
+	c.exportCalls++
+	base := normalizeRemotePath(path)
+	c.exportPaths = append(c.exportPaths, base)
+	files := make([]RemoteFile, 0, len(c.files))
+	for remotePath, file := range c.files {
+		remotePath = normalizeRemotePath(remotePath)
+		if !isUnderRemoteRoot(base, remotePath) {
+			continue
+		}
+		if _, omitted := c.omitPaths[remotePath]; omitted {
+			continue
+		}
+		files = append(files, file)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
 type blockingGithubTarClient struct {
 	*fakeExportClient
 	tarStarted chan struct{}
 	tarRelease <-chan struct{}
+}
+
+type blockingOffsetReader struct {
+	reader    *bytes.Reader
+	remaining int
+	blocked   chan<- struct{}
+	release   <-chan struct{}
+	once      sync.Once
+}
+
+func (r *blockingOffsetReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		r.once.Do(func() { close(r.blocked) })
+		<-r.release
+		return r.reader.Read(p)
+	}
+	if len(p) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= n
+	return n, err
 }
 
 func (c *blockingGithubTarClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID string, seed GithubWorkingTreeSeedRequest) (GithubWorkingTreeTar, error) {
@@ -10066,10 +11497,13 @@ func (c *fakeExportClient) ReadFile(ctx context.Context, workspaceID, path strin
 }
 
 func (c *fakeExportClient) ExportGithubWorkingTreeTar(ctx context.Context, workspaceID string, seed GithubWorkingTreeSeedRequest) (GithubWorkingTreeTar, error) {
-	_ = ctx
 	_ = workspaceID
 	c.tarCalls++
 	c.lastTarSeed = seed
+	if c.tarBlockUntilCancel {
+		<-ctx.Done()
+		return GithubWorkingTreeTar{}, ctx.Err()
+	}
 	if c.tarErr != nil {
 		return GithubWorkingTreeTar{}, c.tarErr
 	}
@@ -11042,7 +12476,7 @@ var (
 	mountsyncTestPrivateKey *rsa.PrivateKey
 )
 
-func ensureMountsyncJWTVerifier(t *testing.T) {
+func ensureMountsyncJWTVerifier(t testing.TB) {
 	t.Helper()
 
 	mountsyncTestJWKSOnce.Do(func() {
@@ -11071,7 +12505,7 @@ func ensureMountsyncJWTVerifier(t *testing.T) {
 	})
 }
 
-func newMountsyncAPIHandler(t *testing.T, store *relayfile.Store) http.Handler {
+func newMountsyncAPIHandler(t testing.TB, store *relayfile.Store) http.Handler {
 	t.Helper()
 	ensureMountsyncJWTVerifier(t)
 
@@ -11085,7 +12519,7 @@ func newMountsyncAPIHandler(t *testing.T, store *relayfile.Store) http.Handler {
 	return handler
 }
 
-func mustMountsyncTestJWT(t *testing.T, secret, workspaceID, agentName string, scopes []string, exp time.Time) string {
+func mustMountsyncTestJWT(t testing.TB, secret, workspaceID, agentName string, scopes []string, exp time.Time) string {
 	t.Helper()
 	_ = secret
 	ensureMountsyncJWTVerifier(t)
@@ -14083,11 +15517,13 @@ func TestTreeBootstrapPersistsWithinPageBeforeDeadlineAndResumes(t *testing.T) {
 	localDir := t.TempDir()
 
 	first, err := NewSyncer(client, SyncerOptions{
-		WorkspaceID:               "ws_neon_checkpoint",
-		RemoteRoot:                "/neon/advisors/by-project",
-		LocalRoot:                 localDir,
-		StateFile:                 stateFile,
-		BootstrapTimeout:          210 * time.Millisecond,
+		WorkspaceID: "ws_neon_checkpoint",
+		RemoteRoot:  "/neon/advisors/by-project",
+		LocalRoot:   localDir,
+		StateFile:   stateFile,
+		// Four polite bootstrap workers need eight 60ms waves to cross the
+		// 32-file durable checkpoint without completing the 140-file page.
+		BootstrapTimeout:          550 * time.Millisecond,
 		BootstrapMaxFilesPerCycle: -1,
 		FullPullEvery:             -1,
 	})

@@ -8,7 +8,11 @@ info:
     concurrency, async write-back operations, and event feeds.
 
     Security model:
-    - Agent and service access uses Bearer JWT with workspace and scope claims.
+    - Agent and service access uses a Bearer credential bound to a workspace
+      and scopes. In `jwks` mode (default) it is a relayauth-issued JWT; in
+      `introspection` and `dual` modes it is an opaque relaycontrol token
+      (`sh_at_` user access or `sh_wk_` workspace API token) verified by
+      relaycontrol's introspection endpoint. See `BearerAuth`.
     - Internal relay-cloud -> relayfile ingress uses HMAC-signed requests.
     - Correlation IDs are required for traceability and audit.
 servers:
@@ -33,7 +37,12 @@ paths:
       tags: [Admin]
       operationId: healthCheck
       summary: Health check endpoint
-      description: Returns a simple status indicator for load balancers and monitoring.
+      description: >-
+        Returns a simple status indicator for load balancers and monitoring.
+        Returns 503 when the configured state backend failed to load at
+        startup (the server is running on empty in-memory state, which only
+        happens with RELAYFILE_DEV_MODE enabled). The 503 body never includes
+        the underlying backend error.
       security: []
       responses:
         '200':
@@ -52,6 +61,21 @@ paths:
                     type: array
                     items:
                       type: string
+        '503':
+          description: State backend failed to load; the service is not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, error]
+                properties:
+                  status:
+                    type: string
+                    enum: [degraded]
+                  error:
+                    type: string
+                    enum: ['state backend failed to load']
 
   /v1/workspaces/{workspaceId}/fs/tree:
     get:
@@ -121,7 +145,8 @@ paths:
       description: |
         Opens a WebSocket connection that streams filesystem events for the
         workspace in real time. Authentication is via a `token` query parameter
-        containing a valid JWT (same format as the Bearer token).
+        containing the same credential accepted as the Bearer token (a JWT in
+        `jwks` mode, an opaque relaycontrol token in `introspection`/`dual`).
 
         The server sends JSON messages with `eventId`, `type`, `path`,
         `revision`, `contentHash`, and `timestamp` fields. Current create/update
@@ -147,7 +172,7 @@ paths:
         - name: token
           in: query
           required: true
-          description: JWT token for authentication (same as Bearer token value)
+          description: Bearer credential for authentication (same value as the Authorization bearer; JWT or opaque relaycontrol token depending on the server auth mode)
           schema:
             type: string
         - name: from
@@ -361,6 +386,9 @@ paths:
         or patch (unified diff format). With `decode=github-working-tree`,
         `pathPrefix` and `headSha` select a complete-v1 GitHub snapshot; the tar
         entry names are repository-relative and preserve symlink and mode metadata.
+        `sourceArchive=1` requests the retained immutable GitHub archive when
+        available; responses set `X-Relayfile-Tar-Strip-Components: 1` because
+        GitHub archives wrap the repository in one top-level directory.
       security:
         - BearerAuth: [fs:read]
       parameters:
@@ -413,9 +441,22 @@ paths:
           schema:
             type: string
             enum: ["0", "1", "false", "no", "off"]
+        - name: sourceArchive
+          in: query
+          required: false
+          description: Set to 1 with decode=github-working-tree to prefer the retained headSha-bound GitHub source archive. The server falls back to a generated verified tar when unavailable.
+          schema:
+            type: string
+            enum: ["1"]
       responses:
         '200':
           description: Export data in requested format
+          headers:
+            X-Relayfile-Tar-Strip-Components:
+              description: Number of leading tar path components the client must remove. Present only for retained GitHub source archives.
+              schema:
+                type: integer
+                enum: [1]
           content:
             application/json:
               schema:
@@ -2703,15 +2744,23 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: JWT or opaque relaycontrol token (mode-dependent)
       description: |
-        JWT must include workspace and agent claims.
-        Required claims:
-        - workspace_id
-        - agent_name
-        - scopes
-        - exp
-        - aud=relayfile
+        The accepted credential depends on the server's `RELAYFILE_AUTH_MODE`:
+
+        - `jwks` (default): an RS256 JWT verified against `RELAYAUTH_JWKS_URL`.
+          Required claims: workspace_id, agent_name, scopes, exp, aud=relayfile.
+        - `introspection`: an opaque relaycontrol token (`sh_at_` user access
+          token or `sh_wk_` workspace API token). relayfile verifies it with
+          `POST /internal/v1/auth/introspect` on relaycontrol and takes
+          workspace, principal and scopes from the introspection response.
+          JWTs are not accepted in this mode.
+        - `dual`: `sh_at_`/`sh_wk_` tokens go to introspection, JWT-shaped
+          tokens to JWKS; there is no cross-fallback.
+
+        In every mode the credential must be bound to the requested workspace
+        and carry the scope the endpoint requires. An unreachable introspection
+        endpoint answers 503 with error code `unavailable`.
     InternalHmacAuth:
       type: apiKey
       in: header
@@ -4117,7 +4166,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         issuedAt:
           type: string
           format: date-time
@@ -4215,7 +4264,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         consumedAt:
           type: string
           format: date-time
@@ -4258,7 +4307,7 @@ components:
           pattern: '^(0|rev_[0-9]+)$'
         eventCursor:
           type: string
-          pattern: '^(0|evt_[0-9]+)$'
+          pattern: '^(0|evt_[0-9]+|upstream:v1:[A-Za-z0-9._:\-]{1,500})$'
         issuedAt:
           type: string
           format: date-time
@@ -5051,27 +5100,41 @@ components:
           maxLength: 4000
 
     ForkCommitConflictResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [currentRevision]
-          properties:
-            currentRevision:
-              type: string
-              description: Current revision of the moved parent directory.
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        currentRevision:
+          type: string
+          description: Current revision of the moved parent directory.
 
     ConflictErrorResponse:
-      allOf:
-        - $ref: '#/components/schemas/ErrorResponse'
-        - type: object
-          additionalProperties: false
-          required: [expectedRevision, currentRevision]
-          properties:
-            expectedRevision:
-              type: string
-            currentRevision:
-              type: string
-            currentContentPreview:
-              type: string
-              maxLength: 4000
+      type: object
+      additionalProperties: false
+      required: [code, message, correlationId, expectedRevision, currentRevision]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        correlationId:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+        expectedRevision:
+          type: string
+        currentRevision:
+          type: string
+        currentContentPreview:
+          type: string
+          maxLength: 4000
