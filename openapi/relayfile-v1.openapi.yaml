@@ -4974,6 +4974,7 @@ components:
             `complete-v1` preserves tracked dotfiles, supported binary files,
             executable modes, and safe symlinks, and returns strict
             `filesExpected` accounting. Complete imports fail before writing if extraction reads more than 128 MiB of uncompressed tar data, including headers and padding, or more than 128 MiB of logical file contents.
+            Complete imports allow only zero padding after the tar end marker and validate the gzip trailer. Filtered imports stop at tar EOF.
 
     GithubTarballImportJob:
       type: object

@@ -1292,3 +1292,39 @@ func TestCompleteTarballGzipBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestGithubTarballPostEOFPadding(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, profile string
+		last          byte
+		wantErr       bool
+	}{
+		{"complete zero", "complete-v1", 0, false},
+		{"complete nonzero", "complete-v1", 1, true},
+		{"filtered zero", "filtered-v1", 0, false},
+		{"filtered nonzero", "filtered-v1", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := make([]byte, 1024+64*1024)
+			raw[len(raw)-1] = tc.last
+			var compressed bytes.Buffer
+			w := gzip.NewWriter(&compressed)
+			if _, err := w.Write(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			result, err := extractGithubTarballWithLimit(&compressed, tc.profile, nil, int64(len(raw)))
+			if tc.wantErr {
+				if result != nil || err == nil || !strings.Contains(err.Error(), "nonzero trailing data") {
+					t.Fatalf("expected trailing data rejection, got %v, %v", result, err)
+				}
+			} else if result == nil || err != nil {
+				t.Fatalf("expected successful extraction, got %v, %v", result, err)
+			}
+		})
+	}
+}

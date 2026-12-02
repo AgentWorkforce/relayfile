@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -673,9 +674,9 @@ func extractGithubTarballWithLimit(r io.Reader, sourceProfile string, progress f
 		limited := &io.LimitedReader{R: gzr, N: limit + 1}
 		extraction, err := readGithubTarEntries(limited, sourceProfile, progress, limit)
 		if err == nil {
-			// Tar EOF can precede gzip EOF and its checksum validation.
-			if _, err := io.Copy(io.Discard, limited); err != nil {
-				return nil, fmt.Errorf("invalid gzip stream: %w", err)
+			err = validateGithubTarPadding(limited)
+			if err != nil {
+				extraction = nil
 			}
 		}
 		if limited.N == 0 {
@@ -684,6 +685,23 @@ func extractGithubTarballWithLimit(r io.Reader, sourceProfile string, progress f
 		return extraction, err
 	}
 	return readGithubTarEntries(gzr, sourceProfile, progress, limit)
+}
+
+// Tar EOF can precede gzip EOF. Read through the checksum and accept only zero padding.
+func validateGithubTarPadding(r io.Reader) error {
+	var buf [32 * 1024]byte
+	for {
+		n, err := r.Read(buf[:])
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("invalid gzip stream: %w", err)
+		}
+		if len(bytes.Trim(buf[:n], "\x00")) != 0 {
+			return fmt.Errorf("invalid tar stream: nonzero trailing data after end-of-archive")
+		}
+		if err == io.EOF {
+			return nil
+		}
+	}
 }
 
 func readGithubTarEntries(r io.Reader, sourceProfile string, progress func() error, limit int64) (*githubTarballExtraction, error) {
