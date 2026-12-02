@@ -34,14 +34,15 @@ import (
 // .claude/rules/relayfile-integration-digests.md).
 
 const (
-	githubTarballMaxFileBytes         = 1 << 20 // per-file cap, mirrors cloud walker
-	githubTarballCompleteMaxFileBytes = 64 << 20
-	githubTarballBinarySniffSize      = 8 << 10
-	githubTarballBulkChunkSize        = 200
-	defaultMaxGithubTarballBytes      = int64(1) << 30
-	githubTarballJobRetention         = time.Hour
-	githubTarballFetchTimeout         = 15 * time.Minute
-	githubTarballActiveJobTTL         = githubTarballFetchTimeout + time.Minute
+	githubTarballMaxFileBytes            = 1 << 20 // per-file cap, mirrors cloud walker
+	githubTarballCompleteMaxArchiveBytes = 128 << 20
+	githubTarballCompleteMaxFileBytes    = 64 << 20
+	githubTarballBinarySniffSize         = 8 << 10
+	githubTarballBulkChunkSize           = 200
+	defaultMaxGithubTarballBytes         = int64(1) << 30
+	githubTarballJobRetention            = time.Hour
+	githubTarballFetchTimeout            = 15 * time.Minute
+	githubTarballActiveJobTTL            = githubTarballFetchTimeout + time.Minute
 )
 
 var githubTarballIgnoreDirs = map[string]struct{}{
@@ -241,9 +242,17 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "bad_request", "tarballUrl must be an HTTPS api.github.com tarball URL for the requested repository", correlationID)
 		return
 	}
-	if githubTarballCompleteSource(sourceProfile) && !validGithubSlugComponent(headSha) {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid complete-v1 headSha", correlationID)
-		return
+	if githubTarballCompleteSource(sourceProfile) {
+		if len(headSha) != 40 {
+			writeError(w, http.StatusBadRequest, "bad_request", "complete-v1 requires a full 40-digit hexadecimal commit SHA", correlationID)
+			return
+		}
+		if _, err := hex.DecodeString(headSha); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid complete-v1 headSha", correlationID)
+			return
+		}
+		pinned := url.URL{Scheme: "https", Host: "api.github.com", Path: "/repos/" + owner + "/" + repo + "/tarball/" + headSha}
+		tarballURL = pinned.String()
 	}
 	jobID := strings.TrimSpace(body.JobID)
 	if jobID == "" {
@@ -302,6 +311,7 @@ func (s *Server) handleGithubTarballFetch(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleGithubTarballJob(w http.ResponseWriter, _ *http.Request, workspaceID, jobID, correlationID string) {
 	s.githubTarJobsMu.Lock()
+	s.pruneGithubTarballJobsLocked(time.Now().UTC())
 	job, ok := s.githubTarJobs[githubTarballJobKey(workspaceID, jobID)]
 	var snapshot githubTarImportJob
 	if ok {
@@ -648,16 +658,32 @@ func normalizeGithubTarballSymlinkTarget(repoPath, target string) (string, bool)
 }
 
 func extractGithubTarball(r io.Reader, sourceProfile string, progress func() error) (*githubTarballExtraction, error) {
+	return extractGithubTarballWithLimit(r, sourceProfile, progress, githubTarballCompleteMaxArchiveBytes)
+}
+
+func extractGithubTarballWithLimit(r io.Reader, sourceProfile string, progress func() error, limit int64) (*githubTarballExtraction, error) {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("invalid gzip stream: %w", err)
 	}
 	defer gzr.Close()
 
-	extraction := &githubTarballExtraction{
-		skipped: []githubTarImportSkip{},
+	if githubTarballCompleteSource(sourceProfile) {
+		// Charge headers and padding as well as file data, including empty files and symlinks.
+		limited := &io.LimitedReader{R: gzr, N: limit + 1}
+		extraction, err := readGithubTarEntries(limited, sourceProfile, progress, limit)
+		if limited.N == 0 {
+			return nil, fmt.Errorf("complete-v1 archive exceeds the %d-byte uncompressed extraction limit", limit)
+		}
+		return extraction, err
 	}
-	tr := tar.NewReader(gzr)
+	return readGithubTarEntries(gzr, sourceProfile, progress, limit)
+}
+
+func readGithubTarEntries(r io.Reader, sourceProfile string, progress func() error, limit int64) (*githubTarballExtraction, error) {
+	extraction := &githubTarballExtraction{skipped: []githubTarImportSkip{}}
+	remaining := limit
+	tr := tar.NewReader(r)
 	for {
 		if progress != nil {
 			if err := progress(); err != nil {
@@ -731,6 +757,13 @@ func extractGithubTarball(r io.Reader, sourceProfile string, progress func() err
 			}
 			extraction.skipped = append(extraction.skipped, githubTarImportSkip{Path: repoPath, Reason: "too-large"})
 			continue
+		}
+		if completeSource {
+			// Sparse entries can expose more logical file data than their tar records occupy.
+			if header.Size > remaining {
+				return nil, fmt.Errorf("complete-v1 files exceed the %d-byte logical extraction limit", limit)
+			}
+			remaining -= header.Size
 		}
 		content, err := io.ReadAll(io.LimitReader(tr, int64(maxFileBytes)+1))
 		if err != nil {

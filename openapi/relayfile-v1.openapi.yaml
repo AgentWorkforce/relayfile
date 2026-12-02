@@ -1006,7 +1006,7 @@ paths:
             accounting for Cloud sandbox materialization.
           schema:
             type: string
-            enum: [filtered-v1, complete-v1]
+            enum: [filtered-v1]
       requestBody:
         required: true
         content:
@@ -4958,14 +4958,14 @@ components:
           type: string
         headSha:
           type: string
-          description: Complete imports require a single path component without whitespace or separators.
+          description: Complete imports require the full 40-digit hexadecimal commit SHA.
         jobId:
           type: string
           description: Optional client-supplied job identifier. An expired active job can restart with the same identifier and import identity.
         tarballUrl:
           type: string
           format: uri
-          description: HTTPS api.github.com tarball URL for the requested owner and repo. Redirects may use api.github.com, github.com, or codeload.github.com. Authorization is stripped on cross-host redirects.
+          description: HTTPS api.github.com tarball URL for the requested owner and repo. Redirects may use api.github.com, github.com, or codeload.github.com. Authorization is stripped on cross-host redirects. Complete imports fetch the canonical tarball URL for headSha.
         sourceProfile:
           type: string
           enum: [filtered-v1, complete-v1]
@@ -4973,7 +4973,7 @@ components:
           description: |
             `complete-v1` preserves tracked dotfiles, supported binary files,
             executable modes, and safe symlinks, and returns strict
-            `filesExpected` accounting.
+            `filesExpected` accounting. Complete imports fail before writing if extraction reads more than 128 MiB of uncompressed tar data, including headers and padding, or more than 128 MiB of logical file contents.
 
     GithubTarballImportJob:
       type: object

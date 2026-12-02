@@ -19,6 +19,8 @@ import (
 	"github.com/agentworkforce/relayfile/internal/relayfile"
 )
 
+const testGithubCommit = "1234567890abcdef1234567890abcdef12345678"
+
 type tarballTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f tarballTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -702,7 +704,7 @@ func TestGithubTarballFetchDeduplicatesActiveJob(t *testing.T) {
 		"owner":      "octo",
 		"repo":       "demo",
 		"ref":        "main",
-		"headSha":    "abc123",
+		"headSha":    testGithubCommit,
 		"jobId":      "job-dedupe-a",
 		"tarballUrl": "https://api.github.com/repos/octo/demo/tarball/main",
 	}
@@ -770,6 +772,10 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 		{path: "octo-demo-abc123/link", typeflag: tar.TypeSymlink, linkname: "bin/run.sh", mode: 0o777},
 	})
 	tarballServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/octo/demo/tarball/"+testGithubCommit {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(archive)
 	}))
@@ -787,7 +793,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 			"owner":         "octo",
 			"repo":          "demo",
 			"ref":           "main",
-			"headSha":       "abc123",
+			"headSha":       testGithubCommit,
 			"jobId":         "job-complete-1",
 			"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
 			"sourceProfile": "complete-v1",
@@ -815,12 +821,12 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	if err := json.Unmarshal([]byte(marker.Content), &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.SourceProfile != "complete-v1" || manifest.FilesExpected == nil || *manifest.FilesExpected != 4 || manifest.HeadSha != "abc123" {
+	if manifest.SourceProfile != "complete-v1" || manifest.FilesExpected == nil || *manifest.FilesExpected != 4 || manifest.HeadSha != testGithubCommit {
 		t.Fatalf("unexpected clone manifest: %s", marker.Content)
 	}
 	for _, path := range []string{
-		"/github/repos/octo/demo/contents/.env%20example@abc123.json",
-		"/github/repos/octo/demo/contents/node_modules/kept.js@abc123.json",
+		"/github/repos/octo/demo/contents/.env%20example@" + testGithubCommit + ".json",
+		"/github/repos/octo/demo/contents/node_modules/kept.js@" + testGithubCommit + ".json",
 	} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
@@ -839,7 +845,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	}
 	linkResp := doRequest(t, server, request{
 		method: http.MethodGet,
-		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/link@abc123.json"),
+		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/link@"+testGithubCommit+".json"),
 		headers: map[string]string{
 			"Authorization":    "Bearer " + token,
 			"X-Correlation-Id": "corr_tarball_complete_link",
@@ -857,7 +863,7 @@ func TestGithubTarballFetchCompleteProfilePreservesWorkingTreeMetadata(t *testin
 	}
 	runResp := doRequest(t, server, request{
 		method: http.MethodGet,
-		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/bin/run.sh@abc123.json"),
+		path:   "/v1/workspaces/ws_tarball_complete/fs/file?path=" + url.QueryEscape("/github/repos/octo/demo/contents/bin/run.sh@"+testGithubCommit+".json"),
 		headers: map[string]string{
 			"Authorization":    "Bearer " + token,
 			"X-Correlation-Id": "corr_tarball_complete_mode",
@@ -903,7 +909,7 @@ func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
 				"owner":         "octo",
 				"repo":          "demo",
 				"ref":           "main",
-				"headSha":       "abc123",
+				"headSha":       testGithubCommit,
 				"jobId":         "job-stale-a",
 				"tarballUrl":    "https://api.github.com/repos/octo/demo/tarball/main",
 				"sourceProfile": "complete-v1",
@@ -943,6 +949,12 @@ func TestGithubTarballFetchExpiresStaleActiveJob(t *testing.T) {
 			expired.UpdatedAt = time.Now().UTC().Add(-githubTarballActiveJobTTL - time.Second).Format(time.RFC3339Nano)
 			server.githubTarJobsMu.Unlock()
 
+			if retryID == "job-stale-b" {
+				job := pollGithubTarballJob(t, server, "ws_tarball_stale", "job-stale-a", token)
+				if job["status"] != "failed" {
+					t.Fatalf("stale poll = %v", job)
+				}
+			}
 			body["jobId"] = retryID
 			second := doRequest(t, server, request{
 				method: http.MethodPost,
@@ -1197,6 +1209,43 @@ func TestGithubTarballBackslashPaths(t *testing.T) {
 			}
 			if err != nil || len(extraction.entries) != 2 || extraction.entries[0].repoPath != "a/b" {
 				t.Fatalf("filtered extraction: %+v, %v", extraction, err)
+			}
+		})
+	}
+}
+
+func TestCompleteTarballExtractionBudget(t *testing.T) {
+	t.Parallel()
+	archive := buildTestGithubTarball(t, []tarballTestEntry{{path: "repo/a", content: []byte("a")}, {path: "repo/b", content: []byte("b")}})
+	for _, limit := range []int64{1536, 2048, 3072} {
+		extracted, err := extractGithubTarballWithLimit(bytes.NewReader(archive), "complete-v1", nil, limit)
+		if limit == 3072 {
+			if err != nil || len(extracted.entries) != 2 {
+				t.Fatalf("at limit: %v", err)
+			}
+			continue
+		}
+		if extracted != nil || err == nil || !strings.Contains(err.Error(), "uncompressed extraction limit") {
+			t.Fatalf("limit %d: %v %v", limit, extracted, err)
+		}
+	}
+}
+
+func TestGithubTarballCompleteValidation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, route, head, want string }{
+		{"branch", "/fetch", "main", "hexadecimal"},
+		{"nonhex", "/fetch", strings.Repeat("z", 40), "headSha"},
+		{"direct", "?owner=octo&repo=demo&headSha=" + testGithubCommit + "&sourceProfile=complete-v1", testGithubCommit, "asynchronous"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{DisableWorkers: true})
+			t.Cleanup(store.Close)
+			token := mustTestJWT(t, "dev-secret", "ws_validation", "Worker1", []string{"fs:write"}, time.Now().Add(time.Hour))
+			resp := doRequest(t, NewServer(store), request{method: http.MethodPost, path: "/v1/workspaces/ws_validation/fs/import/github-tarball" + tc.route, headers: map[string]string{"Authorization": "Bearer " + token, "X-Correlation-Id": "corr_validation"}, body: map[string]any{"owner": "octo", "repo": "demo", "headSha": tc.head, "tarballUrl": "https://api.github.com/repos/octo/demo/tarball/main", "sourceProfile": "complete-v1"}})
+			if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), tc.want) {
+				t.Fatalf("response = %d %s", resp.Code, resp.Body.String())
 			}
 		})
 	}
