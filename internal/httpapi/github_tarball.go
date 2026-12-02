@@ -674,8 +674,11 @@ func extractGithubTarball(r io.Reader, sourceProfile string, progress func() err
 		if header.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
-		repoPath := normalizeGithubTarballPath(header.Name)
 		completeSource := githubTarballCompleteSource(sourceProfile)
+		if completeSource && strings.Contains(header.Name, "\\") {
+			return nil, fmt.Errorf("complete-v1 source export cannot represent a backslash in archive path %q", header.Name)
+		}
+		repoPath := normalizeGithubTarballPath(header.Name)
 		if header.Typeflag == tar.TypeSymlink && completeSource {
 			if repoPath == "" {
 				return nil, fmt.Errorf("complete-v1 source export cannot represent a symlink with an invalid path")

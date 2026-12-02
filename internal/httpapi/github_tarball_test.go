@@ -1178,3 +1178,26 @@ func TestGithubTarballCompleteMarkerOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestGithubTarballBackslashPaths(t *testing.T) {
+	t.Parallel()
+	for _, profile := range []string{"complete-v1", "filtered-v1"} {
+		t.Run(profile, func(t *testing.T) {
+			t.Parallel()
+			archive := buildTestGithubTarball(t, []tarballTestEntry{
+				{path: `repo/a\b`, content: []byte("one")},
+				{path: "repo/a/b", content: []byte("two")},
+			})
+			extraction, err := extractGithubTarball(bytes.NewReader(archive), profile, nil)
+			if profile == "complete-v1" {
+				if extraction != nil || err == nil || !strings.Contains(err.Error(), "backslash") {
+					t.Fatalf("expected extraction to fail before writing, got %+v, %v", extraction, err)
+				}
+				return
+			}
+			if err != nil || len(extraction.entries) != 2 || extraction.entries[0].repoPath != "a/b" {
+				t.Fatalf("filtered extraction: %+v, %v", extraction, err)
+			}
+		})
+	}
+}
