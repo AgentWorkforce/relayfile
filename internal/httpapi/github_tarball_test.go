@@ -1250,3 +1250,45 @@ func TestGithubTarballCompleteValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestCompleteTarballGzipBoundary(t *testing.T) {
+	t.Parallel()
+	// Two empty tar end blocks followed by one padding byte.
+	var compressed bytes.Buffer
+	w := gzip.NewWriter(&compressed)
+	if _, err := w.Write(make([]byte, 1025)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		limit   int64
+		wantErr string
+	}{
+		{"exact", 1025, ""},
+		{"over", 1024, "uncompressed extraction limit"},
+		{"checksum", 1025, "invalid checksum"},
+		{"truncated", 1025, "unexpected EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			data := bytes.Clone(compressed.Bytes())
+			switch tc.name {
+			case "checksum":
+				data[len(data)-8] ^= 1
+			case "truncated":
+				data = data[:len(data)-1]
+			}
+			result, err := extractGithubTarballWithLimit(bytes.NewReader(data), "complete-v1", nil, tc.limit)
+			if tc.wantErr == "" {
+				if result == nil || err != nil {
+					t.Fatalf("expected successful extraction, got %v, %v", result, err)
+				}
+			} else if result != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected nil extraction and %q, got %v, %v", tc.wantErr, result, err)
+			}
+		})
+	}
+}

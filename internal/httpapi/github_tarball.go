@@ -672,6 +672,12 @@ func extractGithubTarballWithLimit(r io.Reader, sourceProfile string, progress f
 		// Charge headers and padding as well as file data, including empty files and symlinks.
 		limited := &io.LimitedReader{R: gzr, N: limit + 1}
 		extraction, err := readGithubTarEntries(limited, sourceProfile, progress, limit)
+		if err == nil {
+			// Tar EOF can precede gzip EOF and its checksum validation.
+			if _, err := io.Copy(io.Discard, limited); err != nil {
+				return nil, fmt.Errorf("invalid gzip stream: %w", err)
+			}
+		}
 		if limited.N == 0 {
 			return nil, fmt.Errorf("complete-v1 archive exceeds the %d-byte uncompressed extraction limit", limit)
 		}
