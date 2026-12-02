@@ -641,23 +641,25 @@ func githubTarballLooksBinary(repoPath string, content []byte) bool {
 	return !utf8.Valid(content)
 }
 
-// extractGithubTarball walks a gzipped GitHub source tarball and converts
-// regular file entries into bulk-write inputs. Paths in skip/error records
-// are repo-relative, matching the cloud importer contract.
-func normalizeGithubTarballSymlinkTarget(repoPath, target string) (string, bool) {
+func normalizeGithubTarballSymlinkTarget(target string) (string, bool) {
 	if target == "" || strings.ContainsAny(target, "\x00\r\n") {
 		return "", false
 	}
 	if strings.HasPrefix(target, "/") || strings.Contains(target, "\\") || (len(target) >= 2 && target[1] == ':') {
 		return "", false
 	}
-	resolved := path.Clean(path.Join(path.Dir(repoPath), target))
-	if resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return "", false
+	// Imported links can change the meaning of a parent step during resolution.
+	for _, component := range strings.Split(target, "/") {
+		if component == ".." {
+			return "", false
+		}
 	}
 	return target, true
 }
 
+// extractGithubTarball walks a gzipped GitHub source tarball and converts
+// regular file entries into bulk-write inputs. Paths in skip/error records
+// are repo-relative, matching the cloud importer contract.
 func extractGithubTarball(r io.Reader, sourceProfile string, progress func() error) (*githubTarballExtraction, error) {
 	return extractGithubTarballWithLimit(r, sourceProfile, progress, githubTarballCompleteMaxArchiveBytes)
 }
@@ -737,7 +739,7 @@ func readGithubTarEntries(r io.Reader, sourceProfile string, progress func() err
 				extraction.skipped = append(extraction.skipped, githubTarImportSkip{Path: repoPath, Reason: "ignored"})
 				continue
 			}
-			target, ok := normalizeGithubTarballSymlinkTarget(repoPath, header.Linkname)
+			target, ok := normalizeGithubTarballSymlinkTarget(header.Linkname)
 			if !ok {
 				return nil, fmt.Errorf("complete-v1 source export cannot represent unsafe symlink %s", repoPath)
 			}

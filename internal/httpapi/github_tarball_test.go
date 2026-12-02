@@ -1128,6 +1128,30 @@ func TestGithubTarballExpiryWaitsForAdmittedWrite(t *testing.T) {
 	}
 }
 
+func TestGithubTarballSymlinkTarget(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		target string
+		valid  bool
+	}{
+		{"bin/run.sh", true},
+		{".", true},
+		{"./release..notes", true},
+		{"..", false},
+		{"../doc", false},
+		{"doc/../index", false},
+		{"doc/..", false},
+	} {
+		t.Run(tt.target, func(t *testing.T) {
+			t.Parallel()
+			got, ok := normalizeGithubTarballSymlinkTarget(tt.target)
+			if ok != tt.valid || (ok && got != tt.target) || (!ok && got != "") {
+				t.Fatalf("validation returned (%q, %v)", got, ok)
+			}
+		})
+	}
+}
+
 func TestGithubTarballProfileEntries(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -1141,7 +1165,7 @@ func TestGithubTarballProfileEntries(t *testing.T) {
 				{path: "repo/run", mode: 0755},
 				{path: "repo/node_modules/.git/config"},
 				{path: "repo/root", typeflag: tar.TypeSymlink, linkname: "."},
-				{path: "repo/pkg/root", typeflag: tar.TypeSymlink, linkname: ".."},
+				{path: "repo/pkg/root", typeflag: tar.TypeSymlink, linkname: "./local"},
 			})
 			extracted, err := extractGithubTarball(bytes.NewReader(archive), tt.profile, nil)
 			if err != nil || len(extracted.entries) != tt.count || extracted.entries[0].file.Mode != tt.mode {
