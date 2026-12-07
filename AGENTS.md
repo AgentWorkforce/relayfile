@@ -39,8 +39,10 @@ with the action, without including secret values.
 - The same entry carries approval to a rebase of the same PR within that scope
   when any changes to the approved patch are limited to conflict resolution.
   The exact new head must have fresh independent review and green CI. A
-  qualifying rebase needs no new owner entry for its SHA. Existing hard limits
-  still apply.
+  qualifying rebase needs no new owner entry for its SHA.
+- The standing rule reserves deploys the owner did not name, secrets or IAM,
+  deletes, CODEOWNERS and approval-rule changes, reruns or dispatches on
+  `main`, and anything else the owner reserved.
 - An approval can override an earlier denial when his words name the denied action.
 
 See also section 8 of the
