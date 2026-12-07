@@ -33,7 +33,7 @@ function directEntries(lines, indent) {
 const required = [
   'name: Relayfile mount qualification',
   'runs-on: ubuntu-24.04',
-  'GO_VERSION: "1.22.12"',
+  'GO_VERSION: "1.24.13"',
   'relayfileMountVersion=',
   'relayfile-mount-qualification-linux-amd64',
   'relayfile-mount-linux-amd64',
