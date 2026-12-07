@@ -1936,6 +1936,10 @@ type Syncer struct {
 	fullPullActive        bool
 	fullPullAuthoritative bool
 	fullPullUpPaths       map[string]struct{}
+	// yieldFullPullForTest, when set, runs instead of runtime.Gosched while
+	// yieldFullPullStateLock has released mu. Production leaves it nil. A test
+	// sets it on this Syncer before that instance yields.
+	yieldFullPullForTest  func()
 	oversizedLogged       map[string]struct{}
 	controlSkipLogged     map[string]struct{}
 	lazyUntrackedLogged   map[string]struct{}
@@ -2031,18 +2035,13 @@ func (s *Syncer) runReservedSyncIO(fn func()) {
 // scheduling point between local snapshot applications. Remote export can
 // return thousands of files at once, so releasing only around the HTTP body
 // would still let the subsequent disk apply monopolize mu for a long time.
-// testYieldFullPull replaces runtime.Gosched while the full-pull lock is
-// released. Production leaves it nil. A test sets it to observe that window;
-// Gosched alone does not guarantee a particular waiter runs before the caller
-// locks again.
-var testYieldFullPull func()
-
 func (s *Syncer) yieldFullPullStateLock() {
 	if !s.fullPullActive {
 		return
 	}
+	hook := s.yieldFullPullForTest
 	s.mu.Unlock()
-	if hook := testYieldFullPull; hook != nil {
+	if hook != nil {
 		hook()
 	} else {
 		runtime.Gosched()
