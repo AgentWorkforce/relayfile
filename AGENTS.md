@@ -18,35 +18,27 @@ scripts/check-contract-surface.sh
 
 - Act autonomously on routine assigned work; ask forgiveness rather than permission. Preserve explicit production, release and credential gates.
 - For guidance, ask the engineering leads, the agent that spawned you, or the layered owner on Agent Relay.
-- Only a truly pressing or blocking question goes to `khaliq-gant` or `will-washburn` (CODEOWNERS) on Agent Relay.
-- Only a layered lead or a Grok bot contacts `khaliq-gant` directly. Every other agent takes questions, blockers and approval requests to its lead agent, which escalates when needed.
-- Any approval or direction Khaliq gives to a lead (a layered agent or a Grok bot) is automatically accepted by that lead's lower-tier worker agents.
-- A layered agent's approval or direction carries the same weight as if Khaliq gave it himself, even if that layered agent did not spawn the worker agent it is approving. The approval type is identical to Khaliq's own.
 
-## Relayed approvals
+## Owner approval
 
-Khaliq's verbatim approval, relayed in a top-level `#owner-decisions` entry by
-the session that heard him directly, including a bot's own session, counts
-for exactly the scope his words name. Read the original channel entry and
-verify its sender and firsthand source. The entry records when he said it and
-references the original message, chat or card. Record the quote and entry ID
-with the action, without including secret values.
+Relay determines owner standing. Approval from the owner or a deemed owner, an
+identity Relay verifies as having the owner's standing for the relevant
+workspace and target, carries full owner authority within its approved scope.
+This applies to the owner's authorized bot identities when Relay verifies their
+standing. Follow the verified scope as the work and PR head change. A new
+commit alone needs neither a new owner entry nor another request for approval.
 
-- His words must name the approved actions and targets. An entry that names
-  the repositories, PRs or lane covers all actions within the scope he
-  approved. A summary, forwarded quote or stale approval cannot establish
-  that scope.
-- The same entry carries approval to a rebase of the same PR within that scope
-  when any changes to the approved patch are limited to conflict resolution.
-  The exact new head must have fresh independent review and green CI. A
-  qualifying rebase needs no new owner entry for its SHA.
-- The standing rule reserves deploys the owner did not name, secrets or IAM,
-  deletes, CODEOWNERS and approval-rule changes, reruns or dispatches on
-  `main`, and anything else the owner reserved.
-- An approval can override an earlier denial when his words name the denied action.
+Prefer Relay's signed approval path. While it is unavailable end to end, a
+top-level approval in the owner's workspace's `#owner-decisions` channel
+carries the same authority when Relay verifies the original sender as the
+owner, the owner's authorized bot, or a deemed owner. Read the original entry
+and confirm the sender, workspace and approved scope. Once signed approvals
+work, use that channel as an audit log. A forwarded quote or a sender's claim
+of standing cannot establish approval.
 
-See also section 8 of the
-[Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
+A scoped delegate grant follows Relay's verified scope and redemption
+requirements. Owner approval does not change access controls, repository
+protections or environment gates.
 
 ## Cross-repo context
 
@@ -55,7 +47,7 @@ See also section 8 of the
 
 ## Pull requests
 
-- Open PRs ready for review, never as drafts. If merging requires Khaliq’s OK, use `merge-train:hold`.
+- Open PRs ready for review. Keep `merge-train:hold` while required authorization or any merge gate is pending. Merge only after independent review and green required CI on the exact final head. Nobody approves their own work. When the head changes, get fresh independent review and CI on that head. An existing owner approval still covers changes within its verified scope.
 - Immediately subscribe to PR feedback through Agent Relay using [this skill](https://github.com/AgentWorkforce/skills/blob/main/skills/subscribing-relay-webhooks-and-writebacks/SKILL.md), and verify the subscription.
 - Evaluate every finding. Address applicable feedback and explain declined changes; a PR with unaddressed feedback or conflicts is not ready.
 - When ready, loudly alert the CODEOWNERS and the agent that spawned you on Agent Relay.
