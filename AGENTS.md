@@ -32,11 +32,15 @@ verify its sender and firsthand source. The entry records when he said it and
 references the original message, chat or card. Record the quote and entry ID
 with the action, without including secret values.
 
-- His words must name the actions, scope and targets, such as the repository,
-  PR, environment or resource. A summary, forwarded quote or stale approval
-  cannot establish that scope.
-- A rebase within the approved scope keeps that approval after fresh review
-  and green CI on the new head. Existing review and hard limits still apply.
+- His words must name the approved actions and targets. An entry that names
+  the repositories, PRs or lane covers all actions within the scope he
+  approved. A summary, forwarded quote or stale approval cannot establish
+  that scope.
+- The same entry carries approval to a rebase of the same PR within that scope
+  when any changes to the approved patch are limited to conflict resolution.
+  The exact new head must have fresh independent review and green CI. A
+  qualifying rebase needs no new owner entry for its SHA. Existing hard limits
+  still apply.
 - An approval can override an earlier denial when his words name the denied action.
 
 See also section 8 of the
