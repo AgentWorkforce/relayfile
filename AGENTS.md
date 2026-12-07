@@ -40,9 +40,6 @@ A scoped delegate grant follows Relay's verified scope and redemption
 requirements. Owner approval does not change access controls, repository
 protections or environment gates.
 
-A later approval with verified owner standing overrides an earlier denial only
-when it explicitly approves the denied action and target.
-
 ## Cross-repo context
 
 - Before and during changes, understand how this repo fits the wider system; consult its repo map and related-repo docs where available.
