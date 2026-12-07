@@ -2031,12 +2031,22 @@ func (s *Syncer) runReservedSyncIO(fn func()) {
 // scheduling point between local snapshot applications. Remote export can
 // return thousands of files at once, so releasing only around the HTTP body
 // would still let the subsequent disk apply monopolize mu for a long time.
+// testYieldFullPull replaces runtime.Gosched while the full-pull lock is
+// released. Production leaves it nil. A test sets it to observe that window;
+// Gosched alone does not guarantee a particular waiter runs before the caller
+// locks again.
+var testYieldFullPull func()
+
 func (s *Syncer) yieldFullPullStateLock() {
 	if !s.fullPullActive {
 		return
 	}
 	s.mu.Unlock()
-	runtime.Gosched()
+	if hook := testYieldFullPull; hook != nil {
+		hook()
+	} else {
+		runtime.Gosched()
+	}
 	s.mu.Lock()
 }
 

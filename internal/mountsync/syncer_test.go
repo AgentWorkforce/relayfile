@@ -4793,10 +4793,22 @@ func TestGithubWorkingTreeTarSeedPreScanYieldsAndTouchesProgress(t *testing.T) {
 	}()
 	<-lockHeld
 	lockYielded := make(chan struct{})
+	waiterDone := make(chan struct{})
+	released := make(chan struct{})
+	var yieldOnce sync.Once
+	testYieldFullPull = func() {
+		yieldOnce.Do(func() {
+			close(released)
+			<-waiterDone
+		})
+	}
+	t.Cleanup(func() { testYieldFullPull = nil })
 	go func() {
+		<-released
 		syncer.mu.Lock()
 		close(lockYielded)
 		syncer.mu.Unlock()
+		close(waiterDone)
 	}()
 	close(startApply)
 	select {
