@@ -13,7 +13,7 @@ export default defineLayeredAgent({
   ami: "ami-08cf17e3856f70154",
   rootVolumeGiB: 150,
   aptPackages: ["golang-go", "fuse3", "libfuse3-dev", "pkg-config"],
-  laneFiles: ["lead-prompt.md", "setup-lane.sh", "load-secrets-lane.sh", "install-skills.py", "nango-skills.lock.json", "nango-persona.md"],
+  laneFiles: ["lead-prompt.md", "setup-lane.sh", "load-secrets-lane.sh", "install-skills.py", "nango-skills.lock.json"],
   repos: ["AgentWorkforce/relayfile", "AgentWorkforce/relayfile-cloud", "AgentWorkforce/cloud", "AgentWorkforce/relayfile-adapters", "AgentWorkforce/relayfile-control"],
   relayDescription: "RelayFile and RelayFile Cloud layered lead",
   // Watch and sweep only the RelayFile repos. AgentWorkforce/cloud stays cloned
