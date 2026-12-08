@@ -1,0 +1,37 @@
+{
+  "id": "compact_jk9v8oiw5amn",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-01T10:17:44.299Z",
+  "sourceTrajectories": [
+    "traj_67rt114m6pn7"
+  ],
+  "dateRange": {
+    "start": "2026-12-01T10:13:36.239Z",
+    "end": "2026-12-01T10:17:43.609Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "default"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "other",
+      "decisions": [
+        {
+          "question": "Cancel expired downloads and fence each store mutation",
+          "chosen": "Cancel expired downloads and fence each store mutation",
+          "reasoning": "A replacement may start after expiry; an admitted chunk must finish before expiry and later chunks must observe the terminal state.",
+          "fromTrajectory": "traj_67rt114m6pn7"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [],
+  "commits": []
+}
