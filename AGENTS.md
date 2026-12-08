@@ -25,8 +25,9 @@ Relay determines owner standing. Approval from the owner or a deemed owner, an
 identity Relay verifies as having the owner's standing for the relevant
 workspace and target, carries full owner authority within its approved scope.
 This applies to the owner's authorized bot identities when Relay verifies their
-standing. Follow the verified scope as the work and PR head change. A new
-commit alone needs neither a new owner entry nor another request for approval.
+standing. An existing approval carries to a new head only while its scope
+covers the new head and the approving identity did not author or commit the
+changes under approval.
 
 Prefer Relay's signed approval path. While it is unavailable end to end, a
 top-level approval in the owner's workspace's `#owner-decisions` channel
@@ -47,7 +48,7 @@ protections or environment gates.
 
 ## Pull requests
 
-- Open PRs ready for review. Keep `merge-train:hold` while required authorization or any merge gate is pending. Merge only after independent review and green required CI on the exact final head. Nobody approves their own work. When the head changes, get fresh independent review and CI on that head. An existing owner approval still covers changes within its verified scope.
+- Open PRs ready for review. Keep `merge-train:hold` while required authorization or any merge gate is pending. Merge only after independent review and green required CI on the exact final head. Nobody approves their own work. When the head changes, get fresh independent review and CI on that head. Apply the owner-approval scope and independence rules above to the new head.
 - Immediately subscribe to PR feedback through Agent Relay using [this skill](https://github.com/AgentWorkforce/skills/blob/main/skills/subscribing-relay-webhooks-and-writebacks/SKILL.md), and verify the subscription.
 - Evaluate every finding. Address applicable feedback and explain declined changes; a PR with unaddressed feedback or conflicts is not ready.
 - When ready, loudly alert the CODEOWNERS and the agent that spawned you on Agent Relay.
