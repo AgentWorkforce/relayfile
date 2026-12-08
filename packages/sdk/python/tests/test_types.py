@@ -15,6 +15,16 @@ from relayfile import (
     WritebackItemDetail,
     WritebackSchemaRef,
 )
+from relayfile.types import OperationStatusResponse
+
+
+def test_operation_status_existing_positional_receipt() -> None:
+    receipt = {"externalId": "original"}
+    args = ("op", "succeeded", 1, "/file", "rev", "upsert", "slack", None, None, receipt)
+    assert OperationStatusResponse(*args).provider_result is receipt
+    status = OperationStatusResponse(*args, bookkeeping_error="save failed")
+    assert status.provider_result is receipt
+    assert status.bookkeeping_error == "save failed"
 
 
 def test_writeback_item_accepts_dead_letter_detail_fields() -> None:
