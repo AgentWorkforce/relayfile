@@ -567,12 +567,12 @@ mkdir -p "$VF_CASE_ROOT/mount"
 
 ```bash
 if [[ "${RELAYFILE_LIVE_FUSE:-0}" != 1 ]]; then vf_result SKIP fuse-virtual-artifacts-and-invalidation 'FUSE opt-in absent'; exit 0; fi
-go test ./internal/mountfuse -count=1 | tee "$VF_CASE_ROOT/unit.log"
 VF_MOUNT_BIN="${RELAYFILE_MOUNT_BIN:-relayfile-mount}"
 if ! command -v "$VF_MOUNT_BIN" >/dev/null || ! { [[ "$(uname -s)" == Linux && -r /dev/fuse && -w /dev/fuse ]] || [[ "$(uname -s)" == Darwin && -d /Library/Filesystems/macfuse.fs ]]; }; then
   vf_result SKIP fuse-virtual-artifacts-and-invalidation 'mount binary or host FUSE support unavailable'
   exit 0
 fi
+go test ./internal/mountfuse -count=1 | tee "$VF_CASE_ROOT/unit.log"
 VF_FILE="$(basename "$VF_CASE_ROOT").txt"
 vf_remote() {
   curl --fail --silent --show-error --max-time 10 -H "X-Correlation-Id: $VF_FILE" -H "Authorization: Bearer ${RELAYFILE_TOKEN:?}" \
