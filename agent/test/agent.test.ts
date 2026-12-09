@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -13,7 +14,8 @@ test("fresh RelayFile host: owned resources, repositories and bounded runtime se
   assert.equal(agent.names.computeStack, "layered-agent-relayfile-dev");
   assert.equal(agent.names.platformPrefix, "/relaycast-agent-host/dev");
   assert.deepEqual(agent.input.repos, ["AgentWorkforce/relayfile", "AgentWorkforce/relayfile-cloud", "AgentWorkforce/cloud", "AgentWorkforce/relayfile-adapters", "AgentWorkforce/relayfile-control"]);
-  assert.equal(agent.input.workers?.maxConcurrent, 2);
+  assert.equal(agent.input.workers, undefined);
+  assert.doesNotMatch(agent.envFile, /^WORKERS_ENABLED=1$/m);
   // The deployed host is a t3.medium (resized in place 2026-11-19); a deploy from here must not size it back up.
   assert.equal(agent.input.instanceType, "t3.medium");
   const expected = [
@@ -32,7 +34,7 @@ test("fresh RelayFile host: owned resources, repositories and bounded runtime se
   }
 });
 
-test("boot includes the persona and skill installer within EC2's user-data budget", () => {
+test("boot includes the skill installer (persona via the pinned manifest) within EC2's user-data budget", () => {
   const encoded = userDataBase64(agent, read);
   console.log(`RelayFile user data: ${encoded.length} bytes base64`);
   assert.ok(encoded.length + 500 < 21_800, `user data plus 500-byte compression slack exceeds budget: ${encoded.length}`);
@@ -41,7 +43,13 @@ test("boot includes the persona and skill installer within EC2's user-data budge
   assert.doesNotMatch(boot, /sk-ant-|ghp_|ghs_|gho_|github_pat_|BEGIN [A-Z ]*PRIVATE KEY/);
   const lock = JSON.parse(readFileSync(new URL("../nango-skills.lock.json", import.meta.url), "utf8"));
   assert.ok(Buffer.from(encoded, "base64").length <= 16_384, "EC2 raw user-data limit");
-  assert.equal(lock.files.length, 4);
+  assert.equal(lock.files.length, 5);
+  // The persona ships through the pinned manifest (not user data); setup-lane
+  // installs it at /opt/agent-host/nango-persona.md, where the lead prompt reads it.
+  const persona = lock.files.find((f: { path: string }) => f.path === "nango-persona/PERSONA.md");
+  assert.ok(persona, "persona is in the pinned manifest");
+  assert.equal(persona.sha256, createHash("sha256").update(readFileSync(new URL("../nango-persona.md", import.meta.url))).digest("hex"), "pinned persona matches agent/nango-persona.md; re-pin the URL commit and hash after editing it");
+  assert.match(readFileSync(new URL("../setup-lane.sh", import.meta.url), "utf8"), /install -m 0644 ~agent\/\.claude\/skills\/nango-persona\/PERSONA\.md \/opt\/agent-host\/nango-persona\.md/);
   for (const f of lock.files) {
     assert.match(f.url, /^https:\/\/raw\.githubusercontent\.com\/(NangoHQ\/skills|AgentWorkforce\/relayfile)\/[0-9a-f]{40}\//);
     assert.match(f.sha256, /^[0-9a-f]{64}$/);

@@ -21,6 +21,11 @@
       "path": "trigger-autocomplete-catalog/SKILL.md",
       "url": "https://raw.githubusercontent.com/AgentWorkforce/relayfile/f2f2da1d135e70f748b8fa1cb69cdff610b580dc/agent/trigger-autocomplete-catalog.md",
       "sha256": "c6d9b20507d3746bddef85601165e2bfdbb3693103be6700dda7c25a6c12b983"
+    },
+    {
+      "path": "nango-persona/PERSONA.md",
+      "url": "https://raw.githubusercontent.com/AgentWorkforce/relayfile/9f2f5eb6c29c82f12257206d0e1c10ffc75353d2/agent/nango-persona.md",
+      "sha256": "3808a2b3e4f086db2e6e3f57d2ae4472d7fbf5cfb328b80602a79018230cadc4"
     }
   ]
 }

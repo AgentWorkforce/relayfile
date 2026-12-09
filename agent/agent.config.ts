@@ -13,7 +13,7 @@ export default defineLayeredAgent({
   ami: "ami-08cf17e3856f70154",
   rootVolumeGiB: 150,
   aptPackages: ["golang-go", "fuse3", "libfuse3-dev", "pkg-config"],
-  laneFiles: ["lead-prompt.md", "setup-lane.sh", "load-secrets-lane.sh", "install-skills.py", "nango-skills.lock.json", "nango-persona.md"],
+  laneFiles: ["lead-prompt.md", "setup-lane.sh", "load-secrets-lane.sh", "install-skills.py", "nango-skills.lock.json"],
   repos: ["AgentWorkforce/relayfile", "AgentWorkforce/relayfile-cloud", "AgentWorkforce/cloud", "AgentWorkforce/relayfile-adapters", "AgentWorkforce/relayfile-control"],
   relayDescription: "RelayFile and RelayFile Cloud layered lead",
   // Watch and sweep only the RelayFile repos. AgentWorkforce/cloud stays cloned
@@ -21,7 +21,8 @@ export default defineLayeredAgent({
   // (Khaliq, 2026-11-27).
   stewardship: { repos: ["AgentWorkforce/relayfile", "AgentWorkforce/relayfile-cloud", "AgentWorkforce/relayfile-adapters", "AgentWorkforce/relayfile-control"] },
   names: { platformPrefix: `/relaycast-agent-host/${stage}` },
-  workers: { maxConcurrent: 2, harness: "codex", model: "gpt-6.2-astra" },
+
+  // Leads route implementation to remote capacity; EC2 workers stay disabled.
   secrets: [{ envVar: "NANGO_INTEGRATIONS_KEY_PARAM", param: "nango-production-key", exportAs: "NANGO_SECRET_KEY" }],
   // Sessions MCP for its A2A card (Khaliq, 2026-11-13); must match layered-agents infra/agents.ts.
   relaySessions: { tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayfile` },

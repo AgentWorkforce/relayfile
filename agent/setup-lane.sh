@@ -7,6 +7,7 @@ if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0
 fi
 sudo -H -u agent git config --global url."https://github.com/".insteadOf git@github.com:
 sudo -H -u agent python3 /opt/agent-host/install-skills.py
+install -m 0644 ~agent/.claude/skills/nango-persona/PERSONA.md /opt/agent-host/nango-persona.md
 sudo -H -u agent python3 - <<'PY'
 import json
 from pathlib import Path
