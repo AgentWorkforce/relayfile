@@ -21,7 +21,8 @@ export default defineLayeredAgent({
   // (Khaliq, 2026-11-27).
   stewardship: { repos: ["AgentWorkforce/relayfile", "AgentWorkforce/relayfile-cloud", "AgentWorkforce/relayfile-adapters", "AgentWorkforce/relayfile-control"] },
   names: { platformPrefix: `/relaycast-agent-host/${stage}` },
-  workers: { maxConcurrent: 2, harness: "codex", model: "gpt-6.2-astra" },
+
+  // Leads route implementation to remote capacity; EC2 workers stay disabled.
   secrets: [{ envVar: "NANGO_INTEGRATIONS_KEY_PARAM", param: "nango-production-key", exportAs: "NANGO_SECRET_KEY" }],
   // Sessions MCP for its A2A card (Khaliq, 2026-11-13); must match layered-agents infra/agents.ts.
   relaySessions: { tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayfile` },
