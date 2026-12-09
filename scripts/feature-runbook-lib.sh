@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 vf_start() {
   local name="${1:?procedure name required}"
   local tmp_parent="${TMPDIR:-/tmp}"
-  VF_CASE_ROOT="$(mktemp -d "${tmp_parent%/}/relayfile-feature-${name}.XXXXXX")"
+  VF_FIXTURE_PARENT="$(cd -- "$tmp_parent" && pwd -P)" || return 1
+  VF_CASE_ROOT="$(mktemp -d "${VF_FIXTURE_PARENT%/}/relayfile-feature-${name}.XXXXXX")" || return 1
+  VF_CREATED_ROOT="$VF_CASE_ROOT"
   export VF_CASE_ROOT
   : >"$VF_CASE_ROOT/.relayfile-feature-fixture"
   export XDG_CONFIG_HOME="$VF_CASE_ROOT/xdg"
-  mkdir -p "$XDG_CONFIG_HOME" "$VF_CASE_ROOT/state" "$VF_CASE_ROOT/data"
+  export HOME="$VF_CASE_ROOT/home" AGENT_RELAY_HOME="$VF_CASE_ROOT/agent-relay"
+  mkdir -p "$HOME" "$AGENT_RELAY_HOME" "$XDG_CONFIG_HOME" "$VF_CASE_ROOT/state" "$VF_CASE_ROOT/data"
 }
 
 vf_cleanup() {
   local root="${VF_CASE_ROOT:-}"
   if [[ -z "$root" || ! -f "$root/.relayfile-feature-fixture" ]]; then
     printf '%s\n' 'FAIL cleanup refused: fixture marker is absent' >&2
+    return 1
+  fi
+  if [[ "$root" != "${VF_CREATED_ROOT:-}" || -L "$root" || "$(cd -- "$root" && pwd -P)" != "$root" || "$(dirname -- "$root")" != "${VF_FIXTURE_PARENT:-}" ]]; then
+    printf 'FAIL cleanup refused unexpected root: %s\n' "$root" >&2
     return 1
   fi
   case "$(basename "$root")" in

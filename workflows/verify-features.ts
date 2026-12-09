@@ -33,8 +33,10 @@ async function main() {
       dependsOn: ['deterministic-tiers'],
       command: [
         'if [ -z "${RELAYFILE_FEATURE_LIVE_TIER:-}" ]; then',
+        '  if [ "${RELAYFILE_REQUIRE_LIVE:-0}" = 1 ]; then echo "Required live tier is missing" >&2; exit 1; fi',
         '  echo "SKIP live-tier: RELAYFILE_FEATURE_LIVE_TIER is absent"',
         'else',
+        '  case "$RELAYFILE_FEATURE_LIVE_TIER" in 3|5|6) ;; *) echo "Invalid live tier" >&2; exit 2 ;; esac',
         '  REQUIRE=""',
         '  if [ "${RELAYFILE_REQUIRE_LIVE:-0}" = "1" ]; then REQUIRE="--require-live"; fi',
         `  npm run features:verify -- --tier "$RELAYFILE_FEATURE_LIVE_TIER" $REQUIRE --report ${reports}/live.json`,
