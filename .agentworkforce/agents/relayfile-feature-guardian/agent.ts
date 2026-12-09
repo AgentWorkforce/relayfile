@@ -539,10 +539,15 @@ function credentials(ctx: GuardianContext): RelayfileCredentials | null {
 }
 
 function runtimeSlackTransport(timeoutMs: number): SlackTransport {
-  const client = slackClient({ writebackTimeoutMs: timeoutMs, writebackPollMs: SLACK_POLL_MS });
   return {
     post: async ({ channelId, text, idempotencyKey, signal }) => {
       signal.throwIfAborted();
+      const client = slackClient({
+        writebackTimeoutMs: timeoutMs, writebackPollMs: SLACK_POLL_MS,
+        fetchImpl: (input, init) => fetch(input, {
+          ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        }),
+      });
       const result = await client.messages.write({ channelId }, { text, idempotencyKey });
       signal.throwIfAborted();
       return {
@@ -659,6 +664,7 @@ async function executeGuardian(
     log(ctx, 'warn', 'relayfile-feature-guardian.slack-skipped', { reason: 'SLACK_CHANNEL is absent' });
     return { status: 'SKIP', reason: 'SLACK_CHANNEL is absent; no Slack mount, post, or checkpoint occurred' };
   }
+  if (!/^[CG][A-Z0-9]+$/.test(channel)) return { status: 'FAIL', reason: 'invalid Slack channel ID' };
   const slackTimeoutMs = dependencies.slackTimeoutMs ?? SLACK_TIMEOUT_MS;
   const slack = dependencies.slack ?? ctx.slack ?? runtimeSlackTransport(slackTimeoutMs);
   const exactCredentials = credentials(ctx);

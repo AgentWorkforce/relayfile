@@ -111,8 +111,15 @@ describe('target-specific public surface enumeration', () => {
   const surfaces = collectPublicSurfaces(root);
 
   it('enumerates every canonical CLI leaf and reviewed alias/default dispatch', () => {
-    assert.equal(catalogSurfaceInventory.cliLeaves(root).length, 59);
-    for (const leaf of catalogSurfaceInventory.cliLeaves(root)) assert.ok(surfaces.includes(`cli:relayfile ${leaf}`));
+    type Command = { name: string; subcommands?: Command[] };
+    const spec: Command[] = JSON.parse(readFileSync(resolve(root, 'packages/sdk/typescript/src/relay-cli/command-spec.json'), 'utf8'));
+    const pending = spec.map((command) => ({ command, path: command.name }));
+    while (pending.length) {
+      const { command, path } = pending.pop()!;
+      if (command.subcommands?.length) {
+        for (const sub of command.subcommands) pending.push({ command: sub, path: path + ' ' + sub.name });
+      } else assert.ok(surfaces.includes('cli:relayfile ' + path), path);
+    }
     for (const alias of catalogSurfaceInventory.cliAliases(root)) assert.ok(surfaces.includes(`cli-alias:${alias}`));
   });
 

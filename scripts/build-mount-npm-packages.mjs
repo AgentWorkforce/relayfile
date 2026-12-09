@@ -68,7 +68,7 @@ async function main() {
     const binTarget = join(pkgDir, 'bin', 'relayfile-mount')
 
     if (!(await exists(distBinary))) {
-      missing.push(distBinary)
+      missing.push(builtBinary)
       continue
     }
 

@@ -12,9 +12,13 @@ on:
         options: ['none', '3', '5', '6']
         default: 'none'
       require_live:
-        description: Fail when the selected live tier skips or remains manual
+        description: Require automated live PASS (currently fails for all live tiers with manual steps)
         type: boolean
-        default: false
+        default: true
+
+concurrency:
+  group: verify-features-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -68,10 +72,15 @@ jobs:
       - run: npm ci
       - name: Run explicitly selected live tier
         env:
+          LIVE_TIER: ${{ inputs.live_tier }}
+          REQUIRE_LIVE: ${{ inputs.require_live }}
           RELAYFILE_LIVE: ${{ secrets.RELAYFILE_LIVE }}
           RELAYFILE_LIVE_FUSE: ${{ secrets.RELAYFILE_LIVE_FUSE }}
           RELAYFILE_PROVIDER_LIVE: ${{ secrets.RELAYFILE_PROVIDER_LIVE }}
           RELAYFILE_CLOUD_API_URL: ${{ secrets.RELAYFILE_CLOUD_API_URL }}
           RELAYFILE_CLOUD_TOKEN: ${{ secrets.RELAYFILE_CLOUD_TOKEN }}
           RELAYFILE_WORKSPACE_ID: ${{ secrets.RELAYFILE_WORKSPACE_ID }}
-        run: npm run features:verify -- --tier "${{ inputs.live_tier }}" ${{ inputs.require_live && '--require-live' || '' }}
+        run: |
+          args=(--tier "$LIVE_TIER")
+          if [[ "$REQUIRE_LIVE" == true ]]; then args+=(--require-live); fi
+          npm run features:verify -- "${args[@]}"

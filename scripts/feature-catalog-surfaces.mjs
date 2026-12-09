@@ -88,6 +88,13 @@ const ENVIRONMENT = {
     'RELAYFILE_SDK_DEBUG',
   ],
   mount: [
+    'RELAYFILE_BOOTSTRAP_MAX_FILES_PER_CYCLE',
+    'RELAYFILE_MOUNT_ATOMIC_SAVE_SETTLE_DELAY',
+    'RELAYFILE_MOUNT_CHANGE_BATCH_WINDOW',
+    'RELAYFILE_MOUNT_CORRELATION_ID',
+    'RELAYFILE_MOUNT_FILE_SETTLE_DELAY',
+    'RELAYFILE_MOUNT_FULL_PULL_MIN_INTERVAL',
+    'RELAYFILE_MOUNT_STARTUP_JITTER',
     'RELAYFILE_LOCAL_DIR', 'RELAYFILE_REMOTE_PATH', 'RELAYFILE_MOUNT_CREDS_FILE',
     'RELAYFILE_MOUNT_PATHS_FILE', 'RELAYFILE_MOUNT_PROVIDER', 'RELAYFILE_MOUNT_SCOPES',
     'RELAYFILE_MOUNT_STATE_FILE', 'RELAYFILE_MOUNT_STATE_DIR', 'RELAYFILE_MOUNT_KIND',
@@ -243,10 +250,10 @@ function languageExportSurfaces(root, surfaces) {
 function mountFlagSurfaces(root, surfaces) {
   const source = readFileSync(join(root, 'cmd/relayfile-mount/main.go'), 'utf8');
   const flags = new Set();
-  for (const match of source.matchAll(/flag\.(?:String|Bool|Duration|Int|Float64)\(\s*"([^"]+)"/g)) {
+  for (const match of source.matchAll(/flag\.(?:String|Bool|Duration|Int|Int64|Uint|Uint64|Func|Float64)\(\s*"([^"]+)"/g)) {
     flags.add(match[1]);
   }
-  for (const match of source.matchAll(/flag\.(?:String|Bool|Duration|Int|Float64)?Var\([^,]*,\s*"([^"]+)"/g)) {
+  for (const match of source.matchAll(/flag\.(?:String|Bool|Duration|Int|Int64|Uint|Uint64|Func|Float64)?Var\([^,]*,\s*"([^"]+)"/g)) {
     flags.add(match[1]);
   }
   add(surfaces, 'flag:relayfile-mount:--', [...flags]);

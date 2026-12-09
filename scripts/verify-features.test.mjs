@@ -87,3 +87,35 @@ printf before
 `, { mode: 0o755 });
   assert.equal(run('retry').status, 0);
 });
+
+test('fixture home and cleanup stay inside the original temp parent', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'feature-home-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const result = spawnSync('bash', ['-eu', '-c', `
+    source scripts/feature-runbook-lib.sh
+    mkdir "$TMPDIR/fixtures" "$TMPDIR/other"
+    TMPDIR="$TMPDIR/fixtures"
+    vf_start offline
+    owned=$VF_CASE_ROOT
+    [[ "$HOME" == "$owned/home" && "$AGENT_RELAY_HOME" == "$owned/agent-relay" ]]
+    VF_CASE_ROOT="$TMPDIR/../other/$(basename "$owned")"
+    mkdir "$VF_CASE_ROOT"
+    touch "$VF_CASE_ROOT/.relayfile-feature-fixture"
+    if vf_cleanup; then exit 1; fi
+    [[ -f "$VF_CASE_ROOT/.relayfile-feature-fixture" ]]
+    VF_CASE_ROOT="$owned"
+    vf_cleanup
+    [[ ! -e "$owned" ]]
+  `], { env: { ...process.env, TMPDIR: root }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('required live selector accepts equals syntax and rejects deterministic-only selection', () => {
+  for (const [tier, status] of [['5', 1], ['deterministic', 2]]) {
+    const result = spawnSync(process.execPath, ['scripts/verify-features.mjs', '--tier=' + tier, '--require-live'], {
+      env: { ...process.env, RELAYFILE_LIVE: '' }, encoding: 'utf8',
+    });
+    assert.equal(result.status, status, result.stderr);
+    if (tier === '5') assert.match(result.stdout, /SKIP tier=5/);
+  }
+});

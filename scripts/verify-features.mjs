@@ -3,16 +3,19 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 
-const args = process.argv.slice(2);
-const valueAfter = (name) => {
-  const index = args.indexOf(name);
-  return index >= 0 ? args[index + 1] : undefined;
-};
-const requested = valueAfter('--tier') ?? '1';
-const requireLive = args.includes('--require-live');
-const jsonOnly = args.includes('--json');
+import { parseArgs } from 'node:util';
+
+const { values } = parseArgs({ options: {
+  tier: { type: 'string', default: '1' },
+  report: { type: 'string' },
+  'require-live': { type: 'boolean' },
+  json: { type: 'boolean' },
+} });
+const requested = values.tier;
+const requireLive = values['require-live'] ?? false;
+const jsonOnly = values.json;
 const tierList = requested === 'deterministic' ? [1, 2, 4] : requested === 'all' ? [1, 2, 3, 4, 5, 6] : requested.split(',').map(Number);
-if (tierList.some((tier) => !Number.isInteger(tier) || tier < 1 || tier > 6)) {
+if ((requireLive && !tierList.some((tier) => [3, 5, 6].includes(tier))) || tierList.some((tier) => !Number.isInteger(tier) || tier < 1 || tier > 6)) {
   console.error('usage: node scripts/verify-features.mjs --tier <1..6|comma-list|deterministic|all> [--require-live] [--json]');
   process.exit(2);
 }
@@ -26,12 +29,13 @@ function record(status, tier, check, detail) {
 
 function command(tier, check, executable, commandArgs, env = {}) {
   const result = spawnSync(executable, commandArgs, {
+    timeout: 30 * 60_000, maxBuffer: 32 * 1024 * 1024,
     cwd: process.cwd(), env: { ...process.env, ...env }, encoding: 'utf8',
   });
   if (!jsonOnly && result.stdout) process.stdout.write(result.stdout);
   if (!jsonOnly && result.stderr) process.stderr.write(result.stderr);
   if (result.status === 0) record('PASS', tier, check, `${executable} ${commandArgs.join(' ')}`);
-  else record('FAIL', tier, check, `exit=${result.status}: ${executable} ${commandArgs.join(' ')}`);
+  else record('FAIL', tier, check, `exit=${result.error?.message ?? result.signal ?? result.status}: ${executable} ${commandArgs.join(' ')}`);
 }
 
 function freePort() {
@@ -56,7 +60,7 @@ for (const tier of tierList) {
     command(1, 'sdk-parity', 'node', ['scripts/check-sdk-parity.mjs']);
     command(1, 'openapi-contract-surface', 'bash', ['scripts/check-contract-surface.sh']);
   } else if (tier === 2) {
-    const cleanEnv = { RELAYFILE_DEV_MODE: '1', RELAYFILE_BASE_URL: '', RELAYFILE_PORT: freePort() };
+    const cleanEnv = { RELAYFILE_CONFORMANCE_BINARY: '', RELAYFILE_CONFORMANCE_WORKSPACE: '', RELAYFILE_CONFORMANCE_SEED: '', RELAYFILE_DEV_MODE: '1', RELAYFILE_BASE_URL: '', RELAYFILE_PORT: freePort() };
     command(2, 'local-conformance', 'npx', ['tsx', 'scripts/conformance.ts', '--ci'], cleanEnv);
     command(2, 'two-mount-e2e', 'npx', ['tsx', 'scripts/e2e.ts', '--ci'], { RELAYFILE_PORT: freePort() });
     if (!process.env.RELAYFILE_TEST_POSTGRES_DSN) record('SKIP', 2, 'postgres-backend', 'RELAYFILE_TEST_POSTGRES_DSN is absent');
@@ -81,7 +85,7 @@ for (const tier of tierList) {
 const totals = { PASS: 0, FAIL: 0, SKIP: 0, MANUAL: 0 };
 for (const result of results) totals[result.status] += 1;
 const report = { generatedAt: new Date().toISOString(), requested, requireLive, totals, results };
-const reportPath = valueAfter('--report') ?? join('.workflow-artifacts', 'verify-features', 'latest.json');
+const reportPath = values.report ?? join('.workflow-artifacts', 'verify-features', 'latest.json');
 mkdirSync(dirname(reportPath), { recursive: true });
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 console.log(JSON.stringify(report));

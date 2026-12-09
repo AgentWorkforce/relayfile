@@ -15,7 +15,7 @@ for (let remaining = remainingMs(); remaining > 0; remaining = remainingMs()) {
   if (process.hrtime.bigint() >= deadline) break;
   if (read.stdout.equals(bytes)) process.exit(0);
   if (mode !== 'retry') break;
-  await sleep(Math.min(100, Math.max(0, remainingMs())));
+  await sleep(Math.min(100, Math.max(0, Math.floor(remainingMs() / 2))));
 }
 console.error('Mounted bytes did not match within the deadline:', file);
 process.exitCode = 1;

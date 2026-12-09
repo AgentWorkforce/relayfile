@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDeepStrictEqual } from 'node:util';
 import { parse } from 'yaml';
 
 import { collectPublicSurfaces } from './feature-catalog-surfaces.mjs';
@@ -71,7 +72,9 @@ function sectionForProcedure(document, name) {
 }
 
 export function computeSummary(manifest) {
-  const categories = Object.values(manifest.categories ?? {});
+  const categories = Object.values(manifest.categories ?? {}).filter(ownRecord).map((category) => ({
+    ...category, features: Array.isArray(category.features) ? category.features.filter(ownRecord) : [],
+  }));
   const features = categories.flatMap((category) => category.features ?? []);
   const criticality = { critical: 0, hot: 0, standard: 0 };
   const verify_tiers = { '1': 0, '2': 0, '3': 0, '4': 0, '5': 0, '6': 0 };
@@ -201,7 +204,7 @@ export function validateManifestData(manifest, options = {}) {
   }
 
   const expectedSummary = computeSummary(manifest);
-  if (JSON.stringify(manifest.summary) !== JSON.stringify(expectedSummary)) {
+  if (!isDeepStrictEqual(manifest.summary, expectedSummary)) {
     errors.push(`stale summary totals: expected ${JSON.stringify(expectedSummary)}`);
   }
 

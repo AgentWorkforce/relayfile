@@ -56,6 +56,7 @@ async function main() {
       failOnError: true,
     })
     .run({ cwd: process.cwd() });
+  if (result.status !== 'completed') throw new Error(`Verification workflow ended with ${result.status}`);
   console.log(result.status);
 }
 

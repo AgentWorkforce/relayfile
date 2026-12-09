@@ -20,6 +20,7 @@ Go 1.22+, Node 22+, `bash`, and no live credentials. Supervisor install/uninstal
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start cli
 trap vf_cleanup EXIT
@@ -77,6 +78,7 @@ Tier 1 negatives require Go. Hosted preflight requires `RELAYFILE_LIVE=1`, a dis
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start workspace-auth
 trap vf_cleanup EXIT
@@ -88,8 +90,10 @@ export RELAYFILE_STATE_FILE="$VF_CASE_ROOT/state/state.json"
 
 ```bash
 "$VF_CASE_ROOT/relayfile" help >"$VF_CASE_ROOT/help.txt"
-go test ./cmd/relayfile-cli -run 'TestWorkspace(RequiresSubcommandMentionsJoin|UseSetsDefaultWorkspace|JoinStoresDelegatedRelayfileCredentials|DeleteRemovesCatalogEntry|ListIncludes|Current)' -count=1 | tee "$VF_CASE_ROOT/workspace-tests.log"
-go test ./internal/httpapi -run 'Test(AuthRequired|ScopeAndWorkspaceClaimsEnforced)' -count=1 | tee "$VF_CASE_ROOT/auth-tests.log"
+go test ./cmd/relayfile-cli -run 'TestWorkspace(RequiresSubcommandMentionsJoin|UseSetsDefaultWorkspace|JoinStoresDelegatedRelayfileCredentials|DeleteRemovesCatalogEntry|ListIncludes|Current)' -count=1 -v | tee "$VF_CASE_ROOT/workspace-tests.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/workspace-tests.log"
+go test ./internal/httpapi -run 'Test(AuthRequired|ScopeAndWorkspaceClaimsEnforced)' -count=1 -v | tee "$VF_CASE_ROOT/auth-tests.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/auth-tests.log"
 if [[ "${RELAYFILE_LIVE:-0}" == 1 ]]; then
   : "${RELAYFILE_CLOUD_API_URL:?}" "${RELAYFILE_CLOUD_TOKEN:?}"
   "$VF_CASE_ROOT/relayfile" workspace status "${RELAYFILE_WORKSPACE_ID:?}" >"$VF_CASE_ROOT/live-status.json"
@@ -137,6 +141,7 @@ Go, Node, a Unix-socket-capable host, and optionally `RELAYFILE_LIVE=1` with a d
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start integrations
 trap vf_cleanup EXIT
@@ -196,6 +201,7 @@ Go, Node 22, and a free loopback port. The conformance harness creates a local R
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start filesystem
 trap vf_cleanup EXIT
@@ -254,6 +260,7 @@ Go tests; hosted scope positives require two separately scoped disposable tokens
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start acl-forks
 trap vf_cleanup EXIT
@@ -262,7 +269,8 @@ trap vf_cleanup EXIT
 ### Commands
 
 ```bash
-go test ./internal/httpapi ./internal/relayfile -run 'Test.*(ACL|IfMatch|Fork|Revision|Conflict)' -count=1 | tee "$VF_CASE_ROOT/tests.log"
+go test ./internal/httpapi ./internal/relayfile -run 'Test.*(ACL|IfMatch|Fork|Revision|Conflict)' -count=1 -v | tee "$VF_CASE_ROOT/tests.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/tests.log"
 ```
 
 ### Positive assertions
@@ -303,6 +311,7 @@ Go and Node; no external receiver is required for local event feed and WebSocket
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start events
 trap vf_cleanup EXIT
@@ -311,7 +320,8 @@ trap vf_cleanup EXIT
 ### Commands
 
 ```bash
-go test ./internal/httpapi ./internal/relayfile -run 'Test.*(Event|WebSocket|Cursor)' -count=1 | tee "$VF_CASE_ROOT/go.log"
+go test ./internal/httpapi ./internal/relayfile -run 'Test.*(Event|WebSocket|Cursor)' -count=1 -v | tee "$VF_CASE_ROOT/go.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/go.log"
 npm run test --workspace=packages/sdk/typescript -- --run src/sync.test.ts | tee "$VF_CASE_ROOT/sdk.log"
 ```
 
@@ -353,6 +363,7 @@ Go. Live provider sequences require a disposable object and credentials for each
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start ingest-digests
 trap vf_cleanup EXIT
@@ -361,7 +372,8 @@ trap vf_cleanup EXIT
 ### Commands
 
 ```bash
-go test ./internal/relayfile ./internal/digest -run 'Test.*(Ingest|Digest|Envelope|Terminal|Delete)' -count=1 | tee "$VF_CASE_ROOT/tests.log"
+go test ./internal/relayfile ./internal/digest -run 'Test.*(Ingest|Digest|Envelope|Terminal|Delete)' -count=1 -v | tee "$VF_CASE_ROOT/tests.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/tests.log"
 ```
 
 ### Positive assertions
@@ -405,6 +417,7 @@ Go and Node. A provider receipt assertion needs an explicitly disposable externa
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start writeback
 trap vf_cleanup EXIT
@@ -413,7 +426,8 @@ trap vf_cleanup EXIT
 ### Commands
 
 ```bash
-go test ./internal/relayfile ./internal/httpapi -run 'Test.*(Writeback|Operation|Replay|DeadLetter|Draft|StaleRunning)' -count=1 | tee "$VF_CASE_ROOT/go.log"
+go test ./internal/relayfile ./internal/httpapi -run 'Test.*(Writeback|Operation|Replay|DeadLetter|Draft|StaleRunning)' -count=1 -v | tee "$VF_CASE_ROOT/go.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/go.log"
 npm run test --workspace=packages/sdk/typescript -- --run src/writeback-consumer.test.ts | tee "$VF_CASE_ROOT/sdk.log"
 ```
 
@@ -455,6 +469,7 @@ Go, Node, loopback ports, and filesystem watchers. No FUSE permission is needed.
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start mount
 trap vf_cleanup EXIT
@@ -509,10 +524,12 @@ Linux/macOS with FUSE and jq installed, explicit mount permission, `RELAYFILE_LI
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start fuse
 VF_FUSE_PID=''
 VF_REMOTE_REV=''
+VF_PUT_PENDING=0
 vf_fuse_cleanup() {
   local remote_status=0
   if [[ -n "${VF_REMOTE_REV:-}" ]]; then
@@ -530,10 +547,19 @@ vf_fuse_cleanup() {
     wait "$VF_FUSE_PID" || [[ $? == 143 ]] || return 1
     if mount | grep -F " on $VF_CASE_ROOT/mount " >/dev/null; then return 1; fi
   fi
-  (( remote_status == 0 )) || return 1
+  (( VF_PUT_PENDING == 0 && remote_status == 0 )) || return 1
   vf_cleanup
 }
-trap 'vf_fuse_cleanup || { echo "FAIL teardown retained $VF_CASE_ROOT" >&2; exit 1; }' EXIT
+vf_fuse_exit() {
+  local status=$?
+  if ! vf_fuse_cleanup; then
+    vf_result FAIL fuse-virtual-artifacts-and-invalidation "teardown failed; retained $VF_CASE_ROOT"
+    exit 1
+  fi
+  if (( status != 0 )); then vf_result FAIL fuse-virtual-artifacts-and-invalidation "assertion exited $status"; fi
+  exit "$status"
+}
+trap vf_fuse_exit EXIT
 mkdir -p "$VF_CASE_ROOT/mount"
 ```
 
@@ -543,6 +569,10 @@ mkdir -p "$VF_CASE_ROOT/mount"
 if [[ "${RELAYFILE_LIVE_FUSE:-0}" != 1 ]]; then vf_result SKIP fuse-virtual-artifacts-and-invalidation 'FUSE opt-in absent'; exit 0; fi
 go test ./internal/mountfuse -count=1 | tee "$VF_CASE_ROOT/unit.log"
 VF_MOUNT_BIN="${RELAYFILE_MOUNT_BIN:-relayfile-mount}"
+if ! command -v "$VF_MOUNT_BIN" >/dev/null || ! { [[ "$(uname -s)" == Linux && -r /dev/fuse && -w /dev/fuse ]] || [[ "$(uname -s)" == Darwin && -d /Library/Filesystems/macfuse.fs ]]; }; then
+  vf_result SKIP fuse-virtual-artifacts-and-invalidation 'mount binary or host FUSE support unavailable'
+  exit 0
+fi
 VF_FILE="$(basename "$VF_CASE_ROOT").txt"
 vf_remote() {
   curl --fail --silent --show-error --max-time 10 -H "X-Correlation-Id: $VF_FILE" -H "Authorization: Bearer ${RELAYFILE_TOKEN:?}" \
@@ -552,7 +582,10 @@ vf_put() {
   vf_remote -X PUT -H "If-Match: $1" -H 'Content-Type: application/json' --data "$2" |
     jq -er '.targetRevision | strings | select(length > 0)'
 }
+printf '%s\n' "$VF_FILE" >"$VF_CASE_ROOT/state/remote-file"
+VF_PUT_PENDING=1
 VF_REMOTE_REV="$(vf_put 0 '{"content":"before"}')"
+VF_PUT_PENDING=0
 "$VF_MOUNT_BIN" --mode fuse --remote-path / --websocket=true --fuse-content-ttl 5m --local-dir "$VF_CASE_ROOT/mount" --state-dir "$VF_CASE_ROOT/state" >"$VF_CASE_ROOT/fuse.log" 2>&1 &
 VF_FUSE_PID=$!
 printf '%s\n' "$VF_FUSE_PID" >"$VF_CASE_ROOT/state/fuse.pid"
@@ -582,9 +615,11 @@ grep -Fq 'mountfuse: ws connected' "$VF_CASE_ROOT/fuse.log"
 mounted_file="$VF_CASE_ROOT/mount/$VF_FILE"
 deadline="$(node -p 'String(process.hrtime.bigint() + 20_000_000_000n)')"
 node scripts/assert-mounted-bytes.mjs "$mounted_file" before "$deadline"
+VF_PUT_PENDING=1
 updated_rev="$(vf_put "$VF_REMOTE_REV" '{"content":"after!"}')"
 [[ "$updated_rev" != "$VF_REMOTE_REV" ]]
 VF_REMOTE_REV="$updated_rev"
+VF_PUT_PENDING=0
 node scripts/assert-mounted-bytes.mjs "$mounted_file" 'after!' "$deadline" retry
 ```
 
@@ -624,6 +659,7 @@ Node 22 and root dependencies installed with `npm ci`.
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start ts-sdk
 trap vf_cleanup EXIT
@@ -680,6 +716,7 @@ Python 3.11+, `uv`, and locked extras synchronized.
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start py-sdk
 trap vf_cleanup EXIT
@@ -732,6 +769,7 @@ Node 22, Go, and Unix sockets for local control-plane tests.
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start packages
 trap vf_cleanup EXIT
@@ -787,6 +825,7 @@ Node 22. Hosted/Relaycast forwarding needs disposable tokens and `RELAYFILE_LIVE
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start agents
 trap vf_cleanup EXIT
@@ -838,6 +877,7 @@ Go; PostgreSQL requires a disposable `RELAYFILE_TEST_POSTGRES_DSN`. Never point 
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start server
 trap vf_cleanup EXIT
@@ -849,7 +889,8 @@ export RELAYFILE_STATE_FILE="$VF_CASE_ROOT/state/state.json"
 
 ```bash
 go test ./cmd/relayfile ./internal/httpapi ./internal/relayfile -count=1 | tee "$VF_CASE_ROOT/local.log"
-if [[ -n "${RELAYFILE_TEST_POSTGRES_DSN:-}" ]]; then go test ./internal/relayfile -run Postgres -count=1 | tee "$VF_CASE_ROOT/postgres.log"; fi
+if [[ -n "${RELAYFILE_TEST_POSTGRES_DSN:-}" ]]; then go test ./internal/relayfile -run Postgres -count=1 -v | tee "$VF_CASE_ROOT/postgres.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/postgres.log"; fi
 ```
 
 ### Positive assertions
@@ -891,6 +932,7 @@ Local Go/Node for dashboard/admin tests; hosted change/webhook checks need `RELA
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start observability
 trap vf_cleanup EXIT
@@ -899,7 +941,8 @@ trap vf_cleanup EXIT
 ### Commands
 
 ```bash
-go test ./internal/httpapi -run 'Test.*(Dashboard|Admin|Ingress|Sync|Backend)' -count=1 | tee "$VF_CASE_ROOT/go.log"
+go test ./internal/httpapi -run 'Test.*(Dashboard|Admin|Ingress|Sync|Backend)' -count=1 -v | tee "$VF_CASE_ROOT/go.log"
+grep -q "^--- PASS: " "$VF_CASE_ROOT/go.log"
 ```
 
 ### Positive assertions
@@ -939,6 +982,7 @@ Node 22, Go, Python/uv, build toolchains, and a temp directory with enough space
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start packed
 trap vf_cleanup EXIT
@@ -994,6 +1038,7 @@ Node 22. Live Slack is optional and only enabled by explicit `SLACK_CHANNEL`; pr
 ### Isolated setup
 
 ```bash
+set -euo pipefail
 source scripts/feature-runbook-lib.sh
 vf_start automation
 trap vf_cleanup EXIT

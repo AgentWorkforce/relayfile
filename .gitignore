@@ -86,6 +86,11 @@ packages/agents/dist
 .agentworkforce/agents/*
 !.agentworkforce/agents/relayfile-feature-guardian/
 !.agentworkforce/agents/relayfile-feature-guardian/**
+!.agentworkforce/workforce/
+.agentworkforce/**/.env
+.agentworkforce/**/.env.*
+.agentworkforce/**/*.state.json
+.agentworkforce/**/*.state.json.tmp
 packages/**/.claude/
 
 # Backend-neutral conformance evidence is uploaded by CI, never committed.

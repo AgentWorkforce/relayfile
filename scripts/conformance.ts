@@ -888,8 +888,10 @@ ${B}${CYAN}╔══════════════════════
   try {
     await startServer();
     await runSuite();
+  } catch (error) {
+    failed.push(String(error));
   } finally {
-    await stopServer();
+    await stopServer().catch((error) => failed.push(`cleanup: ${error}`));
 
     console.log(`
 ${B}${CYAN}╔══════════════════════════════════════════════╗
@@ -918,6 +920,6 @@ ${B}${CYAN}╔══════════════════════
 
 main().catch(async (err) => {
   fail(err instanceof Error ? err.message : String(err));
-  await stopServer();
+  await stopServer().catch((error) => failed.push(`cleanup: ${error}`));
   process.exit(1);
 });

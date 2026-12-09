@@ -719,8 +719,8 @@ ${B}${CYAN}╔══════════════════════
     // Teardown
     // ------------------------------------------------------------------
     step('Teardown');
-    await stopAll();
-    await closeAuth();
+    await stopAll().catch((error) => failed.push(`process cleanup: ${error}`));
+    await closeAuth().catch((error) => failed.push(`auth cleanup: ${error}`));
     if (
       !existsSync(fixtureMarker) ||
       dirname(resolve(tmpBase)) !== resolve(tmpdir()) ||
@@ -766,6 +766,6 @@ ${B}${CYAN}╔══════════════════════
 main().catch(async (err) => {
   fail(err instanceof Error ? err.message : String(err));
   await stopAll().catch((cleanupError) => fail(cleanupError instanceof Error ? cleanupError.message : String(cleanupError)));
-  await closeAuth();
+  await closeAuth().catch((error) => fail(`auth cleanup: ${error}`));
   process.exit(1);
 });
