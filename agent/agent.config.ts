@@ -25,7 +25,13 @@ export default defineLayeredAgent({
   // Leads route implementation to remote capacity; EC2 workers stay disabled.
   secrets: [{ envVar: "NANGO_INTEGRATIONS_KEY_PARAM", param: "nango-production-key", exportAs: "NANGO_SECRET_KEY" }],
   // Sessions MCP for its A2A card (Khaliq, 2026-11-13); must match layered-agents infra/agents.ts.
-  relaySessions: { tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayfile` },
+  // dev runs on Agent Relay staging (Khaliq: all layered lanes on staging): the
+  // profile writes RELAY_SESSIONS_MCP_URL and RELAY_PROFILE=staging into the
+  // host env, so hot updates keep the endpoint instead of a hand edit on the host.
+  relaySessions: {
+    tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayfile`,
+    ...(stage === "dev" ? { profile: "staging" as const } : {}),
+  },
   // On Codex until the Anthropic credit is topped up (Khaliq, 2026-11-27:
   // "yes bring relayfile back up on codex"). Its own OpenAI key parameter.
   lead: { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: `/relaycast-agent-host/${stage}/openai-api-key-relayfile` },
