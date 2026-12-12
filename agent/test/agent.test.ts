@@ -103,3 +103,24 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (home / harness / 'skills/trigger-autocomplete-catalog/SKILL.md').read_bytes() == body
 `, installer]);
 });
+
+test("Relay profile: dev pins the staging sessions MCP and Core; prod keeps the kit defaults", () => {
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.57");
+  const configUrl = new URL("../agent.config.ts", import.meta.url).href;
+  const evaluate = `const { default: a } = await import(${JSON.stringify(configUrl)}); console.log(JSON.stringify({ relaySessions: a.input.relaySessions, envFile: a.envFile }));`;
+  for (const stage of ["dev", "prod"]) {
+    const rendered = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", evaluate], {
+      env: { ...process.env, LAYERED_AGENT_STAGE: stage }, encoding: "utf8",
+    })) as { relaySessions: { tokenParam: string; profile?: string; url?: string }; envFile: string };
+    assert.equal(rendered.relaySessions.tokenParam, `/relaycast-agent-host/${stage}/relay-sessions-token-relayfile`);
+    assert.equal(rendered.relaySessions.url, undefined, "the profile supplies the endpoint");
+    if (stage === "dev") {
+      assert.equal(rendered.relaySessions.profile, "staging");
+      assert.match(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=https:\/\/api\.public-staging\.agentrelay\.com\/cloud\/api\/v1\/mcp\/shared-sessions$/m);
+      assert.match(rendered.envFile, /^RELAY_PROFILE=staging$/m);
+    } else {
+      assert.equal(rendered.relaySessions.profile, undefined);
+      assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=/m);
+    }
+  }
+});
