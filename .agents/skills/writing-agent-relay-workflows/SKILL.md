@@ -1,6 +1,6 @@
 ---
 name: writing-agent-relay-workflows
-description: '"DEPRECATED - documents the superseded v1 `@relayflows/core` WorkflowBuilder engine (`workflow().pattern().agent().step().run()`, `failOnError`, `captureOutput`, `{{steps.X.output}}`, `.onError()`). Use `writing-relayflows` for the current v2 engine (`@relayflows/surface`/`@relayflows/sdk`, CLI `flows`) on all new work. Keep this open only to read or maintain an existing v1 workflow: conversation vs pipeline coordination, DAG steps, idle detection, Relayfile-backed human assistance, waitFor gates, review-depth review/fix loops, channels, chat-native recipes, and parallel waves."'
+description: Use when building multi-agent workflows with the relay broker-sdk - covers conversation-shape vs pipeline-shape coordination, repairable/reliable workflow gates, the WorkflowBuilder API, DAG step dependencies, agent definitions, step output chaining via {{steps.X.output}}, verification gates, evidence-based completion, owner decisions, dedicated channels, dynamic channel management (subscribe/unsubscribe/mute/unmute), swarm patterns, chat-native coordination recipes (Q/A, broadcast-ack, peer review, standup, hand-off), error handling, event listeners, step sizing rules, authoring best practices, and the lead+workers team pattern for complex steps
 ---
 
 ### Overview
@@ -11,18 +11,6 @@ The relay broker-sdk workflow system orchestrates multiple AI agents (Claude, Co
 
 **Pattern selection:** Do not default to `dag` blindly. If the job needs a different swarm/workflow type, consult the `choosing-swarm-patterns` skill when available and select the pattern that best matches the coordination problem.
 
-**Package:** import from **`@relayflows/core`**. `@agent-relay/sdk/workflows` was **removed** and `@relayflows/core` replaces it (see `cloud/scripts/smoke-sandbox-image.mjs`, which asserts `@relayflows/core` is present in the sandbox image). `@agent-relay/sdk` exports `.`, `./messaging`, `./delivery`, `./actions`, `./session`, and `./capabilities` — there is no `./workflows` subpath, so the old specifier cannot resolve. If you find a workflow importing it, or a hand-written ambient `declare module '@agent-relay/sdk/workflows'` stub standing in for the missing types, both are stale: repoint them at `@relayflows/core` and delete the stub. The same package works locally and inside the cloud workflow runner, so `ctx.workflow.run(...)`-dispatched workflows use it too.
-
-**Runners — verified 2026-08-31 against `agent-relay` 11.8.7 / `@relayflows/cli` 1.1.0:**
-
-| Goal | Command | Note |
-|---|---|---|
-| Run locally | `relayflows run <file>` | From `@relayflows/cli`. There is **no `agent-relay run`** subcommand. |
-| Validate without running | `relayflows run --dry-run <file>` | `--dry-run` exists only here |
-| Run in cloud | `agent-relay cloud run <file> --file-type ts` | Has **no** `--dry-run` |
-
-`createGitHubStep` is in **`@relayflows/core/integrations/github`**, not `@agent-relay/sdk`. Worked, executed examples live in [`examples/`](examples/), which records exactly what was proven end-to-end and how to reproduce it.
-
 ### When to Use
 
 - Building multi-agent workflows with step dependencies
@@ -31,24 +19,6 @@ The relay broker-sdk workflow system orchestrates multiple AI agents (Claude, Co
 - Needing verification gates, retries, or step output chaining
 - Designing product-contract workflows where failing checks should route to agents for repair instead of stopping the run
 - Dynamic channel management: agents joining/leaving/muting channels mid-workflow
-- Adding human-in-the-loop Slack questions that block the workflow and inject the answer back into the active agent
-- Subscribing workflows or agents to Relayfile integration events such as GitHub PR reviews, status checks, Linear issue events, or Slack replies
-- Building event-started or event-gated workflows that use SDK surfaces instead of local provider CLIs
-
-### Non-Negotiable Workflow Checklist
-
-Every generated workflow should satisfy this checklist before it is considered complete:
-
-1. Start with a deterministic, resumable preflight for repository state, credentials, and declared write scope.
-2. Pick the coordination shape deliberately: Conversation for non-trivial coordination, Pipeline only for linear one-shot handoffs.
-3. Use repairable validation gates: capture red output with `failOnError: false`, hand it to a repair owner, then rerun the same check.
-4. Run fresh-eyes review at the depth warranted by the spec: deep-tier workflows use Claude review/fix/final review/final fix followed by Codex review/fix/final review/final fix; lighter generated workflows may scale down only when deterministic gates, hard validation, and at least one independent Claude review/fix pass remain on the critical path.
-5. Require review fixers to add or update appropriate tests, fixtures, assertions, or deterministic proofs for testable findings.
-6. Run final deterministic acceptance after the selected review-depth path and before commit, PR creation, or handoff.
-7. If a real blocker remains, write `BLOCKED_NO_COMMIT` with exact evidence and skip commit/PR creation instead of crashing the workflow.
-8. If the workflow owns shipping, model branch, commit, push, PR creation, and PR URL verification as explicit deterministic steps.
-9. For Slack questions, declare `swarm.humanAssistance.slack.channel` and instruct agents to print exactly one `HUMAN_QUESTION: <question>` line when blocked.
-10. For integration-backed behavior, declare `integrations.relayfile: {}` and use SDK integration steps, subscriptions, or `waitFor` gates; do not require `workspaceId`, tokens, Slack bot tokens, or local provider CLIs in the workflow.
 
 ### Default Principle: Workflows Repair Before They Fail
 
@@ -57,107 +27,6 @@ Every generated workflow should satisfy this checklist before it is considered c
 - Add a repair step immediately after each red-prone gate. The repair agent reads `{{steps.<gate>.output}}`, fixes source/tests/config, reruns the same command locally, and exits only after the gate is green or the blocker is external.
 - Keep final acceptance deterministic, but still put an agent repair step before commit/PR creation. If the repair budget is exhausted or a true external blocker remains, write a blocked artifact and skip commit/PR creation; do not let the workflow end as `FAILED`.
 - Use `.reliable()` or `.repairable()` on SDK versions that support it, especially for product-contract workflows. As of AgentWorkforce/relay#827, retry-mode workflows with agents are repair-aware by default, repair agents run before retrying malformed/failed agent steps, and the SDK covers DAG, pipeline, fan-out, worktree-backed, deterministic-only, and agent-plus-gate shapes.
-- This rule applies when the gate has a real, agent-fixable failure surface. A deterministic gate that sits downstream of deterministic work (e.g. a transcript line-count check after a series of deterministic grader steps) is correct by construction — there is no failure mode for a repair agent to address. Wiring a repair step there just spawns a fresh agent for a guaranteed no-op, paying the spawn cost (and often a follow-on idle-timeout wait) for nothing. Keep the hard gate, skip the repair. Reserve repair branches for gates where a real agent action could plausibly turn red into green.
-
-### Human Assistance and Relayfile Events
-
-#### Slack Human Assistance
-
-```yaml
-version: '1.0'
-name: blocked-agent-question
-swarm:
-  pattern: dag
-  humanAssistance:
-    slack:
-      channel: proj-cloud
-      timeoutMs: 3600000
-integrations:
-  relayfile: {}
-agents:
-  - name: implementer
-    cli: codex
-    role: Implementer that can ask the human one concise question when blocked
-workflows:
-  - name: default
-    steps:
-      - name: implement
-        agent: implementer
-        task: |
-          Implement the requested change.
-          If you are blocked by missing product intent or an unsafe decision, print exactly:
-          HUMAN_QUESTION: <your concise question>
-          Then wait for the injected HUMAN_ANSWER before continuing.
-```
-
-#### Relayfile Integration Subscriptions
-
-```yaml
-version: '1.0'
-name: pr-feedback-babysitter
-swarm:
-  pattern: dag
-  humanAssistance:
-    slack:
-      channel: proj-cloud
-integrations:
-  relayfile: {}
-  subscriptions:
-    - name: pr-feedback
-      provider: github
-      path: /github/repos/acme/web/pulls/42/**
-      events: [created, updated]
-      agents: [pr-babysitter]
-agents:
-  - name: pr-babysitter
-    cli: codex
-    role: PR babysitter that fixes review comments until the PR is ready
-    subscriptions:
-      - name: review-events
-        provider: github
-        paths:
-          - /github/repos/acme/web/pulls/42/reviews/**
-          - /github/repos/acme/web/pulls/42/status/**
-        events: [created, updated]
-workflows:
-  - name: default
-    steps:
-      - name: wait-for-first-review
-        type: waitFor
-        waitFor:
-          provider: github
-          path: /github/repos/acme/web/pulls/42/reviews/**
-          event: created
-          timeoutMs: 3600000
-      - name: address-feedback
-        agent: pr-babysitter
-        dependsOn: [wait-for-first-review]
-        task: |
-          Review the first event payload:
-          {{steps.wait-for-first-review.output}}
-
-          Stay subscribed to INTEGRATION_EVENT updates for this PR.
-          Address review comments and failing status checks until no open feedback remains.
-          If you need a decision, print exactly one HUMAN_QUESTION line and wait for HUMAN_ANSWER.
-```
-
-
-### Review-Depth Fresh-Eyes Loops
-
-#### Review depth changes only the number of LLM fresh-eyes passes. It never removes deterministic proof, repairable validation, final hard validation, scoped diff evidence, blocked-state handling, or final signoff.
-
-```text
-verdict: FINDINGS | NO_ISSUES_FOUND | BLOCKED
-finding_id: short stable id
-severity: blocker | high | medium | low
-file: path/to/file
-issue: what is wrong
-fix_required: concrete change needed
-test_required: test, fixture, assertion, or proof command needed
-status: open | fixed | wontfix | blocked
-evidence: commands run, file paths, or blocker details
-```
-
 
 ### Choose Your Coordination Style — Conversation vs Pipeline
 
@@ -166,8 +35,7 @@ Before writing the workflow, decide *how the agents will coordinate*. The relay 
 | Shape | What it is | Use when |
 |---|---|---|
 | **Conversation** (chat-native) | Interactive agents share a channel; messages, `@-mentions`, and ambient awareness drive coordination. Lead and workers spawn in parallel and self-organize. The relay is the coordination layer, not just transport. | Multi-file work, peer review loops, cross-agent feedback, dynamic re-planning, multi-PR coordination, anything with a human-in-the-loop escape, swarms where workers pick up each other's output. |
-| **Per-turn interactive spawn** (bounded interactive) | Interactive PTY agents (no `preset`), but each step is bounded to *one* turn that exits as soon as its file/message is produced. Agents still join the channel — they just don't live across turns. | Turn-taking flows where each turn is short, well-defined, finishes **inside the idle window**, and reads its inputs from a deterministic source (file on disk, prior grade step). Cuts the long-running wait-for-event race; a silent turn that itself exceeds ~30s still needs `idleThresholdSecs`. |
-| **Pipeline** (one-shot DAG) | Each step runs as a one-shot subprocess (`claude -p`, `codex exec`); steps hand off via `{{steps.X.output}}` text injection. No agents are alive at the same time; no chat happens. | Linear, well-specified transformations; deterministic data passing; no live agent-to-agent coordination during implementation. The selected review-depth path and deterministic final gates still apply. |
+| **Pipeline** (one-shot DAG) | Each step runs as a one-shot subprocess (`claude -p`, `codex exec`); steps hand off via `{{steps.X.output}}` text injection. No agents are alive at the same time; no chat happens. | Linear, well-specified transformations; deterministic data passing; no review loop expected; the work could be expressed as a `bash \| bash \| bash` pipe. |
 
 **Default to Conversation for any non-trivial work.** Pipeline DAGs are simpler to reason about but they do not exercise the relay primitive — they are a Unix pipe with extra steps. If you would happily write the same task as a single shell pipeline, pipeline-shape is fine. Otherwise, you almost certainly want a Conversation shape.
 
@@ -180,123 +48,35 @@ The two shapes can mix within one workflow: pipeline-style deterministic preflig
 #### > Use this when steps are linear, well-specified, and need no agent-to-agent feedback. For anything with iteration, review, or coordination, jump to **Quick Reference (Conversation shape)** below.
 
 ```typescript
-import { workflow } from '@relayflows/core';
+import { workflow } from '@agent-relay/sdk/workflows';
 
-async function runWorkflow() {
-  const result = await workflow('my-workflow')
-    .description('What this workflow does')
-    .pattern('dag') // or 'pipeline', 'fan-out', etc.
-    .channel('wf-my-workflow') // dedicated channel (auto-generated if omitted)
-    .maxConcurrency(3)
-    .timeout(3_600_000) // global timeout (ms)
-    .repairable()
+const result = await workflow('my-workflow')
+  .description('What this workflow does')
+  .pattern('dag') // or 'pipeline', 'fan-out', etc.
+  .channel('wf-my-workflow') // dedicated channel (auto-generated if omitted)
+  .maxConcurrency(3)
+  .timeout(3_600_000) // global timeout (ms)
 
-    .agent('lead', { cli: 'claude', role: 'Architect', retries: 2 })
-    .agent('worker', { cli: 'codex', role: 'Implementer', retries: 2 })
-    .agent('claude-reviewer', { cli: 'claude', role: 'First-pass fresh-eyes reviewer', retries: 1, preset: 'reviewer' })
-    .agent('claude-fixer', { cli: 'claude', role: 'First-pass review-finding fixer', retries: 2 })
-    .agent('codex-reviewer', { cli: 'codex', role: 'Second-pass fresh-eyes reviewer', retries: 1, preset: 'reviewer' })
-    .agent('codex-fixer', { cli: 'codex', role: 'Review-finding fixer', retries: 2 })
+  .agent('lead', { cli: 'claude', role: 'Architect', retries: 2 })
+  .agent('worker', { cli: 'codex', role: 'Implementer', retries: 2 })
 
-    .step('preflight', {
-      type: 'deterministic',
-      command: 'git rev-parse --show-toplevel >/dev/null && echo PREFLIGHT_OK',
-      captureOutput: true,
-      failOnError: true,
-    })
-    .step('plan', {
-      agent: 'lead',
-      dependsOn: ['preflight'],
-      task: `Analyze the codebase and produce a plan.`,
-      retries: 2,
-      verification: { type: 'output_contains', value: 'PLAN_COMPLETE' },
-    })
-    .step('implement', {
-      agent: 'worker',
-      task: `Implement based on this plan:\n{{steps.plan.output}}`,
-      dependsOn: ['plan'],
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('claude-review', {
-      agent: 'claude-reviewer',
-      dependsOn: ['implement'],
-      task: `Fresh-eyes review the completed workflow output. Read the actual files, diff, repo rules, and available evidence.
-Write findings to .workflow-artifacts/my-workflow/claude-review.md.
-If there are no actionable issues, write NO_ISSUES_FOUND.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('claude-fix', {
-      agent: 'claude-fixer',
-      dependsOn: ['claude-review'],
-      task: `Read .workflow-artifacts/my-workflow/claude-review.md.
-Fix every valid issue, add or update appropriate tests/proofs for the fix, rerun relevant checks, and update .workflow-artifacts/my-workflow/claude-fix.md.
-If the review says NO_ISSUES_FOUND, record that no fix was needed.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('claude-review-final', {
-      agent: 'claude-reviewer',
-      dependsOn: ['claude-fix'],
-      task: `Fresh-eyes review the post-fix state from scratch. Do not rely on the prior review or fix summary.
-Write .workflow-artifacts/my-workflow/claude-review-final.md with either actionable findings or NO_ISSUES_FOUND.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('claude-fix-final', {
-      agent: 'claude-fixer',
-      dependsOn: ['claude-review-final'],
-      task: `If .workflow-artifacts/my-workflow/claude-review-final.md contains findings, fix them, add or update appropriate tests/proofs, and rerun relevant checks.
-If no fix is possible, write .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md with exact evidence.
-If it says NO_ISSUES_FOUND, record Claude review signoff.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('codex-review', {
-      agent: 'codex-reviewer',
-      dependsOn: ['claude-fix-final'],
-      task: `Second-pass fresh-eyes review of the post-Claude-fix state. Read the actual files, diff, repo rules, and available evidence.
-Write findings to .workflow-artifacts/my-workflow/codex-review.md.
-If there are no actionable issues, write NO_ISSUES_FOUND.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('codex-fix', {
-      agent: 'codex-fixer',
-      dependsOn: ['codex-review'],
-      task: `Read .workflow-artifacts/my-workflow/codex-review.md.
-Fix every valid issue, add or update appropriate tests/proofs for the fix, rerun relevant checks, and update .workflow-artifacts/my-workflow/codex-fix.md.
-If the review says NO_ISSUES_FOUND, record that no fix was needed.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('codex-review-final', {
-      agent: 'codex-reviewer',
-      dependsOn: ['codex-fix'],
-      task: `Fresh-eyes review the post-Codex-fix state from scratch. Do not rely on the prior review or fix summary.
-Write .workflow-artifacts/my-workflow/codex-review-final.md with either actionable findings or NO_ISSUES_FOUND.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('codex-fix-final', {
-      agent: 'codex-fixer',
-      dependsOn: ['codex-review-final'],
-      task: `If .workflow-artifacts/my-workflow/codex-review-final.md contains findings, fix them, add or update appropriate tests/proofs, and rerun relevant checks.
-If no fix is possible, write .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md with exact evidence.
-If it says NO_ISSUES_FOUND, record final review signoff.`,
-      verification: { type: 'exit_code', value: '0' },
-    })
-    .step('acceptance-after-review', {
-      type: 'deterministic',
-      dependsOn: ['codex-fix-final'],
-      command: 'test ! -f .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md && echo ACCEPTANCE_OK',
-      captureOutput: true,
-      failOnError: true,
-    })
+  .step('plan', {
+    agent: 'lead',
+    task: `Analyze the codebase and produce a plan.`,
+    retries: 2,
+    verification: { type: 'output_contains', value: 'PLAN_COMPLETE' },
+  })
+  .step('implement', {
+    agent: 'worker',
+    task: `Implement based on this plan:\n{{steps.plan.output}}`,
+    dependsOn: ['plan'],
+    verification: { type: 'exit_code' },
+  })
 
-    .onError('retry', { maxRetries: 2, retryDelayMs: 10_000 })
-    .run({ cwd: process.cwd() });
+  .onError('retry', { maxRetries: 2, retryDelayMs: 10_000 })
+  .run({ cwd: process.cwd() });
 
   console.log('Result:', result.status);
-}
-
-runWorkflow().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
 ```
 
 
@@ -305,11 +85,10 @@ runWorkflow().catch((error) => {
 #### > Use this for any non-trivial work — peer review, multi-file edits, cross-agent feedback, dynamic re-planning. Lead and workers spawn **in parallel** on a shared channel and self-organize via messages. The relay primitive does the coordinating; verification gates downstream of the lead close the workflow.
 
 ```typescript
-import { workflow } from '@relayflows/core';
+import { workflow } from '@agent-relay/sdk/workflows';
 import { ClaudeModels, CodexModels } from '@agent-relay/config';
 
-async function runWorkflow() {
-  const result = await workflow('my-workflow')
+const result = await workflow('my-workflow')
   .description('Multi-file change with peer review')
   .pattern('dag')
   .channel('wf-my-feature')          // dedicated channel — agents share it
@@ -336,43 +115,10 @@ async function runWorkflow() {
     role: 'Implementer. Listens on channel for assignments and feedback.',
     retries: 2,
   })
-  .agent('claude-reviewer', {
-    cli: 'claude',
-    model: ClaudeModels.OPUS,
-    preset: 'reviewer',
-    role: 'First-pass fresh-eyes reviewer. Reads the final diff and artifacts from scratch.',
-    retries: 1,
-  })
-  .agent('claude-fixer', {
-    cli: 'claude',
-    model: ClaudeModels.SONNET,
-    role: 'First-pass review-finding fixer. Repairs valid findings, adds tests/proofs, and reruns checks.',
-    retries: 2,
-  })
-  .agent('codex-reviewer', {
-    cli: 'codex',
-    model: CodexModels.GPT_5_4,
-    preset: 'reviewer',
-    role: 'Second-pass fresh-eyes reviewer. Reviews the post-Claude-fix state from scratch.',
-    retries: 1,
-  })
-  .agent('codex-fixer', {
-    cli: 'codex',
-    model: CodexModels.GPT_5_4,
-    role: 'Review-finding fixer. Repairs valid findings, adds tests/proofs, and reruns checks.',
-    retries: 2,
-  })
 
   // Deterministic context — pre-reads files once, posts to the channel for everyone
-  .step('preflight', {
-    type: 'deterministic',
-    command: 'git rev-parse --show-toplevel >/dev/null && echo PREFLIGHT_OK',
-    captureOutput: true,
-    failOnError: true,
-  })
   .step('context', {
     type: 'deterministic',
-    dependsOn: ['preflight'],
     command: 'git ls-files src/',
     captureOutput: true,
   })
@@ -414,126 +160,18 @@ Implement your assigned file. Post a completion message. Address feedback.`,
     task: `If verification passed, summarize evidence.
 If it failed, use this output to assign and fix issues, then rerun the command until green:
 {{steps.verify.output}}`,
-    verification: { type: 'exit_code', value: '0' },
+    verification: { type: 'exit_code' },
   })
   .step('verify-final', {
     type: 'deterministic',
     dependsOn: ['repair-verify'],
     command: 'npm run typecheck && npm test 2>&1',
     captureOutput: true,
-    failOnError: false,
-  })
-  .step('claude-review', {
-    agent: 'claude-reviewer',
-    dependsOn: ['verify-final'],
-    task: `First-pass fresh-eyes review of the post-implementation state.
-Read the actual changed files, git diff, repo instructions, task spec, and verification output:
-{{steps.verify-final.output}}
-
-Write .workflow-artifacts/my-feature/claude-review.md with:
-- actionable findings, each with file paths and required fix
-- or NO_ISSUES_FOUND if there are no remaining issues`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('claude-fix', {
-    agent: 'claude-fixer',
-    dependsOn: ['claude-review'],
-    task: `Read .workflow-artifacts/my-feature/claude-review.md.
-If there are findings, fix every valid one and add or update appropriate tests/proofs. After each fix, rerun the relevant check and review the changed files again.
-Keep iterating locally until this round has no remaining valid issues.
-Write .workflow-artifacts/my-feature/claude-fix.md with fixes and commands run.
-If the review says NO_ISSUES_FOUND, write that no fix was needed.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('claude-review-final', {
-    agent: 'claude-reviewer',
-    dependsOn: ['claude-fix'],
-    task: `Perform a fresh post-fix review from scratch. Do not rely on previous review text or the fixer's summary.
-Read files, diff, repo rules, task spec, and evidence. Write .workflow-artifacts/my-feature/claude-review-final.md.
-Use NO_ISSUES_FOUND only if there are no actionable issues left.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('claude-fix-final', {
-    agent: 'claude-fixer',
-    dependsOn: ['claude-review-final'],
-    task: `If the final Claude review found issues, fix them, add or update appropriate tests/proofs, and rerun the relevant checks until green.
-If no fix is possible, write .workflow-artifacts/my-feature/BLOCKED_NO_COMMIT.md with exact evidence and do not commit.
-If the final review says NO_ISSUES_FOUND, record signoff in .workflow-artifacts/my-feature/claude-signoff.md.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('verify-after-claude-review', {
-    type: 'deterministic',
-    dependsOn: ['claude-fix-final'],
-    command: 'test ! -f .workflow-artifacts/my-feature/BLOCKED_NO_COMMIT.md && npm run typecheck && npm test 2>&1',
-    captureOutput: true,
-    failOnError: false,
-  })
-  .step('codex-review', {
-    agent: 'codex-reviewer',
-    dependsOn: ['verify-after-claude-review'],
-    task: `Second-pass fresh-eyes review of the post-Claude-fix state.
-Read the actual changed files, git diff, repo instructions, task spec, and verification output:
-{{steps.verify-after-claude-review.output}}
-
-Write .workflow-artifacts/my-feature/codex-review.md with:
-- actionable findings, each with file paths and required fix
-- or NO_ISSUES_FOUND if there are no remaining issues`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('codex-fix', {
-    agent: 'codex-fixer',
-    dependsOn: ['codex-review'],
-    task: `Read .workflow-artifacts/my-feature/codex-review.md.
-If there are findings, fix every valid one and add or update appropriate tests/proofs. After each fix, rerun the relevant check and review the changed files again.
-Keep iterating locally until this round has no remaining valid issues.
-Write .workflow-artifacts/my-feature/codex-fix.md with fixes and commands run.
-If the review says NO_ISSUES_FOUND, write that no fix was needed.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('codex-review-final', {
-    agent: 'codex-reviewer',
-    dependsOn: ['codex-fix'],
-    task: `Perform a fresh post-Codex-fix review from scratch. Do not rely on previous review text or the fixer's summary.
-Read files, diff, repo rules, task spec, and evidence. Write .workflow-artifacts/my-feature/codex-review-final.md.
-Use NO_ISSUES_FOUND only if there are no actionable issues left.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('codex-fix-final', {
-    agent: 'codex-fixer',
-    dependsOn: ['codex-review-final'],
-    task: `If the final Codex review found issues, fix them, add or update appropriate tests/proofs, and rerun the relevant checks until green.
-If no fix is possible, write .workflow-artifacts/my-feature/BLOCKED_NO_COMMIT.md with exact evidence and do not commit.
-If the final review says NO_ISSUES_FOUND, record signoff in .workflow-artifacts/my-feature/codex-signoff.md.`,
-    verification: { type: 'exit_code', value: '0' },
-  })
-  .step('verify-after-review', {
-    type: 'deterministic',
-    dependsOn: ['codex-fix-final'],
-    command: 'test ! -f .workflow-artifacts/my-feature/BLOCKED_NO_COMMIT.md && npm run typecheck && npm test 2>&1',
-    captureOutput: true,
     failOnError: true,
   })
 
   .onError('retry', { maxRetries: 2, retryDelayMs: 10_000 })
   .run({ cwd: process.cwd() });
-
-  console.log('Result:', result.status);
-}
-
-runWorkflow().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
-```
-
-
-### Default For Serious Implementation: Shadowed Squad Review Loop
-
-#### When a workflow is expected to produce production-quality code, generated workflows, runtime behavior, or shared execution contracts, use a structured squad-review-loop unless the task is clearly small enough for the lighter shape.
-
-```typescript
-const report = await builder.run({ dryRun: true });
-if (!report.valid) { console.error(report.errors); process.exit(1); }
 ```
 
 
@@ -543,24 +181,24 @@ if (!report.valid) { console.error(report.errors); process.exit(1); }
 
 ```bash
 # BAD — sequential (14 hours for 27 workflows at ~30 min each)
-relayflows run workflows/34-sst-wiring.ts
-relayflows run workflows/35-env-config.ts
-relayflows run workflows/36-loading-states.ts
+agent-relay run workflows/34-sst-wiring.ts
+agent-relay run workflows/35-env-config.ts
+agent-relay run workflows/36-loading-states.ts
 # ... one at a time
 
 # GOOD — parallel waves (3-4 hours for 27 workflows)
 # Wave 1: independent infra (parallel)
-relayflows run workflows/34-sst-wiring.ts &
-relayflows run workflows/35-env-config.ts &
-relayflows run workflows/36-loading-states.ts &
-relayflows run workflows/37-responsive.ts &
+agent-relay run workflows/34-sst-wiring.ts &
+agent-relay run workflows/35-env-config.ts &
+agent-relay run workflows/36-loading-states.ts &
+agent-relay run workflows/37-responsive.ts &
 wait
 git add -A && git commit -m "Wave 1"
 
 # Wave 2: testing (parallel — independent test suites)
-relayflows run workflows/40-unit-tests.ts &
-relayflows run workflows/41-integration-tests.ts &
-relayflows run workflows/42-e2e-tests.ts &
+agent-relay run workflows/40-unit-tests.ts &
+agent-relay run workflows/41-integration-tests.ts &
+agent-relay run workflows/42-e2e-tests.ts &
 wait
 git add -A && git commit -m "Wave 2"
 ```
@@ -699,7 +337,7 @@ export function applyCloudRepoSetup<T>(wf: T, opts: CloudRepoSetupOptions): T {
 - **Record residual risks**
 - Call out what was not covered
 - **Ship the result as a PR**
-- Open the pull request from the workflow itself with `createGitHubStep` from `@relayflows/core/integrations/github` — **never** `gh pr create`, never `id:` inside the config, never `action: 'createPullRequest'`, never separate `owner`/`repo` fields
+- Open the pull request from the workflow itself with `createGitHubStep`
 - See [Shipping the Result — Open a PR via `createGitHubStep`](#shipping-the-result--open-a-pr-via-creategithubstep) below
 - A workflow that fixes a bug and stops short of the PR has only done half the loop
 - disposable sandbox / cloud workspace
@@ -714,77 +352,56 @@ export function applyCloudRepoSetup<T>(wf: T, opts: CloudRepoSetupOptions): T {
 
 #### The minimal "open a PR" recipe
 
+For `AgentWorkforce/relay`, put the user-facing impact in the PR title. The
+Changelog workflow records the merge and regenerates `CHANGELOG.md`.
+Use the example below to commit a file that belongs to the PR itself, such as documentation.
+
 ```typescript
-import { workflow, WorkflowRunner } from '@relayflows/core';
+import { workflow } from '@agent-relay/sdk/workflows';
+import { createGitHubStep } from '@agent-relay/sdk';
 
 const REPO = 'AgentWorkforce/cloud';
 const BRANCH = `agent-relay/run-${Date.now()}`;
 
-async function runWorkflow() {
-  const config = workflow('feature-x')
-    .agent('worker', { cli: 'claude', preset: 'worker', cwd: WORKDIR })
-    // ... your real implementation, repair, review loops, and final acceptance ...
-    .step('implement', {
-      agent: 'worker',
-      task: `Make the change, then: git checkout -b ${BRANCH} && git add -A && git commit -m "..." && git push -u origin ${BRANCH}`,
-      verification: {
-        type: 'custom',
-        value: `git ls-remote --exit-code --heads origin ${BRANCH}`,
-        description: 'branch was actually pushed',
-      },
-    })
-    // The load-bearing step. `gh pr create` prints the PR URL on stdout, which
-    // is exactly what the pr_url gate needs.
-    .step('open-pr', {
-      type: 'deterministic',
-      dependsOn: ['implement'],
-      cwd: WORKDIR,
-      command: `gh pr create --repo ${REPO} --head ${BRANCH} --base main --title "feat: ship feature X" --body-file pr-body.md`,
-      verification: { type: 'pr_url', value: REPO },
-    })
-    .toConfig();
+await workflow('feature-x')
+  // ... your real steps that produce code changes ...
 
-  // Verification runs in the RUNNER's cwd, not the step's or agent's.
-  const row = await new WorkflowRunner({ cwd: WORKDIR }).execute(config);
-  if (row.status !== 'completed') process.exitCode = 1;
-}
-```
+  // Branch off main on the remote.
+  .step('create-branch', createGitHubStep({
+    action: 'createBranch',
+    repo: REPO,
+    params: { branch: BRANCH, source: 'main' },
+  }))
 
-#### The `createGitHubStep` variant
+  // Commit the change to the branch via Contents API.
+  .step('commit-change', createGitHubStep({
+    dependsOn: ['create-branch'],
+    action: 'createFile',
+    repo: REPO,
+    params: {
+      path: 'docs/feature-x.md',
+      branch: BRANCH,
+      content: '<file body here>',
+      message: 'docs: describe feature X',
+    },
+  }))
 
-```typescript
-import { workflow, WorkflowRunner } from '@relayflows/core';
-import { createGitHubStep, GitHubStepExecutor } from '@relayflows/core/integrations/github';
+  // Open the PR. This is the load-bearing step.
+  .step('open-pr', createGitHubStep({
+    dependsOn: ['commit-change'],
+    action: 'createPR',
+    repo: REPO,
+    params: {
+      title: 'feat: ship feature X',
+      head: BRANCH,
+      base: 'main',
+      body: '## Summary\n\n- ...\n\n## Test plan\n\n- [x] ...',
+      draft: false,
+    },
+    output: { mode: 'data', format: 'json', path: 'html_url' },
+  }))
 
-const config = workflow('open-pr').agent('unused', { cli: 'claude' })
-  .step('report', { type: 'deterministic', dependsOn: ['open-pr'], command: `echo "https://github.com/${REPO}/pull/{{steps.open-pr.output}}"`, verification: { type: 'pr_url', value: REPO } })
-  .toConfig();
-
-config.workflows[0].steps.unshift(createGitHubStep({
-  name: 'open-pr',
-  action: 'createPR',
-  repo: REPO,
-  params: { title: 'feat: ship feature X', head: BRANCH, base: 'main', body: '## Summary\n\n- ...' },
-  // The mapped PullRequest has NO url field — `number` is the identifier.
-  output: { mode: 'data', format: 'json', path: 'number' },
-}));
-
-await new WorkflowRunner({
-  cwd: WORKDIR,
-  executor: new GitHubStepExecutor({ runtime: 'local' }),
-}).execute(config);
-```
-
-#### Integration steps do not go through the builder
-
-```
-Error: Agent steps must have both agent and task
-```
-
-#### Integration steps need an executor
-
-```
-Integration steps require a cloud executor. Step "find-issue" cannot run locally.
+  .run({ cwd: process.cwd() });
 ```
 
 
@@ -793,11 +410,9 @@ Integration steps require a cloud executor. Step "find-issue" cannot run locally
 #### Verification Gates
 
 ```typescript
-verification: { type: 'exit_code', value: '0' }             // preferred for code-editing steps
+verification: { type: 'exit_code' }                        // preferred for code-editing steps
 verification: { type: 'output_contains', value: 'DONE' }   // optional accelerator
 verification: { type: 'file_exists', value: 'src/out.ts' } // deterministic file check
-verification: { type: 'custom', value: 'npm test' }        // shell command, or regex:<pattern>
-verification: { type: 'pr_url', value: 'owner/repo' }      // step must leave behind a PR
 ```
 
 #### DAG Dependencies
@@ -890,7 +505,7 @@ import { ClaudeModels, CodexModels, GeminiModels } from '@agent-relay/config';
   task: `If verify-files failed, create or fix the missing file and rerun the check.
 Output:
 {{steps.verify-files.output}}`,
-  verification: { type: 'exit_code', value: '0' },
+  verification: { type: 'exit_code' },
 })
 .step('verify-files-final', {
   type: 'deterministic',
@@ -903,124 +518,6 @@ Output:
 
 
 ### Common Patterns
-
-#### Deep-Tier Claude-Then-Codex Review/Fix Loops
-
-```typescript
-.agent('claude-reviewer', {
-  cli: 'claude',
-  preset: 'reviewer',
-  role: 'First-pass fresh-eyes reviewer. Reads actual files, diffs, rules, and evidence from scratch.',
-  retries: 1,
-})
-.agent('claude-fixer', {
-  cli: 'claude',
-  role: 'Fixer for valid Claude review findings. Adds or updates tests/proofs for each fix.',
-  retries: 2,
-})
-.agent('codex-reviewer', {
-  cli: 'codex',
-  preset: 'reviewer',
-  role: 'Second-pass fresh-eyes reviewer. Reviews the post-Claude-fix state from scratch.',
-  retries: 1,
-})
-.agent('codex-fixer', {
-  cli: 'codex',
-  role: 'Fixer for valid Codex review findings. Adds or updates tests/proofs for each fix.',
-  retries: 2,
-})
-
-.step('claude-review', {
-  agent: 'claude-reviewer',
-  dependsOn: ['verify-final'],
-  task: `First-pass fresh-eyes review.
-Read the task spec, AGENTS.md / CLAUDE.md, changed files, final diff, artifacts, and verification evidence:
-{{steps.verify-final.output}}
-
-Write .workflow-artifacts/<workflow>/claude-review.md.
-Use actionable findings with file paths, severity, and required fixes.
-If there are no issues, write NO_ISSUES_FOUND.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('claude-fix', {
-  agent: 'claude-fixer',
-  dependsOn: ['claude-review'],
-  task: `Read .workflow-artifacts/<workflow>/claude-review.md.
-If it contains findings, fix every valid issue and add or update appropriate tests/proofs. After each fix, rerun targeted checks and review the touched files again.
-Keep iterating locally until this round has no remaining valid issues.
-Write .workflow-artifacts/<workflow>/claude-fix.md with fixes and commands run.
-If the review says NO_ISSUES_FOUND, record that no fix was needed.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('claude-review-final', {
-  agent: 'claude-reviewer',
-  dependsOn: ['claude-fix'],
-  task: `Review the post-Claude-fix state from scratch. Do not rely on prior review text or fixer summaries.
-Read the files, diff, rules, spec, and evidence. Write .workflow-artifacts/<workflow>/claude-review-final.md.
-Use NO_ISSUES_FOUND only if there are no actionable issues left.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('claude-fix-final', {
-  agent: 'claude-fixer',
-  dependsOn: ['claude-review-final'],
-  task: `If the final Claude review contains findings, fix them, add or update appropriate tests/proofs, rerun relevant checks, and write .workflow-artifacts/<workflow>/claude-fix-final.md.
-If a finding cannot be fixed, write .workflow-artifacts/<workflow>/BLOCKED_NO_COMMIT.md with exact evidence.
-If the final review says NO_ISSUES_FOUND, write .workflow-artifacts/<workflow>/claude-signoff.md.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('verify-after-claude-review', {
-  type: 'deterministic',
-  dependsOn: ['claude-fix-final'],
-  command: 'test ! -f .workflow-artifacts/<workflow>/BLOCKED_NO_COMMIT.md && npm run typecheck && npm test 2>&1',
-  captureOutput: true,
-  failOnError: false,
-})
-.step('codex-review', {
-  agent: 'codex-reviewer',
-  dependsOn: ['verify-after-claude-review'],
-  task: `Second-pass fresh-eyes review of the post-Claude-fix state.
-Read the task spec, AGENTS.md / CLAUDE.md, changed files, final diff, artifacts, and verification evidence:
-{{steps.verify-after-claude-review.output}}
-
-Write .workflow-artifacts/<workflow>/codex-review.md.
-Use actionable findings with file paths, severity, and required fixes.
-If there are no issues, write NO_ISSUES_FOUND.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('codex-fix', {
-  agent: 'codex-fixer',
-  dependsOn: ['codex-review'],
-  task: `Read .workflow-artifacts/<workflow>/codex-review.md.
-If it contains findings, fix every valid issue and add or update appropriate tests/proofs. After each fix, rerun targeted checks and review the touched files again.
-Keep iterating locally until this round has no remaining valid issues.
-Write .workflow-artifacts/<workflow>/codex-fix.md with fixes and commands run.
-If the review says NO_ISSUES_FOUND, record that no fix was needed.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('codex-review-final', {
-  agent: 'codex-reviewer',
-  dependsOn: ['codex-fix'],
-  task: `Review the post-fix state from scratch. Do not rely on prior review text or fixer summaries.
-Read the files, diff, rules, spec, and evidence. Write .workflow-artifacts/<workflow>/codex-review-final.md.
-Use NO_ISSUES_FOUND only if there are no actionable issues left.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('codex-fix-final', {
-  agent: 'codex-fixer',
-  dependsOn: ['codex-review-final'],
-  task: `If the final review contains findings, fix them, add or update appropriate tests/proofs, rerun relevant checks, and write .workflow-artifacts/<workflow>/codex-fix-final.md.
-If a finding cannot be fixed, write .workflow-artifacts/<workflow>/BLOCKED_NO_COMMIT.md with exact evidence.
-If the final review says NO_ISSUES_FOUND, write .workflow-artifacts/<workflow>/codex-signoff.md.`,
-  verification: { type: 'exit_code', value: '0' },
-})
-.step('acceptance-after-codex-review', {
-  type: 'deterministic',
-  dependsOn: ['codex-fix-final'],
-  command: 'test ! -f .workflow-artifacts/<workflow>/BLOCKED_NO_COMMIT.md && npm run typecheck && npm test 2>&1',
-  captureOutput: true,
-  failOnError: true,
-})
-```
 
 #### Interactive Team (lead + workers on shared channel)
 
@@ -1035,7 +532,7 @@ If the final review says NO_ISSUES_FOUND, write .workflow-artifacts/<workflow>/c
 
 .agent('impl-new', {
   cli: 'codex',
-  model: CodexModels.GPT_5_4,
+  model: CodexModels.O3,
   role: 'Creates new files. Listens on channel for assignments and feedback.',
   retries: 2,
   // No preset — interactive, receives channel messages
@@ -1043,7 +540,7 @@ If the final review says NO_ISSUES_FOUND, write .workflow-artifacts/<workflow>/c
 
 .agent('impl-modify', {
   cli: 'codex',
-  model: CodexModels.GPT_5_4,
+  model: CodexModels.O3,
   role: 'Edits existing files. Listens on channel for assignments and feedback.',
   retries: 2,
 })
@@ -1070,13 +567,6 @@ Edit files as assigned. Report completion. Fix issues from feedback.`,
 })
 // Downstream gates on lead (lead exits when satisfied)
 .step('verify', { type: 'deterministic', dependsOn: ['lead-coordinate'], ... })
-```
-
-#### Chat-Native Coordination Recipes
-
-```typescript
->    .agent('long-running-reviewer', { cli: 'claude', idleThresholdSecs: 0 })
->
 ```
 
 #### 1. Question / Answer (blocking ask)
@@ -1190,7 +680,6 @@ steps:
       Only edit this one file.
     verification:
       type: exit_code
-      value: '0'
 
   - name: verify-types
     type: deterministic
@@ -1208,7 +697,6 @@ steps:
       {{steps.verify-types.output}}
     verification:
       type: exit_code
-      value: '0'
 
   - name: verify-types-final
     type: deterministic
@@ -1233,7 +721,6 @@ steps:
       Only edit this one file.
     verification:
       type: exit_code
-      value: '0'
 
   - name: verify-service
     type: deterministic
@@ -1251,7 +738,6 @@ steps:
       {{steps.verify-service.output}}
     verification:
       type: exit_code
-      value: '0'
 
   - name: verify-service-final
     type: deterministic
@@ -1264,7 +750,7 @@ steps:
   - name: commit
     type: deterministic
     dependsOn: [verify-service-final]
-    command: 'npm run typecheck && npm test && git add src/types.ts src/service.ts && git commit -m "feat: add pending status"'
+    command: npm run typecheck && npm test && git add src/types.ts src/service.ts && git commit -m "feat: add pending status"
     captureOutput: true
     failOnError: false
 
@@ -1278,7 +764,6 @@ steps:
       {{steps.commit.output}}
     verification:
       type: exit_code
-      value: '0'
 
   - name: verify-commit-created
     type: deterministic
@@ -1316,7 +801,6 @@ steps:
     {{steps.verify-files.output}}
   verification:
     type: exit_code
-    value: '0'
 
 - name: verify-files-final
   type: deterministic
@@ -1356,7 +840,6 @@ steps:
     If it already passed, do nothing.
   verification:
     type: exit_code
-    value: '0'
 
 - name: provider-edit-gate-final
   type: deterministic
@@ -1382,7 +865,6 @@ steps:
     {{steps.provider-edit-gate-final.output}}
   verification:
     type: exit_code
-    value: '0'
 ```
 
 
@@ -1395,20 +877,15 @@ steps:
   agent: 'impl-runtime',
   dependsOn: ['context'],
   task: 'Implement the runtime slice and write .workflow-artifacts/runtime.md',
-  failOnError: false,   // transport failure is advisory, not a hard gate
 })
 .step('adapter-implementation', {
   agent: 'impl-adapters',
   dependsOn: ['context'],
   task: 'Implement adapter wiring and write .workflow-artifacts/adapters.md',
-  failOnError: false,   // transport failure is advisory, not a hard gate
 })
 .step('implementation-reconcile', {
   type: 'deterministic',
-  // Depend on the agent steps so reconcile runs AFTER they finish (not in
-  // parallel via a shared 'context' dep). They are failOnError:false above,
-  // so a transport failure stays advisory while ordering is preserved.
-  dependsOn: ['runtime-implementation', 'adapter-implementation'],
+  dependsOn: ['context'],
   command: `git status --short -- packages/core packages/*/src/writeback.ts scripts tests .workflow-artifacts
 test -f scripts/verify-e2e.mjs || echo "MISSING_E2E"
 test -f packages/core/src/runtime/router.ts || echo "MISSING_ROUTER"`,
@@ -1419,7 +896,7 @@ test -f packages/core/src/runtime/router.ts || echo "MISSING_ROUTER"`,
   agent: 'qa',
   dependsOn: ['implementation-reconcile'],
   task: `Finish anything missing before gates run:\n{{steps.implementation-reconcile.output}}`,
-  verification: { type: 'exit_code', value: '0' },
+  verification: { type: 'exit_code' },
 })
 .step('run-e2e', {
   type: 'deterministic',
@@ -1478,7 +955,6 @@ steps:
       Implement the file as directed.
     verification:
       type: exit_code
-      value: '0'
 
   - name: next-step
     dependsOn: [track-lead-coord]  # downstream depends on lead, not workers
@@ -1514,15 +990,11 @@ When you set `.pattern('supervisor')` (or `hub-spoke`, `fan-out`), the runner au
 |---------|-----|
 | Treating relay as transport, not as a coordination layer (every step is `preset: 'worker'`, every handoff is `{{steps.X.output}}`) | Default to **Conversation shape** for non-trivial work — interactive agents on a shared channel. Pipeline-shape is only correct when the work could be expressed as a `bash \| bash \| bash` pipe. |
 | Interactive agents on a channel whose task strings don't tell them to talk to each other | Pick a [Chat-Native Coordination Recipe](#chat-native-coordination-recipes) (Q/A, Broadcast/Ack, Peer Review, Standup, Hand-Off) and bake it into the task prompt — otherwise you're paying for a chat substrate you're not using |
-| Task prompt that tells an interactive agent to wait for a later channel event | Idle detection (~30s) will complete the PTY before the event arrives. Set `idleThresholdSecs` (0 disables) or restructure to [Per-turn interactive spawn](#choose-your-coordination-style--conversation-vs-pipeline) |
-| Using an LLM as a wait/grade oracle (`sleep 30` loops, "guess whether the secret matches") | If the comparison is computable (string match, test pass/fail, regex, schema validity), grade it in a **deterministic step**. LLMs should *produce*, not adjudicate fixed rules |
-| Adding a repair step downstream of a gate that has no failure mode an agent can fix | "Workflows repair before they fail" applies when the gate has a real, agent-fixable failure surface. A deterministic gate downstream of deterministic work is correct by construction — a repair step there just burns a spawn cycle on a guaranteed no-op. Skip the repair, keep the hard gate |
 | All workflows run sequentially | Group independent workflows into parallel waves (4-7x speedup) |
 | Every step depends on the previous one | Only add `dependsOn` when there's a real data dependency |
 | Self-review step with no timeout | Set `timeout: 300_000` (5 min) — Codex hangs in non-interactive review |
 | One giant workflow per feature | Split into smaller workflows that can run in parallel waves |
 | Adding exit instructions to tasks | Runner handles self-termination automatically |
-| Interactive PTY Codex for one-shot artifact steps | Use `preset: 'worker'` plus `file_exists` or `custom` verification |
 | Setting `timeoutMs` on agents/steps | Use global `.timeout()` only |
 | Using `general` channel | Set `.channel('wf-name')` for isolation |
 | `{{steps.X.output}}` without `dependsOn: ['X']` | Output won't be available yet |
@@ -1536,42 +1008,32 @@ When you set `.pattern('supervisor')` (or `hub-spoke`, `fan-out`), the runner au
 | `pipeline` but expecting auto-supervisor | Only hub patterns auto-harden. Use `.pattern('supervisor')` |
 | Workers without `preset: 'worker'` in one-shot DAG lead+worker flows | Add preset for clean stdout when chaining `{{steps.X.output}}` (not needed for interactive team patterns) |
 | Using `_` in YAML numbers (`timeoutMs: 1_200_000`) | YAML doesn't support `_` separators |
-| Putting `steps:` at YAML top level | Use `workflows: [{ name: default, steps: [...] }]`; top-level `steps` is not the Relayflows YAML shape |
-| Requiring `workspaceId`, Relayfile token, Slack bot token, or provider token in workflow YAML | With `integrations.relayfile: {}`, the runtime uses the existing Relayfile/Pear connection and mount; credentials belong to the connection, not the workflow |
-| Hardcoding only Slack channel IDs in reusable workflow YAML | Prefer channel names such as `proj-cloud` or `#proj-cloud`; Relayfile resolves them to IDs, while IDs still work for one-off local tests |
-| Agent asks a human in prose and keeps running | Tell the agent to print exactly one `HUMAN_QUESTION: <question>` line. The runner blocks, posts to Slack, and injects `HUMAN_ANSWER: <reply>` back into that agent |
-| Polling provider paths for PR feedback, Linear updates, or Slack replies | Use Relayfile subscriptions and `waitFor` gates. Active agents receive `INTEGRATION_EVENT`; DAG gates wait without polling |
-| `waitFor` step without `path` or `paths` | Add the provider path pattern to block on; the step output is the matching event payload as JSON |
-| Shelling out to `gh`, `linear`, `slack`, or `relayflows` for provider operations | Use SDK primitives, Relayfile integration steps, subscriptions, or Factory SDK dispatch surfaces so local and cloud runs behave the same |
 | Workflow timeout under 30 min for complex workflows | Use `3600000` (1 hour) as default |
 | Using `require()` in ESM projects | Check `package.json` for `"type": "module"` — use `import` if ESM |
-| Raw top-level `await` in workflow files | Executor paths may compile as CJS. Wrap `.run()` in `async function runWorkflow()` for both ESM and CJS files |
+| Wrapping in `async function main()` in ESM | ESM supports top-level `await` — no wrapper needed |
 | Using `createWorkflowRenderer` | Does not exist. Use `.run({ cwd: process.cwd() })` |
 | `export default workflow(...)...build()` | No `.build()`. Chain ends with `.run()` — the file must call `.run()`, not just export config |
-| Relative import `'../workflows/builder.js'` | Use `import { workflow } from '@relayflows/core'` |
+| Relative import `'../workflows/builder.js'` | Use `import { workflow } from '@agent-relay/sdk/workflows'` |
 | Hardcoded model strings (`model: 'opus'`) | Use constants: `import { ClaudeModels } from '@agent-relay/config'` → `model: ClaudeModels.OPUS` |
-| Thinking `relayflows run` inspects exports | It executes the file as a subprocess. Only `.run()` invocations trigger steps |
+| Thinking `agent-relay run` inspects exports | It executes the file as a subprocess. Only `.run()` invocations trigger steps |
 | `pattern('single')` on cloud runner | Not supported — use `dag` |
 | `pattern('supervisor')` with one agent | Same agent is owner + specialist. Use `dag` |
-| Invalid verification type (`type: 'deterministic'`) | Only `exit_code`, `output_contains`, `file_exists`, `custom`, `pr_url` are valid |
-| `verification` with no `value` (`{type: exit_code}`) | Passes validation and dry run, then fails every step at run time — `Number(undefined)` is `NaN`. Always write `value: '0'` |
+| Invalid verification type (`type: 'deterministic'`) | Only `exit_code`, `output_contains`, `file_exists`, `custom` are valid |
 | Chaining `{{steps.X.output}}` from interactive agents | PTY output is garbled. Use deterministic steps or `preset: 'worker'` |
 | Single step editing 4+ files | Agents modify 1-2 then exit. Split to one file per step with verify gates |
 | Relying on agents to `git commit` | Agents emit markers without running git. Use deterministic commit step |
 | File-writing steps without `file_exists` verification | `exit_code` auto-passes even if no file written |
-| Codex login checked only with `codex login status` | Add a tiny `codex exec --ephemeral --json --sandbox read-only` preflight probe so stale refresh tokens fail before agent steps |
-| Edit gate uses `git diff --quiet` for new files/packages | `git diff` ignores untracked files and can fail a valid implementation with `NO_CHANGES`; use `git status --short -- <paths>` for materialization gates |
+| Edit gate uses `git diff --quiet` for new files/packages | `git diff` ignores untracked files and can fail a valid implementation with `NO_CHANGES` | Use `git status --short -- <paths>` for materialization gates |
 | Hard-stop validation gates in product workflows | A red check stops the agent team at the exact moment it should fix the problem. Capture gate output with `failOnError: false`, add a repair agent step, rerun, and reserve hard failure for exhausted repair budget or external blockers |
-| Final acceptance before repair and required review | Broken work can stop or commit without giving the team a final chance to fix it. Run repairable gates first, then the selected review-depth review/fix loop, then final deterministic acceptance before commit/PR |
-| Skipping required review-depth loops | Add the review/fix loop required for the selected review depth after repairable verification and before final acceptance, commit, PR creation, or handoff; deep tier requires sequential Claude-then-Codex fresh-eyes loops |
+| Final acceptance before repair | Broken work can stop or commit without giving the team a final chance to fix it. Run final acceptance, hand output to a repair owner, rerun, then commit/open PR only after green deterministic evidence |
 | Treating optional notification credentials as fatal | Workflow progress gets blocked by a non-core side effect. Prefer primitive/runtime fallbacks such as the Slack primitive's `cloud-relay` or `noop` shape from AgentWorkforce/relay#823 when notification is not the product contract |
 | Manual peer fanout in `handleChannelMessage()` | Use broker-managed channel subscriptions — broker fans out to all subscribers automatically |
 | Client-side `personaNames.has(from)` filtering | Use `relay.subscribe()`/`relay.unsubscribe()` — only subscribed agents receive messages |
 | Agents receiving noisy cross-channel messages during focused work | Use `relay.mute({ agent, channel })` to silence non-primary channels without leaving them |
 | Hardcoding all channels at spawn time | Use `agent.subscribe()` / `agent.unsubscribe()` for dynamic channel membership post-spawn |
 | Using `preset: 'worker'` for Codex in *interactive team* patterns when coordination is needed | Codex interactive mode works fine with PTY channel injection. Drop the preset for interactive team patterns (keep it for one-shot DAG workers where clean stdout matters) |
-| Treating the lead's informal review as final signoff | The lead may review during implementation, but final signoff still requires the selected review-depth fresh-eyes loop and final deterministic acceptance |
-| Expecting a URL on the `createPR` output | There is **no URL field** on the mapped `PullRequest`. Capture `path: 'number'` and reconstruct: `echo "https://github.com/<owner>/<repo>/pull/{{steps.open-pr.output}}"` in a deterministic step, and put the `pr_url` gate on *that* step |
+| Separate reviewer agent from lead in interactive team | Merge lead + reviewer into one interactive Claude agent — reviews between rounds, fewer agents |
+| Not printing PR URL after `createGitHubStep({ action: 'createPR' })` | Capture `html_url` with `output: { mode: 'data', format: 'json', path: 'html_url' }` and echo or write it in a final deterministic step |
 | Workflow ending without worktree + PR for cross-repo changes | Add `setup-worktree` at start and `push-and-pr` + `cleanup-worktree` at end |
 
 ### YAML Alternative
@@ -1591,20 +1053,6 @@ agents:
   - name: worker
     cli: codex
     role: Implementer
-  - name: claude-reviewer
-    cli: claude
-    preset: reviewer
-    role: First-pass fresh-eyes reviewer
-  - name: claude-fixer
-    cli: claude
-    role: First-pass review fixer
-  - name: codex-reviewer
-    cli: codex
-    preset: reviewer
-    role: Second-pass fresh-eyes reviewer
-  - name: codex-fixer
-    cli: codex
-    role: Second-pass review fixer
 workflows:
   - name: default
     steps:
@@ -1617,67 +1065,8 @@ workflows:
         dependsOn: [plan]
         verification:
           type: exit_code
-          value: '0'
-      - name: claude-review
-        agent: claude-reviewer
-        dependsOn: [implement]
-        task: 'Review actual files, diff, rules, and evidence. Write .workflow-artifacts/my-workflow/claude-review.md with findings or NO_ISSUES_FOUND.'
-      - name: claude-fix
-        agent: claude-fixer
-        dependsOn: [claude-review]
-        task: 'Fix valid Claude review findings, add or update appropriate tests/proofs, rerun relevant checks, and write .workflow-artifacts/my-workflow/claude-fix.md.'
-      - name: claude-review-final
-        agent: claude-reviewer
-        dependsOn: [claude-fix]
-        task: 'Review the post-Claude-fix state from scratch and write .workflow-artifacts/my-workflow/claude-review-final.md.'
-      - name: claude-fix-final
-        agent: claude-fixer
-        dependsOn: [claude-review-final]
-        task: 'Fix remaining Claude findings, add/update tests or proofs, or write .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md.'
-      - name: codex-review
-        agent: codex-reviewer
-        dependsOn: [claude-fix-final]
-        task: 'Review the post-Claude-fix state from scratch. Write .workflow-artifacts/my-workflow/codex-review.md with findings or NO_ISSUES_FOUND.'
-      - name: codex-fix
-        agent: codex-fixer
-        dependsOn: [codex-review]
-        task: 'Fix valid Codex review findings, add or update appropriate tests/proofs, rerun relevant checks, and write .workflow-artifacts/my-workflow/codex-fix.md.'
-      - name: codex-review-final
-        agent: codex-reviewer
-        dependsOn: [codex-fix]
-        task: 'Review the post-Codex-fix state from scratch and write .workflow-artifacts/my-workflow/codex-review-final.md.'
-      - name: codex-fix-final
-        agent: codex-fixer
-        dependsOn: [codex-review-final]
-        task: 'Fix remaining Codex findings, add/update tests or proofs, or write .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md.'
-      - name: acceptance-after-review
-        type: deterministic
-        dependsOn: [codex-fix-final]
-        command: 'test ! -f .workflow-artifacts/my-workflow/BLOCKED_NO_COMMIT.md && echo ACCEPTANCE_OK'
-        captureOutput: true
-        failOnError: true
 ```
 
-
-### Overview
-
-> ## ⚠️ DEPRECATED — this is the v1 engine
->
-> This skill documents **Relayflows v1**: `@relayflows/core`'s `WorkflowBuilder`, the
-> chained builder (`workflow('name').pattern('dag').agent(...).step(...).run()`) with
-> `failOnError`, `captureOutput`, `{{steps.X.output}}` templating and `.onError()`.
-> **v1 is superseded.**
->
-> **New work goes to the v2 engine** — `@relayflows/surface`'s `flow()` and the
-> YAML/JSON dialect compiled by `@relayflows/sdk`, CLI binary `flows`, packages `2.0.x`.
-> Read [`writing-relayflows`](https://github.com/AgentWorkforce/skills/blob/main/skills/writing-relayflows/SKILL.md) for the authoring surface
-> and [`relay-80-100-workflow`](../relay-80-100-workflow/SKILL.md) for the v2 validation
-> shape. None of `failOnError`, `captureOutput`, `{{steps.X.output}}`, `.onError()` or
-> `idleThresholdSecs` exists in v2, so following this skill for a v2 flow produces
-> something that will not compile.
->
-> Everything below is kept intact for people reading or maintaining an **existing v1
-> workflow**.
 
 ### Available Swarm Patterns
 
