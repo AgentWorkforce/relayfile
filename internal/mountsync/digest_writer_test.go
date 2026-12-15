@@ -13,6 +13,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/agentworkforce/relayfile/internal/digest"
+	"github.com/agentworkforce/relayfile/internal/relayfile"
 )
 
 // Cloud's token materialization test covers canonical writes and adapter digest
@@ -198,5 +199,77 @@ func TestYesterdayCloseImmutable(t *testing.T) {
 
 	if beforeHex != afterHex {
 		t.Fatalf("yesterday.md SHA-256 changed after spurious ingest: before=%s after=%s", beforeHex, afterHex)
+	}
+}
+
+func TestSlackReceiptReconciliationProducesDailyDigestArtifacts(t *testing.T) {
+	const workspace = "ws_digest_receipt"
+	const parent = "/slack/channels/CTEST/messages/100_000001/replies/"
+	const canonical = parent + "101.000002.json"
+	store := relayfile.NewStoreWithOptions(relayfile.StoreOptions{ExternalWritebackMode: true})
+	t.Cleanup(store.Close)
+	write, err := store.WriteFile(relayfile.WriteRequest{WorkspaceID: workspace, Path: parent + "replies 00000000-0000-4000-8000-000000000001.json", IfMatch: "0", ContentType: "application/json", Content: `{"text":"fixture"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcknowledgeWriteback(workspace, write.OpID, relayfile.WritebackAck{Success: true, ProviderResult: map[string]any{"ts": "101.000002"}}, "ack_fixture"); err != nil {
+		t.Fatal(err)
+	}
+	feed, err := store.GetEvents(workspace, "", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source digest.SliceSource
+	var now time.Time
+	for _, e := range feed.Events {
+		ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Items = append(source.Items, digest.ChangeEvent{Provider: e.Provider, Timestamp: ts, Identifier: e.Path, Verb: e.Type, CanonicalPath: e.Path})
+		if e.Path == canonical && e.Type == "file.created" && e.Origin == "system" {
+			now = ts.UTC()
+		}
+	}
+	if now.IsZero() {
+		t.Fatalf("missing reconciliation event in %+v", feed.Events)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "digests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	events, _, _ := startFileWatcher(t, root)
+	coalescer := RollingDigestCoalescer{}
+	if !coalescer.ObserveChange(canonical) {
+		t.Fatal("receipt event did not schedule digest")
+	}
+	providers := []string{"slack"}
+	if _, err := digest.WriteToday(context.Background(), root, source, providers, now, time.UTC, digest.BuildOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to the next local day to close the same receipt into yesterday.md.
+	if _, err := digest.CloseLocalDay(context.Background(), root, source, now.AddDate(0, 0, 1), providers, time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	coalescer.MarkFlushed()
+	pending := map[string]bool{digest.TodayPath: true, digest.YesterdayPath: true}
+	deadline := time.After(2 * time.Second)
+	for len(pending) > 0 {
+		select {
+		case event := <-events:
+			if !pending[event.path] || event.op&(fsnotify.Create|fsnotify.Write) == 0 {
+				continue
+			}
+			if coalescer.ObserveChange(event.path) {
+				t.Fatalf("%s scheduled recursive generation", event.path)
+			}
+			body, err := os.ReadFile(filepath.Join(root, event.path))
+			if err != nil || !strings.Contains(string(body), canonical) || !strings.Contains(string(body), "file.created") {
+				t.Fatalf("%s lacks receipt activity: %s, %v", event.path, body, err)
+			}
+			delete(pending, event.path)
+		case <-deadline:
+			t.Fatalf("missing digest write events: %v", pending)
+		}
 	}
 }
