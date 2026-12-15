@@ -1936,6 +1936,10 @@ type Syncer struct {
 	fullPullActive        bool
 	fullPullAuthoritative bool
 	fullPullUpPaths       map[string]struct{}
+	// yieldFullPullForTest, when set, runs instead of runtime.Gosched while
+	// yieldFullPullStateLock has released mu. Production leaves it nil. A test
+	// sets it on this Syncer before that instance yields.
+	yieldFullPullForTest  func()
 	oversizedLogged       map[string]struct{}
 	controlSkipLogged     map[string]struct{}
 	lazyUntrackedLogged   map[string]struct{}
@@ -2035,8 +2039,13 @@ func (s *Syncer) yieldFullPullStateLock() {
 	if !s.fullPullActive {
 		return
 	}
+	hook := s.yieldFullPullForTest
 	s.mu.Unlock()
-	runtime.Gosched()
+	if hook != nil {
+		hook()
+	} else {
+		runtime.Gosched()
+	}
 	s.mu.Lock()
 }
 

@@ -34,7 +34,7 @@ concurrency:
   group: fast-path-${{ inputs.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 env:
-  GO_VERSION: "1.22"
+  GO_VERSION: "1.24"
   NODE_VERSION: "22"
   NPM_CONFIG_FUND: false
 jobs:
