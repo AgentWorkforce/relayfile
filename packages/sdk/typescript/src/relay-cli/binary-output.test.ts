@@ -74,7 +74,7 @@ async function invoke(binDir: string, argv: readonly string[]): Promise<Capture>
   const stdout: Buffer[] = []
   const stderr: Buffer[] = []
   const code = await createRelayCliSurface({
-    resolve: { binDirs: [binDir] },
+    resolve: { binDirs: [binDir], resolveFrom: [] },
     skipCloudPreflight: true
   }).run(argv, {
     stdout: (chunk) => {

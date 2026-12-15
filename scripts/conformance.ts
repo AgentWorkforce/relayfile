@@ -19,8 +19,10 @@
  *   npx tsx scripts/conformance.ts --ci
  */
 
-import { execSync, spawn, ChildProcess } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { execFileSync, spawn, ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createLocalRs256Auth, type LocalRs256Auth } from './test-utils/rsa-signer';
 
 // ---------------------------------------------------------------------------
@@ -33,7 +35,13 @@ const REMOTE = flags.has('--remote');
 const HELP = flags.has('--help') || argv.includes('-h');
 
 const PORT = Number(process.env.RELAYFILE_PORT || 19090);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65_535) {
+  throw new Error(`RELAYFILE_PORT must be an integer from 1 to 65535, got ${process.env.RELAYFILE_PORT}`);
+}
 const BASE_URL = process.env.RELAYFILE_BASE_URL || `http://127.0.0.1:${PORT}`;
+const REQUESTED_LOCAL_SERVER_BINARY = process.env.RELAYFILE_CONFORMANCE_BINARY
+  ? resolve(process.env.RELAYFILE_CONFORMANCE_BINARY)
+  : undefined;
 const WORKSPACE = resolveWorkspace();
 const DISABLE_SHARED_SECRET_JWT_ENV = `RELAYFILE_VERIFIER_ACCEPT_HS${256}`;
 
@@ -190,6 +198,7 @@ function errorCode(data: any): string | undefined {
   return typeof raw === 'string' ? raw : undefined;
 }
 
+
 function skipCloudOnlyWebhookRoute(testName: string, response: { status: number }): boolean {
   if (response.status !== 404) return false;
   throw new SkippedTest(`${testName}: webhook subscription routes are not implemented by this server`);
@@ -201,12 +210,66 @@ class SkippedTest extends Error {}
 // Process management
 // ---------------------------------------------------------------------------
 let serverProcess: ChildProcess | null = null;
+let localServerBinary: string | null = null;
+let localServerBinaryOwned = false;
+let localServerFixture: string | null = null;
+
+function prepareLocalServerBinary(): string {
+  if (REQUESTED_LOCAL_SERVER_BINARY) {
+    if (existsSync(REQUESTED_LOCAL_SERVER_BINARY)) {
+      throw new Error(`refusing to overwrite existing conformance binary: ${REQUESTED_LOCAL_SERVER_BINARY}`);
+    }
+    localServerBinaryOwned = true;
+    localServerBinary = REQUESTED_LOCAL_SERVER_BINARY;
+    return localServerBinary;
+  }
+
+  localServerFixture = mkdtempSync(join(tmpdir(), 'relayfile-conformance-'));
+  writeFileSync(join(localServerFixture, '.relayfile-conformance-fixture'), '');
+  localServerBinaryOwned = true;
+  localServerBinary = join(localServerFixture, process.platform === 'win32' ? 'relayfile.exe' : 'relayfile');
+  return localServerBinary;
+}
+
+function removeLocalServerFixture(): void {
+  if (!localServerFixture) return;
+  const marker = join(localServerFixture, '.relayfile-conformance-fixture');
+  const expectedParent = resolve(tmpdir());
+  if (
+    !existsSync(marker) ||
+    dirname(resolve(localServerFixture)) !== expectedParent ||
+    !basename(localServerFixture).startsWith('relayfile-conformance-')
+  ) {
+    throw new Error(`refusing unsafe conformance fixture cleanup: ${localServerFixture}`);
+  }
+  rmSync(localServerFixture, { recursive: true });
+  localServerFixture = null;
+}
+
+function waitForServerExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolveExit) => {
+    let settled = false;
+    const finish = (exited: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      resolveExit(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    child.once('exit', onExit);
+    if (child.exitCode !== null || child.signalCode !== null) finish(true);
+  });
+}
 
 async function startServer(): Promise<void> {
   if (REMOTE) return;
   step('Building & starting local Go server');
-  execSync('go build -o relayfile-conformance ./cmd/relayfile', { stdio: 'inherit' });
-  serverProcess = spawn('./relayfile-conformance', [], {
+  const binary = prepareLocalServerBinary();
+  execFileSync('go', ['build', '-o', binary, './cmd/relayfile'], { stdio: 'inherit' });
+  serverProcess = spawn(binary, [], {
     env: {
       ...process.env,
       RELAYFILE_ADDR: `:${PORT}`,
@@ -239,15 +302,43 @@ async function startServer(): Promise<void> {
 }
 
 async function stopServer() {
+  const failures: string[] = [];
   if (serverProcess) {
-    serverProcess.kill('SIGTERM');
+    const child = serverProcess;
     serverProcess = null;
+    if (child.exitCode === null && child.signalCode === null) {
+      const termExit = waitForServerExit(child, 5_000);
+      child.kill('SIGTERM');
+      if (!(await termExit)) {
+        const killExit = waitForServerExit(child, 2_000);
+        child.kill('SIGKILL');
+        if (!(await killExit)) failures.push(`conformance server process ${child.pid ?? 'unknown'} did not exit`);
+      }
+    }
   }
   if (rs256Auth) {
-    await rs256Auth.close();
+    try {
+      await rs256Auth.close();
+    } catch (error) {
+      failures.push(`RS256 fixture close failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     rs256Auth = null;
   }
-  rmSync('relayfile-conformance', { force: true });
+  if (localServerBinaryOwned && localServerBinary && existsSync(localServerBinary)) {
+    try {
+      unlinkSync(localServerBinary);
+    } catch (error) {
+      failures.push(`local server binary cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  localServerBinary = null;
+  localServerBinaryOwned = false;
+  try {
+    removeLocalServerFixture();
+  } catch (error) {
+    failures.push(`local server fixture cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (failures.length > 0) throw new Error(failures.join('; '));
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +863,7 @@ Usage:
 Environment:
   RELAYFILE_BASE_URL  Base URL when using --remote
   RELAYFILE_PORT      Local server port when not using --remote
+  RELAYFILE_CONFORMANCE_BINARY  Optional non-existent local server binary path (never overwritten)
   RELAYFILE_CONFORMANCE_WORKSPACE  Explicit workspace (remote otherwise creates a fresh one)
   RELAYFILE_CONFORMANCE_SEED       Deterministic workspace suffix when no explicit workspace is set
 `);

@@ -28,8 +28,8 @@ build:
 	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(MOUNT_BIN) $(MOUNT_PKG)
 
 build-all:
-	rm -rf $(DIST_DIR)
-	mkdir -p $(DIST_DIR)
+	rm -rf -- "$(DIST_DIR)"
+	mkdir -p -- "$(DIST_DIR)"
 	set -eu; \
 	for target in $(TARGETS); do \
 		goos=$${target%/*}; \
