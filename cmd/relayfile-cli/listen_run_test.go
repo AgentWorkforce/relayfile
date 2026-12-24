@@ -48,6 +48,7 @@ func TestRunListenCommandPassesValuesThroughEveryQuotingStyle(t *testing.T) {
 		"printf '<%s>' \"`cat <<EOF\n{{path}}\nEOF`\" '{{path}}'":                             "<" + evt.Path + "><" + evt.Path + ">",
 		"printf '<%s>' \"$(cat <<EOF\n{{path}}\nEOF\n)\" '{{path}}'":                          "<" + evt.Path + "><" + evt.Path + ">",
 		"printf '%s ' \"$((1<<2))\" \"$(( (1<<2) + 1 ))\"\nprintf %s \"{{path}}\"":            "4 5 " + evt.Path,
+		"cat <<\"E\\\\O\\F\"\nit's\nE\\O\\F\nprintf %s {{path}}":                              "it's\n" + evt.Path,
 		`cat {{event_file}}`:                                                                  `{"a":"b c"}`,
 		`cat`:                                                                                 `{"a":"b c"}`,
 	} {

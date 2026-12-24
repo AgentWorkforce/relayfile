@@ -9383,6 +9383,9 @@ func parseListenHeredoc(s string) (listenHeredoc, int) {
 		switch {
 		case quote != 0 && c == quote:
 			quote = 0
+		case quote == '"' && c == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\", s[i+1]) >= 0:
+			i++
+			word.WriteByte(s[i])
 		case quote != 0:
 			word.WriteByte(c)
 		case c == '\'' || c == '"':
