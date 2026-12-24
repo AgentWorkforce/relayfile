@@ -997,6 +997,16 @@ paths:
             also recorded as a pollable job for the jobs endpoint.
           schema:
             type: string
+        - name: sourceProfile
+          in: query
+          required: false
+          description: |
+            Source profile for the import. `complete-v1` must use the
+            asynchronous fetch endpoint so Relayfile can return strict file
+            accounting for Cloud sandbox materialization.
+          schema:
+            type: string
+            enum: [filtered-v1]
       requestBody:
         required: true
         content:
@@ -1034,7 +1044,7 @@ paths:
         `tarballUrl` (authenticated with the `X-GitHub-Token` header when
         provided) and imports it into the workspace. Returns the job snapshot
         immediately; poll the jobs endpoint for completion. If an active job
-        already exists for the same owner/repo/headSha, that job is returned
+        already exists for the same owner/repo/headSha and source profile, that job is returned
         instead of starting a duplicate.
       security:
         - BearerAuth: [fs:write]
@@ -1066,6 +1076,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The supplied job identifier belongs to another import.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
@@ -4919,6 +4935,13 @@ components:
         bytesWritten:
           type: integer
           minimum: 0
+        filesExpected:
+          type: integer
+          minimum: 0
+          description: Number of entries selected for complete-v1 import before write errors.
+        sourceProfile:
+          type: string
+          enum: [filtered-v1, complete-v1]
         correlationId:
           type: string
 
@@ -4935,13 +4958,24 @@ components:
           type: string
         headSha:
           type: string
+          description: Complete imports require the full 40-digit hexadecimal commit SHA.
         jobId:
           type: string
-          description: Optional client-supplied job identifier; generated when omitted.
+          description: Optional client-supplied job identifier. An expired active job can restart with the same identifier and import identity.
         tarballUrl:
           type: string
           format: uri
-          description: Absolute http(s) URL of the GitHub source tarball.
+          description: HTTPS api.github.com tarball URL for the requested owner and repo. Redirects may use api.github.com, github.com, or codeload.github.com. Authorization is stripped on cross-host redirects. Complete imports fetch the canonical tarball URL for headSha.
+        sourceProfile:
+          type: string
+          enum: [filtered-v1, complete-v1]
+          default: filtered-v1
+          description: |
+            `complete-v1` preserves tracked dotfiles, supported binary files,
+            executable modes, and safe symlinks, and returns strict
+            `filesExpected` accounting. Complete imports fail before writing if extraction reads more than 128 MiB of uncompressed tar data, including headers and padding, or more than 128 MiB of logical file contents.
+            Complete imports preserve relative symlink targets such as `bin/run.sh` and `.`. Any target containing a `..` path component fails extraction before writes, including otherwise in-repository parent references. Filtered imports omit symlinks without validating their targets.
+            Complete imports allow only zero padding after the tar end marker and validate the gzip trailer. Filtered imports stop at tar EOF.
 
     GithubTarballImportJob:
       type: object
@@ -4980,6 +5014,13 @@ components:
         bytesWritten:
           type: integer
           minimum: 0
+        filesExpected:
+          type: integer
+          minimum: 0
+          description: Number of entries selected for complete-v1 import, including zero for an empty archive. Available after extraction and write processing.
+        sourceProfile:
+          type: string
+          enum: [filtered-v1, complete-v1]
         lastError:
           type: string
         createdAt:
