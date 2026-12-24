@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import * as tar from 'tar';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTarGz } from './tar-gz.js';
 
@@ -22,6 +22,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(rootDir, { recursive: true, force: true });
 });
 
@@ -79,6 +80,56 @@ describe('createTarGz', () => {
 
     expect(entries.map((entry) => entry.path)).toEqual(files);
     expect(entries).toEqual(await readEntries(await referenceArchive(files)));
+  });
+
+  it('reads a large file in bounded chunks instead of holding it in memory whole', async () => {
+    const chunkSize = 64 * 1024;
+    // Not a multiple of the chunk or block size, with content that would show a
+    // dropped, repeated or reordered chunk.
+    const large = Buffer.alloc(5 * 1024 * 1024 + 1);
+    for (let offset = 0; offset < large.length; offset += 4) {
+      large.writeUInt32LE(offset, Math.min(offset, large.length - 4));
+    }
+    const files = [write('large.bin', large)];
+    // Sizes on each side of the chunk boundary.
+    for (const size of [1, chunkSize - 1, chunkSize, chunkSize + 1]) {
+      files.push(write(`edge-${size}.bin`, Buffer.alloc(size, size % 251)));
+    }
+
+    const readFile = vi.spyOn(fs, 'readFileSync');
+    const read = vi.spyOn(fs, 'readSync');
+    const archive = await createTarGz(rootDir, files);
+
+    expect(readFile).not.toHaveBeenCalled();
+    const requested = read.mock.calls.map((call) => call[3] as number);
+    expect(Math.max(...requested)).toBeLessThanOrEqual(chunkSize);
+    expect(requested.length).toBeGreaterThan(large.length / chunkSize);
+    read.mockRestore();
+    readFile.mockRestore();
+
+    const entries = await readEntries(archive);
+    expect(entries.map((entry) => entry.path)).toEqual(files);
+    for (const entry of entries) {
+      const expected = fs.readFileSync(path.join(rootDir, entry.path));
+      expect(Buffer.from(entry.content, 'base64').equals(expected)).toBe(true);
+    }
+    expect(entries).toEqual(await readEntries(await referenceArchive(files)));
+  });
+
+  it('fails instead of writing a short entry when a file shrinks while it is read', async () => {
+    write('shrinks.bin', Buffer.alloc(200_000, 1));
+    write('after.txt', 'after\n');
+
+    const realRead = fs.readSync.bind(fs) as (...args: unknown[]) => number;
+    let calls = 0;
+    vi.spyOn(fs, 'readSync').mockImplementation(((...args: unknown[]) => {
+      calls += 1;
+      return calls === 2 ? 0 : realRead(...args);
+    }) as typeof fs.readSync);
+
+    await expect(createTarGz(rootDir, ['shrinks.bin', 'after.txt'])).rejects.toThrow(
+      'file shrank while it was being archived: shrinks.bin'
+    );
   });
 
   it('stores symlinks as the content they point at', async () => {
