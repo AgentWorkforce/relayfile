@@ -14,7 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Binary resolution (`resolveRelayfileBinary`, `platformBinaryName`, `genericBinaryName`, `findSourceCheckoutRoot`) and the Cloud sign-in preflight (`prepareCloudSession`, `announceSetupIntent`) now live here, moved out of the `relayfile` package's scripts. Both the `relayfile` bin shim and `agent-relay file` use these, so each exists once in the repo.
 - The `relayfile-cli` binary now ships as per-platform optional dependencies — `@relayfile/cli-darwin-arm64`, `@relayfile/cli-darwin-x64`, `@relayfile/cli-linux-arm64`, `@relayfile/cli-linux-x64`, `@relayfile/cli-win32-arm64`, `@relayfile/cli-win32-x64` — matching the existing `@relayfile/mount-*` packages. npm installs only the one matching the host, so there is no install-time download: installs work offline and in CI, and integrity comes from the registry. `resolveRelayfileBinary` looks there first, then falls back to the previous chain (`RELAYFILE_CLI_BIN`, the `relayfile` package's `bin/`, a source-checkout build, `go run`, `PATH`).
 
+### Changed
+
+- `@relayfile/sdk` no longer has any third-party runtime dependency: `tar` (with its transitive packages) and `ignore` are gone, which also clears the advisories against `tar` < 8.0.2 for everything that installs the SDK. `ignore` was never imported. `seedWorkspaceTar` keeps its signature and builds the gzipped tarball itself with `node:zlib`. The supported Node.js range is unchanged.
+- `seedWorkspaceTar` still fails the seed, before anything is uploaded, when a listed file no longer exists or a symlink's target is gone.
+- Archive entries now carry whole-second modification times.
+
 ### Fixed
+
+- `seedWorkspaceTar` now uploads every hard-linked file (previously all but the first were stored as link entries, which the import endpoint skips) and treats paths starting with `@` as files (previously they were opened as archives to include).
 
 - Retries use full jitter and treat `Retry-After` as a minimum delay instead of clamping it to the client backoff cap.
 

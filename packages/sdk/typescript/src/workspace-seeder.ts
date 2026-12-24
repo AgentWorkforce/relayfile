@@ -2,7 +2,7 @@ import { RelayFileClient } from './client.js';
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import * as tar from 'tar';
+import { createTarGz } from './tar-gz.js';
 
 interface BulkWriteResponseShape {
   written?: number;
@@ -589,15 +589,6 @@ function collectAllFiles(rootDir: string, excludeDirs: Set<string>): string[] {
   return files;
 }
 
-async function createTarBuffer(rootDir: string, files: string[]): Promise<Buffer> {
-  const tarStream = tar.create({ gzip: true, cwd: rootDir, portable: true, follow: true }, files);
-  const chunks: Buffer[] = [];
-  for await (const chunk of tarStream) {
-    chunks.push(Buffer.from(chunk as Uint8Array));
-  }
-  return Buffer.concat(chunks);
-}
-
 export async function seedWorkspaceTar(
   baseUrl: string,
   token: string,
@@ -617,7 +608,9 @@ export async function seedWorkspaceTar(
     return 0;
   }
 
-  const tarball = await createTarBuffer(rootDir, files);
+  // Rejects with the file system's error (for example ENOENT for a listed file
+  // that is gone, or a symlink whose target is) before anything is uploaded.
+  const tarball = await createTarGz(rootDir, files);
   // Detach into a plain Uint8Array view so we don't expose the underlying
   // Node Buffer pool through the request body.
   const body = new Uint8Array(tarball.buffer, tarball.byteOffset, tarball.byteLength).slice();

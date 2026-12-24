@@ -66,9 +66,7 @@
     "check:command-spec": "node scripts/gen-command-spec.mjs --check"
   },
   "dependencies": {
-    "@relayfile/core": "0.10.56",
-    "ignore": "^7.0.5",
-    "tar": "^7.5.10"
+    "@relayfile/core": "0.10.56"
   },
   "optionalDependencies": {
     "@relayfile/cli-darwin-arm64": "0.10.56",
@@ -84,6 +82,7 @@
   },
   "devDependencies": {
     "@agent-relay/cli-surface": "^12.2.4",
+    "tar": "^8.0.2",
     "typescript": "^5.7.3",
     "vitest": "^3.0.0"
   },

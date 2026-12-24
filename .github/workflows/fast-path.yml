@@ -204,7 +204,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Test release scripts
         run: npm run test:release
       - name: Install SDK deps

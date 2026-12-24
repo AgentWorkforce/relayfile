@@ -53,7 +53,7 @@ function listRelativeFiles(rootDir: string, currentDir = rootDir): string[] {
   return files.sort((left, right) => left.localeCompare(right));
 }
 
-async function extractTarballEntries(body: unknown): Promise<string[]> {
+async function extractTarball(body: unknown): Promise<string> {
   const archiveDir = makeTempDir('relay-tar-archive-');
   const extractDir = makeTempDir('relay-tar-extract-');
   const archivePath = path.join(archiveDir, 'seed.tar.gz');
@@ -61,7 +61,11 @@ async function extractTarballEntries(body: unknown): Promise<string[]> {
   fs.writeFileSync(archivePath, Buffer.from(body as Uint8Array));
   await tar.extract({ file: archivePath, cwd: extractDir, gzip: true });
 
-  return listRelativeFiles(extractDir);
+  return extractDir;
+}
+
+async function extractTarballEntries(body: unknown): Promise<string[]> {
+  return listRelativeFiles(await extractTarball(body));
 }
 
 afterEach(() => {
@@ -123,6 +127,87 @@ describe('seedWorkspaceTar', () => {
     expect(entries).not.toContain('ignored/skip.txt');
     expect(entries).not.toContain('node_modules/left-pad/index.js');
     expect(entries).not.toContain('.relayfile-mount-state.json');
+  });
+
+  it('uploads a gzip archive whose unpacked files match the project byte for byte', async () => {
+    const projectDir = makeTempDir('relay-seed-project-');
+    fs.mkdirSync(path.join(projectDir, 'src', 'nested'), { recursive: true });
+
+    const binary = Buffer.from(Array.from({ length: 4096 }, (_, index) => (index * 31) % 256));
+    fs.writeFileSync(path.join(projectDir, 'src', 'hello.txt'), 'hello world\n');
+    fs.writeFileSync(path.join(projectDir, 'src', 'nested', 'data.bin'), binary);
+    fs.writeFileSync(path.join(projectDir, 'empty.txt'), '');
+    fs.symlinkSync(path.join('src', 'hello.txt'), path.join(projectDir, 'link.txt'));
+
+    execSyncMock.mockReturnValue(
+      ['src/hello.txt', 'src/nested/data.bin', 'empty.txt', 'link.txt'].join('\0')
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ imported: 4 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      seedWorkspaceTar('https://relayfile.example/', 'token', 'rw_demo', projectDir, [])
+    ).resolves.toBe(4);
+
+    const [, init] = fetchMock.mock.calls[0];
+    const body = init.body as Uint8Array;
+    // gzip magic bytes: the body really is the compressed archive.
+    expect([body[0], body[1]]).toEqual([0x1f, 0x8b]);
+
+    const extractDir = await extractTarball(body);
+    expect(listRelativeFiles(extractDir)).toEqual([
+      'empty.txt',
+      'link.txt',
+      'src/hello.txt',
+      'src/nested/data.bin',
+    ]);
+    expect(fs.readFileSync(path.join(extractDir, 'src', 'hello.txt'), 'utf8')).toBe('hello world\n');
+    expect(fs.readFileSync(path.join(extractDir, 'src', 'nested', 'data.bin')).equals(binary)).toBe(true);
+    expect(fs.readFileSync(path.join(extractDir, 'empty.txt')).byteLength).toBe(0);
+    // `follow: true` archives the symlink target's content as a regular file.
+    expect(fs.lstatSync(path.join(extractDir, 'link.txt')).isFile()).toBe(true);
+    expect(fs.readFileSync(path.join(extractDir, 'link.txt'), 'utf8')).toBe('hello world\n');
+  });
+
+  it('fails the seed, without uploading, when a listed file no longer exists', async () => {
+    const projectDir = makeTempDir('relay-seed-project-');
+    fs.mkdirSync(path.join(projectDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, 'src', 'hello.txt'), 'hello\n');
+
+    // git ls-files --cached still lists a tracked file deleted from the working tree.
+    execSyncMock.mockReturnValue(['src/hello.txt', 'src/deleted.txt'].join('\0'));
+
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ imported: 1 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      seedWorkspaceTar('https://relayfile.example/', 'token', 'rw_demo', projectDir, [])
+    ).rejects.toMatchObject({
+      code: 'ENOENT',
+      message: expect.stringContaining('deleted.txt'),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fails the seed, without uploading, when a listed symlink is dangling', async () => {
+    const projectDir = makeTempDir('relay-seed-project-');
+    fs.mkdirSync(path.join(projectDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, 'src', 'hello.txt'), 'hello\n');
+    fs.symlinkSync('missing-target.txt', path.join(projectDir, 'src', 'dangling.txt'));
+
+    execSyncMock.mockReturnValue(['src/hello.txt', 'src/dangling.txt'].join('\0'));
+
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ imported: 1 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      seedWorkspaceTar('https://relayfile.example/', 'token', 'rw_demo', projectDir, [])
+    ).rejects.toMatchObject({
+      code: 'ENOENT',
+      message: expect.stringContaining('dangling.txt'),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('falls back to seedWorkspace when the import endpoint returns 404', async () => {
