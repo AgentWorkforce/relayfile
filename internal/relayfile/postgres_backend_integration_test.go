@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 var postgresIntegrationCounter uint64
@@ -274,7 +276,7 @@ func postgresIntegrationDropTable(t *testing.T, dsn, tableName string) {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", postgresQuoteIdentifier(tableName))
+	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(tableName))
 	if _, err := db.ExecContext(ctx, query); err != nil {
 		t.Fatalf("drop cleanup table %q failed: %v", tableName, err)
 	}
