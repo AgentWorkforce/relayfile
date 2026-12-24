@@ -34,10 +34,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentworkforce/relayfile/internal/digest"
+	"github.com/agentworkforce/relayfile/internal/jitter"
 	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/mountstate"
 	"github.com/agentworkforce/relayfile/internal/relayfile"
-	"github.com/agentworkforce/relayfile/internal/jitter"
 	"github.com/agentworkforce/relayfile/internal/safefs"
 	"github.com/fsnotify/fsnotify"
 	"nhooyr.io/websocket"

@@ -8653,7 +8653,8 @@ Flags:
                        {{event}} (full JSON), and {{event_file}} (path to a
                        temp file holding the full JSON) as placeholders.
                        Values are passed as shell variables, so text in an
-                       event cannot run as a command. The
+                       event cannot run as a command. Inside a here-document
+                       use the variable itself, e.g. $RELAYFILE_EVENT_PATH. The
                        full event is also piped to the command's stdin. Prefer
                        stdin or {{event_file}} over {{event}} for large events:
                        a multi-MiB {{event}} can exceed the OS argument limit.
@@ -9147,6 +9148,20 @@ func backgroundListenChildArgs(originalArgs []string) []string {
 	return append(filtered, "--daemonized")
 }
 
+// openPrivateLog opens a log for appending and makes it owner-only, including
+// a log that an older version created with a wider mode.
+func openPrivateLog(logFile string) (*os.File, error) {
+	handle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- fixed path in the user's config directory
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(logFile, 0o600); err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+	return handle, nil
+}
+
 func spawnBackgroundListenProcess(originalArgs []string, logFile string) error {
 	if err := rotateLogFile(logFile); err != nil {
 		return err
@@ -9156,7 +9171,7 @@ func spawnBackgroundListenProcess(originalArgs []string, logFile string) error {
 		return err
 	}
 	childArgs := append([]string{"listen"}, backgroundListenChildArgs(originalArgs)...)
-	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- fixed path in the user's config directory
+	logHandle, err := openPrivateLog(logFile)
 	if err != nil {
 		return err
 	}
@@ -9196,8 +9211,10 @@ var listenTemplateVars = []struct{ placeholder, env string }{
 // matches the quotes already open at the placeholder, so templates can keep
 // writing '... {{path}} ...'.
 //
-// The quote tracking is a simple scan. If it misjudges unusual nesting the
-// value may be quoted wrongly, but it still cannot run as code.
+// The scan follows quotes, comments and command substitutions, not the whole
+// shell grammar. If it misjudges the context a value may be quoted wrongly,
+// but it still cannot run as code. Here-documents are not recognised; write
+// the variable itself ($RELAYFILE_EVENT_PATH) there.
 func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eventFile string) (string, []string) {
 	values := map[string]string{
 		"RELAYFILE_EVENT_PATH":     evt.Path,
@@ -9207,18 +9224,33 @@ func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eve
 		"RELAYFILE_EVENT_FILE":     eventFile,
 		"RELAYFILE_EVENT_JSON":     string(raw),
 	}
-	var out strings.Builder
+	// Everything but the full event is small, so it is always available to
+	// the command. The event is added only when the template asks for it.
 	var env []string
-	used := map[string]bool{}
-	var quote byte
+	for _, v := range listenTemplateVars {
+		if v.placeholder != "{{event}}" || strings.Contains(tmpl, v.placeholder) {
+			env = append(env, v.env+"="+values[v.env])
+		}
+	}
+
+	// A command substitution starts a fresh quoting context, even inside
+	// double quotes, so contexts nest.
+	type context struct {
+		quote  byte // open quote, or 0
+		opener byte // '(' for $(...), '`' for backticks, 0 at the top level
+		parens int  // unquoted parentheses open inside this context
+	}
+	stack := []context{{}}
+	var out strings.Builder
 scan:
 	for i := 0; i < len(tmpl); {
+		top := &stack[len(stack)-1]
 		for _, v := range listenTemplateVars {
 			if !strings.HasPrefix(tmpl[i:], v.placeholder) {
 				continue
 			}
 			ref := "${" + v.env + "}"
-			switch quote {
+			switch top.quote {
 			case '"':
 				out.WriteString(ref)
 			case '\'':
@@ -9226,27 +9258,47 @@ scan:
 			default:
 				out.WriteString(`"` + ref + `"`)
 			}
-			if !used[v.env] {
-				used[v.env] = true
-				env = append(env, v.env+"="+values[v.env])
-			}
 			i += len(v.placeholder)
 			continue scan
 		}
 		c := tmpl[i]
-		if c == '\\' && quote != '\'' && i+1 < len(tmpl) {
-			out.WriteString(tmpl[i : i+2])
-			i += 2
-			continue
-		}
+		width := 1
 		switch {
-		case quote == 0 && (c == '\'' || c == '"'):
-			quote = c
-		case quote == c:
-			quote = 0
+		case top.quote == '\'':
+			if c == '\'' {
+				top.quote = 0
+			}
+		case c == '\\' && i+1 < len(tmpl):
+			width = 2
+		case strings.HasPrefix(tmpl[i:], "$("):
+			width = 2
+			stack = append(stack, context{opener: '('})
+		case c == '`':
+			if top.opener == '`' && top.quote == 0 {
+				stack = stack[:len(stack)-1]
+			} else {
+				stack = append(stack, context{opener: '`'})
+			}
+		case c == '"':
+			top.quote ^= '"'
+		case top.quote == '"':
+		case c == '\'':
+			top.quote = '\''
+		case c == '#' && (i == 0 || strings.IndexByte(" \t\n;|&()", tmpl[i-1]) >= 0):
+			if end := strings.IndexByte(tmpl[i:], '\n'); end >= 0 {
+				width = end
+			} else {
+				width = len(tmpl) - i
+			}
+		case c == '(':
+			top.parens++
+		case c == ')' && top.parens > 0:
+			top.parens--
+		case c == ')' && top.opener == '(':
+			stack = stack[:len(stack)-1]
 		}
-		out.WriteByte(c)
-		i++
+		out.WriteString(tmpl[i : i+width])
+		i += width
 	}
 	return out.String(), env
 }
@@ -9428,6 +9480,18 @@ func supervisorInstall(listenArgs []string, stdout io.Writer) error {
 		return fmt.Errorf("locate relayfile binary: %w", err)
 	}
 	logFile := listenLogFile()
+	// The service manager appends to an existing log but would create a
+	// missing one with its own, wider default mode.
+	if err := ensureConfigDir(); err != nil {
+		return err
+	}
+	logHandle, err := openPrivateLog(logFile)
+	if err != nil {
+		return fmt.Errorf("prepare listen log: %w", err)
+	}
+	if err := logHandle.Close(); err != nil {
+		return fmt.Errorf("prepare listen log: %w", err)
+	}
 
 	switch runtime.GOOS {
 	case "linux":

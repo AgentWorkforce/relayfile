@@ -3,7 +3,6 @@ package digest
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -133,8 +132,7 @@ func WriteThisWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 		return ThisWeekWriteResult{}, errors.New("digest: mount root is required")
 	}
 
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := publishDigestFile(localPath, filepath.Dir(localPath), ".this-week-*.md.tmp", content); err != nil {
+	if err := publishDigestFile(mountRoot, path, digestsDir, ".this-week-*.md.tmp", content); err != nil {
 		return ThisWeekWriteResult{}, err
 	}
 	return ThisWeekWriteResult{Path: path, Report: rep, Written: true}, nil

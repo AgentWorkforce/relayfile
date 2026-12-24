@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 )
@@ -93,8 +93,7 @@ func readYesterdayMarker(mountRoot string) string {
 // rotation. The marker lives under `.relay/`, so the mount watcher skips it
 // before it can be observed as a provider source event.
 func writeYesterdayMarker(mountRoot, date string) error {
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(YesterdayMarkerPath))
-	return publishDigestFile(localPath, filepath.Dir(localPath), ".yesterday-marker-*.tmp", []byte(date+"\n"))
+	return publishDigestFile(mountRoot, YesterdayMarkerPath, path.Dir(YesterdayMarkerPath), ".yesterday-marker-*.tmp", []byte(date+"\n"))
 }
 
 // WriteYesterday renders the closing-window digest and writes it to
@@ -120,7 +119,6 @@ func WriteYesterday(ctx context.Context, mountRoot string, src ChangeEventSource
 	}
 	localDateStr := w.Date.In(w.TZ).Format("2006-01-02")
 	path := YesterdayPath
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
 
 	if w.Closing && readYesterdayMarker(mountRoot) == localDateStr {
 		// Close for this local day already happened; treat the artifact as
@@ -162,8 +160,7 @@ func WriteYesterday(ctx context.Context, mountRoot string, src ChangeEventSource
 		return YesterdayWriteResult{}, err
 	}
 
-	tmpDir := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(yesterdayTempDir))
-	if err := publishDigestFile(localPath, tmpDir, ".yesterday-*.md.tmp", content); err != nil {
+	if err := publishDigestFile(mountRoot, path, yesterdayTempDir, ".yesterday-*.md.tmp", content); err != nil {
 		return YesterdayWriteResult{}, err
 	}
 	if w.Closing {

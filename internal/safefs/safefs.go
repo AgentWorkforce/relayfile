@@ -69,6 +69,14 @@ func ReadUnder(root string, elem ...string) ([]byte, error) {
 	return os.ReadFile(path) // #nosec G304 -- resolveUnder verified that the path stays inside root
 }
 
+// CheckUnder reports whether an existing root/elem... stays inside root. Call
+// it on a directory before writing into it. It has the same limits as
+// ReadUnder.
+func CheckUnder(root string, elem ...string) error {
+	_, err := resolveUnder(root, elem...)
+	return err
+}
+
 func resolveUnder(root string, elem ...string) (string, error) {
 	name := filepath.Join(elem...)
 	if !filepath.IsLocal(name) {

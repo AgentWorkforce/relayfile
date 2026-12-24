@@ -2,11 +2,14 @@ package digest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 func TestDigestWriterReplacesSymlinkInsteadOfReadingThroughIt(t *testing.T) {
@@ -39,6 +42,31 @@ func TestDigestWriterReplacesSymlinkInsteadOfReadingThroughIt(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(secret); string(got) != "secret" {
 		t.Fatalf("symlink target was modified: %q", got)
+	}
+}
+
+func TestDigestWritersRefuseRedirectedDirectory(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "mount")
+	outside := filepath.Join(base, "outside")
+	for _, dir := range []string{root, outside} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(root, digestsDir)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	now := time.Date(2026, 5, 12, 0, 5, 0, 0, time.UTC)
+	if _, err := CloseLocalDay(context.Background(), root, emptyDigestSource{}, now, nil, time.UTC); !errors.Is(err, safefs.ErrOutsideRoot) {
+		t.Errorf("CloseLocalDay error = %v, want ErrOutsideRoot", err)
+	}
+	window := DateStampedWindow(now, now, nil, time.UTC)
+	if _, err := WriteDateStamped(context.Background(), root, emptyDigestSource{}, window); !errors.Is(err, safefs.ErrOutsideRoot) {
+		t.Errorf("WriteDateStamped error = %v, want ErrOutsideRoot", err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote outside the mount: %v, %v", entries, err)
 	}
 }
 

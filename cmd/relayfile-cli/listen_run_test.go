@@ -24,15 +24,23 @@ func runListenTemplate(t *testing.T, tmpl string, evt listenEvent, raw string) s
 func TestRunListenCommandPassesValuesThroughEveryQuotingStyle(t *testing.T) {
 	evt := listenEvent{Path: "/linear/it's a \"big\"  one", Type: "file.created", Provider: "linear", Revision: "r1"}
 	for tmpl, want := range map[string]string{
-		`printf %s {{path}}`:                                     evt.Path,
-		`printf %s "{{path}}"`:                                   evt.Path,
-		`printf %s '{{path}}'`:                                   evt.Path,
-		`printf %s 'New at {{path}}. Go.'`:                       "New at " + evt.Path + ". Go.",
-		`printf %s "New \"at\" {{path}}."`:                       `New "at" ` + evt.Path + ".",
-		`printf '%s|%s|%s' {{type}} '{{provider}}' {{revision}}`: "file.created|linear|r1",
-		`printf %s '{{event}}'`:                                  `{"a":"b c"}`,
-		`cat {{event_file}}`:                                     `{"a":"b c"}`,
-		`cat`:                                                    `{"a":"b c"}`,
+		`printf %s {{path}}`:                                         evt.Path,
+		`printf %s "{{path}}"`:                                       evt.Path,
+		`printf %s '{{path}}'`:                                       evt.Path,
+		`printf %s 'New at {{path}}. Go.'`:                           "New at " + evt.Path + ". Go.",
+		`printf %s "New \"at\" {{path}}."`:                           `New "at" ` + evt.Path + ".",
+		`printf '%s|%s|%s' {{type}} '{{provider}}' {{revision}}`:     "file.created|linear|r1",
+		`printf %s '{{event}}'`:                                      `{"a":"b c"}`,
+		`printf '<%s>' "$(printf '<%s>' "{{path}}")"`:                "<<" + evt.Path + ">>",
+		`printf '<%s>' "$(printf '<%s>' {{path}})"`:                  "<<" + evt.Path + ">>",
+		`printf '<%s>' "$(printf '<%s>' '{{path}}')" "{{type}}"`:     "<<" + evt.Path + ">><file.created>",
+		`printf '<%s>' "$( (printf '<%s>' "{{path}}") )" '{{type}}'`: "<<" + evt.Path + ">><file.created>",
+		"printf '<%s>' \"`printf '<%s>' '{{type}}'`\" '{{path}}'":    "<<file.created>><" + evt.Path + ">",
+		`printf '%s %s' "$((1+2))" "{{path}}"`:                       "3 " + evt.Path,
+		"# don't stop\nprintf %s '{{path}}'":                         evt.Path,
+		"cat <<EOF\n$RELAYFILE_EVENT_PATH\nEOF":                      evt.Path + "\n",
+		`cat {{event_file}}`:                                         `{"a":"b c"}`,
+		`cat`:                                                        `{"a":"b c"}`,
 	} {
 		if got := runListenTemplate(t, tmpl, evt, `{"a":"b c"}`); got != want {
 			t.Errorf("%s = %q, want %q", tmpl, got, want)
@@ -85,5 +93,29 @@ func TestOpenBrowserRejectsNonWebTargets(t *testing.T) {
 		if err := openBrowser(target); err == nil {
 			t.Errorf("openBrowser(%q) was accepted", target)
 		}
+	}
+}
+
+func TestOpenPrivateLogTightensExistingLog(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions")
+	}
+	logFile := filepath.Join(t.TempDir(), "listen.log")
+	if err := os.WriteFile(logFile, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openPrivateLog(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("log mode = %o, want 600", got)
 	}
 }

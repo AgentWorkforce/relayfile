@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -151,8 +150,7 @@ func WriteToday(ctx context.Context, mountRoot string, src ChangeEventSource, pr
 		return TodayWriteResult{}, errors.New("digest: mount root is required")
 	}
 
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := publishDigestFile(localPath, filepath.Dir(localPath), ".today-*.md.tmp", content); err != nil {
+	if err := publishDigestFile(mountRoot, path, digestsDir, ".today-*.md.tmp", content); err != nil {
 		return TodayWriteResult{}, err
 	}
 	return TodayWriteResult{Path: path, Report: rep, Written: true}, nil

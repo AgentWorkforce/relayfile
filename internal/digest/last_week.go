@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -132,7 +131,6 @@ func WriteLastWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 		return LastWeekWriteResult{}, errors.New("digest: mount root is required")
 	}
 
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
 	existing, readErr := readDigestFile(mountRoot, path)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return LastWeekWriteResult{}, readErr
@@ -145,8 +143,7 @@ func WriteLastWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 		}
 	}
 
-	tmpDir := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(yesterdayTempDir))
-	if err := publishDigestFile(localPath, tmpDir, ".last-week-*.md.tmp", content); err != nil {
+	if err := publishDigestFile(mountRoot, path, yesterdayTempDir, ".last-week-*.md.tmp", content); err != nil {
 		return LastWeekWriteResult{}, err
 	}
 	return LastWeekWriteResult{

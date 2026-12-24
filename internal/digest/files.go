@@ -4,10 +4,14 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/agentworkforce/relayfile/internal/safefs"
 )
+
+// digestsDir is the mount-relative directory of the published digests.
+const digestsDir = "digests"
 
 // readDigestFile reads a mount-relative file. A path that resolves outside the
 // mount is reported as missing, so the writers replace a planted symlink with
@@ -20,14 +24,29 @@ func readDigestFile(mountRoot, relPath string) ([]byte, error) {
 	return data, err
 }
 
-// publishDigestFile atomically replaces localPath with content, staging it in
-// tmpDir so observers see either the old file or the new one. Both directories
-// are created when missing and must be on the same filesystem.
-func publishDigestFile(localPath, tmpDir, tmpPattern string, content []byte) error {
-	for _, dir := range []string{filepath.Dir(localPath), tmpDir} {
-		if err := safefs.MkdirShared(dir); err != nil {
-			return err
-		}
+// makeDigestDir creates a mount-relative directory and refuses one that a
+// symlink has redirected outside the mount.
+func makeDigestDir(mountRoot, relDir string) (string, error) {
+	root, name := filepath.Clean(mountRoot), filepath.FromSlash(relDir)
+	dir := filepath.Join(root, name)
+	if err := safefs.MkdirShared(dir); err != nil {
+		return "", err
+	}
+	return dir, safefs.CheckUnder(root, name)
+}
+
+// publishDigestFile atomically replaces the mount-relative relPath with
+// content, staging it in relTmpDir so observers see either the old file or the
+// new one. Missing directories are created.
+func publishDigestFile(mountRoot, relPath, relTmpDir, tmpPattern string, content []byte) error {
+	dir, err := makeDigestDir(mountRoot, path.Dir(relPath))
+	if err != nil {
+		return err
+	}
+	localPath := filepath.Join(dir, path.Base(relPath))
+	tmpDir, err := makeDigestDir(mountRoot, relTmpDir)
+	if err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(tmpDir, tmpPattern)
 	if err != nil {
