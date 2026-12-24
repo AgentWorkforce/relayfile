@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- `relayfile listen --run` no longer splices event values into the shell command. `{{path}}`, `{{event}}` and the other placeholders now expand to quoted `RELAYFILE_EVENT_*` variables, so text in a remote event cannot run as a command. Existing templates keep working inside single, double or no quotes. A template that hands a value to a second shell (`sh -c '… {{path}}'`, `eval`) is still unsafe; read the event from stdin there. Inside a here-document use the variable itself, for example `$RELAYFILE_EVENT_PATH`.
+- `relayfile listen --run` no longer splices event values into the shell command. `{{path}}`, `{{event}}` and the other placeholders now expand to quoted `RELAYFILE_EVENT_*` variables, so text in a remote event cannot run as a command. Existing templates keep working inside single, double or no quotes and in here-documents, except one with a quoted delimiter (`<<'EOF'`), where the shell expands nothing. A template that hands a value to a second shell (`sh -c '… {{path}}'`), to `eval` or to shell arithmetic (`$(( ))`) is still unsafe; read the event from stdin there.
 - Integration connect links open only when they are `http(s)` URLs.
 - CLI config, the private mount state file, the listen log and the installed service definition are now readable by their owner only. The mount directory and its `.relay/` contents keep their documented modes.
 - Files under a mount's `.relay/` directory and digests are no longer read through symlinks that point outside the mount.

@@ -8653,9 +8653,9 @@ Flags:
                        {{event}} (full JSON), and {{event_file}} (path to a
                        temp file holding the full JSON) as placeholders.
                        Values are passed as shell variables, so text in an
-                       event cannot run as a command. Inside a here-document
-                       use the variable itself, e.g. $RELAYFILE_EVENT_PATH. The
-                       full event is also piped to the command's stdin. Prefer
+                       event cannot run as a command. Placeholders are not
+                       expanded in a here-document with a quoted delimiter
+                       (<<'EOF'). The full event is also piped to the command's stdin. Prefer
                        stdin or {{event_file}} over {{event}} for large events:
                        a multi-MiB {{event}} can exceed the OS argument limit.
   --format text|json   output format when --run is not set (default: text)
@@ -9211,10 +9211,11 @@ var listenTemplateVars = []struct{ placeholder, env string }{
 // matches the quotes already open at the placeholder, so templates can keep
 // writing '... {{path}} ...'.
 //
-// The scan follows quotes, comments and command substitutions, not the whole
-// shell grammar. If it misjudges the context a value may be quoted wrongly,
-// but it still cannot run as code. Here-documents are not recognised; write
-// the variable itself ($RELAYFILE_EVENT_PATH) there.
+// The scan follows quotes, comments, command substitutions and here-documents,
+// not the whole shell grammar. If it misjudges the context a value may be
+// quoted wrongly, but it is still only ever the value of a variable. The shell
+// expands nothing in a here-document with a quoted delimiter (<<'EOF'), so
+// placeholders there are left as written.
 func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eventFile string) (string, []string) {
 	values := map[string]string{
 		"RELAYFILE_EVENT_PATH":     evt.Path,
@@ -9237,22 +9238,53 @@ func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eve
 	// A command substitution starts a fresh quoting context, even inside
 	// double quotes, so contexts nest.
 	type context struct {
-		quote  byte // open quote, or 0
-		opener byte // '(' for $(...), '`' for backticks, 0 at the top level
-		parens int  // unquoted parentheses open inside this context
+		quote    byte            // open quote, '<' for a here-document body, or 0
+		opener   byte            // '(' for $(...), '`' for backticks, 0 otherwise
+		parens   int             // unquoted parentheses open inside this context
+		arith    int             // parens depth of an open ((...)), where << is a shift
+		heredocs []listenHeredoc // announced on this line or being read
 	}
 	stack := []context{{}}
+	lineStart := false // at the start of a here-document line
 	var out strings.Builder
 scan:
 	for i := 0; i < len(tmpl); {
 		top := &stack[len(stack)-1]
+		if top.quote == '<' && lineStart {
+			lineStart = false
+			parent := &stack[len(stack)-2]
+			doc := parent.heredocs[0]
+			line, _, _ := strings.Cut(tmpl[i:], "\n")
+			word := line
+			if parent.opener == '`' {
+				word, _, _ = strings.Cut(word, "`")
+			}
+			end := len(word)
+			if doc.stripTabs {
+				word = strings.TrimLeft(word, "\t")
+			}
+			if word == doc.delimiter {
+				out.WriteString(tmpl[i : i+end])
+				i += end
+				parent.heredocs = parent.heredocs[1:]
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if doc.literal {
+				end = min(len(line)+1, len(tmpl)-i)
+				out.WriteString(tmpl[i : i+end])
+				i += end
+				lineStart = true
+				continue
+			}
+		}
 		for _, v := range listenTemplateVars {
 			if !strings.HasPrefix(tmpl[i:], v.placeholder) {
 				continue
 			}
 			ref := "${" + v.env + "}"
 			switch top.quote {
-			case '"':
+			case '"', '<':
 				out.WriteString(ref)
 			case '\'':
 				out.WriteString(`'"` + ref + `"'`)
@@ -9273,13 +9305,19 @@ scan:
 			width = 2
 		case strings.HasPrefix(tmpl[i:], "$("):
 			width = 2
-			stack = append(stack, context{opener: '('})
+			inner := context{opener: '('}
+			if strings.HasPrefix(tmpl[i:], "$((") {
+				inner.arith = 1
+			}
+			stack = append(stack, inner)
 		case c == '`':
 			if top.opener == '`' && top.quote == 0 {
 				stack = stack[:len(stack)-1]
 			} else {
 				stack = append(stack, context{opener: '`'})
 			}
+		case top.quote == '<':
+			lineStart = c == '\n'
 		case c == '"':
 			top.quote ^= '"'
 		case top.quote == '"':
@@ -9291,10 +9329,25 @@ scan:
 			} else {
 				width = len(tmpl) - i
 			}
+		case c == '\n' && len(top.heredocs) > 0:
+			stack = append(stack, context{quote: '<'})
+			lineStart = true
+		case strings.HasPrefix(tmpl[i:], "<<<"):
+			width = 3
+		case strings.HasPrefix(tmpl[i:], "<<") && top.arith == 0:
+			var doc listenHeredoc
+			doc, width = parseListenHeredoc(tmpl[i:])
+			top.heredocs = append(top.heredocs, doc)
 		case c == '(':
 			top.parens++
+			if top.arith == 0 && strings.HasPrefix(tmpl[i:], "((") {
+				top.arith = top.parens
+			}
 		case c == ')' && top.parens > 0:
 			top.parens--
+			if top.parens < top.arith {
+				top.arith = 0
+			}
 		case c == ')' && top.opener == '(':
 			stack = stack[:len(stack)-1]
 		}
@@ -9302,6 +9355,52 @@ scan:
 		i += width
 	}
 	return out.String(), env
+}
+
+// listenHeredoc is a here-document announced by << or <<-.
+type listenHeredoc struct {
+	delimiter string
+	stripTabs bool // <<- ignores leading tabs
+	literal   bool // a quoted delimiter turns off expansion in the body
+}
+
+// parseListenHeredoc reads the redirection at the start of s, which begins
+// with <<, and returns it with the number of bytes it takes up.
+func parseListenHeredoc(s string) (listenHeredoc, int) {
+	var doc listenHeredoc
+	i := 2
+	if i < len(s) && s[i] == '-' {
+		doc.stripTabs = true
+		i++
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	var word strings.Builder
+	var quote byte
+	for ; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote != 0:
+			word.WriteByte(c)
+		case c == '\'' || c == '"':
+			quote = c
+			doc.literal = true
+		case c == '\\' && i+1 < len(s):
+			i++
+			word.WriteByte(s[i])
+			doc.literal = true
+		case strings.IndexByte(" \t\n;|&()<>`", c) >= 0:
+			doc.delimiter = word.String()
+			return doc, i
+		default:
+			word.WriteByte(c)
+		}
+	}
+	doc.delimiter = word.String()
+	return doc, i
 }
 
 // maxRunListenCommandBytes caps the combined size of the expanded `--run`

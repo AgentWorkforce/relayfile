@@ -35,6 +35,44 @@ jobs:
       - name: Run Go tests
         run: go test ./...
 
+  go-postgres:
+    name: Go Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayfile
+          POSTGRES_PASSWORD: relayfile
+          POSTGRES_DB: relayfile
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relayfile -d relayfile"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      # The tests skip themselves without a DSN, so require passes and no skips.
+      - name: Run Postgres integration tests
+        shell: bash
+        env:
+          RELAYFILE_TEST_POSTGRES_DSN: postgres://relayfile:relayfile@localhost:5432/relayfile?sslmode=disable
+        run: |
+          go test ./internal/relayfile -run '^TestPostgresIntegration' -count=1 -v | tee postgres-tests.log
+          grep -q -- '^--- PASS' postgres-tests.log
+          ! grep -- '--- SKIP' postgres-tests.log
+
   go-build:
     name: Go Build
     runs-on: ubuntu-latest
