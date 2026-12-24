@@ -2,7 +2,7 @@ import { RelayFileClient } from './client.js';
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import * as tar from 'tar';
+import { createTarGz } from './tar-gz.js';
 
 interface BulkWriteResponseShape {
   written?: number;
@@ -589,48 +589,6 @@ function collectAllFiles(rootDir: string, excludeDirs: Set<string>): string[] {
   return files;
 }
 
-/**
- * Pack `files` (relative to `rootDir`) into an in-memory tar.gz.
- *
- * tar 8 reports a path it cannot archive (a file that no longer exists, a
- * symlink whose target is gone, a file swapped out mid-read) as a
- * `TAR_ENTRY_ERROR` warning and carries on without it; tar 7 rejected. A seed
- * that silently omits files it was asked to upload is worse than one that
- * fails, so the first such warning is turned back into a rejection. Other
- * warning codes (for example an unsupported entry type) stay non-fatal, as
- * they were under tar 7.
- */
-async function createTarBuffer(rootDir: string, files: string[]): Promise<Buffer> {
-  let entryError: Error | undefined;
-  const tarStream = tar.create(
-    {
-      gzip: true,
-      cwd: rootDir,
-      portable: true,
-      follow: true,
-      onwarn: (code, message, data) => {
-        if (code !== 'TAR_ENTRY_ERROR' || entryError) {
-          return;
-        }
-        // For a file system failure `data` is the original error (ENOENT, with
-        // `code` and `path`); for tar's own checks it is a plain detail object.
-        entryError =
-          data instanceof Error
-            ? data
-            : Object.assign(new Error(`tar seed failed: ${message}`), data);
-      },
-    },
-    files
-  );
-  // tar 8 returns a web ReadableStream; Response drains it without relying on
-  // the stream being async-iterable in the compile target's lib typings.
-  const archive = Buffer.from(await new Response(tarStream).arrayBuffer());
-  if (entryError) {
-    throw entryError;
-  }
-  return archive;
-}
-
 export async function seedWorkspaceTar(
   baseUrl: string,
   token: string,
@@ -650,7 +608,9 @@ export async function seedWorkspaceTar(
     return 0;
   }
 
-  const tarball = await createTarBuffer(rootDir, files);
+  // Rejects with the file system's error (for example ENOENT for a listed file
+  // that is gone, or a symlink whose target is) before anything is uploaded.
+  const tarball = await createTarGz(rootDir, files);
   // Detach into a plain Uint8Array view so we don't expose the underlying
   // Node Buffer pool through the request body.
   const body = new Uint8Array(tarball.buffer, tarball.byteOffset, tarball.byteLength).slice();

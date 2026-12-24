@@ -5,7 +5,7 @@ End-to-end examples showing how agents interact with the relayfile virtual files
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with the Compose plugin
-- Node.js 22+
+- Node.js 18+
 
 ```bash
 npm install @relayfile/sdk

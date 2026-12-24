@@ -33,7 +33,7 @@
     "cli"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=18"
   },
   "dependencies": {
     "@relayfile/sdk": "0.10.56"

@@ -6,11 +6,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Requires Node.js 22 or newer** (`engines.node` was `>=18`). `tar` is upgraded from 7.x to `^8.0.2` to clear the advisories against `tar` < 8.0.2, which have no patched 7.x release, and tar 8 itself requires Node 22. Node 18 and 20 are both past end of life.
-- `seedWorkspaceTar` behaves as before: a listed file that no longer exists, or a symlink whose target is gone, still fails the seed with the file system's `ENOENT` error before anything is uploaded. tar 8 on its own would only warn and upload an archive without that file, so the seeder turns that warning back into a failure.
-
 ### Added
 
 - File reads now use a configurable, byte-capped content-addressed cache (`readCache.maxBytes`, 32 MiB by default; `readCache: false` disables it), revalidate by echoing the server's opaque `ETag` verbatim in `If-None-Match`, and serve `304` responses from cached content. Only responses carrying both an `ETag` and a `contentHash` are cached (others always go to the server), and per-path metadata such as `revision` is kept separate from the deduplicated content bytes.
@@ -19,7 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Binary resolution (`resolveRelayfileBinary`, `platformBinaryName`, `genericBinaryName`, `findSourceCheckoutRoot`) and the Cloud sign-in preflight (`prepareCloudSession`, `announceSetupIntent`) now live here, moved out of the `relayfile` package's scripts. Both the `relayfile` bin shim and `agent-relay file` use these, so each exists once in the repo.
 - The `relayfile-cli` binary now ships as per-platform optional dependencies — `@relayfile/cli-darwin-arm64`, `@relayfile/cli-darwin-x64`, `@relayfile/cli-linux-arm64`, `@relayfile/cli-linux-x64`, `@relayfile/cli-win32-arm64`, `@relayfile/cli-win32-x64` — matching the existing `@relayfile/mount-*` packages. npm installs only the one matching the host, so there is no install-time download: installs work offline and in CI, and integrity comes from the registry. `resolveRelayfileBinary` looks there first, then falls back to the previous chain (`RELAYFILE_CLI_BIN`, the `relayfile` package's `bin/`, a source-checkout build, `go run`, `PATH`).
 
+### Changed
+
+- `@relayfile/sdk` no longer has any third-party runtime dependency: `tar` (with its transitive packages) and `ignore` are gone, which also clears the advisories against `tar` < 8.0.2 for everything that installs the SDK. `ignore` was never imported. `seedWorkspaceTar` keeps its signature and builds the gzipped tarball itself with `node:zlib`. The supported Node.js range is unchanged.
+- `seedWorkspaceTar` still fails the seed, before anything is uploaded, when a listed file no longer exists or a symlink's target is gone.
+- Archive entries now carry whole-second modification times.
+
 ### Fixed
+
+- `seedWorkspaceTar` now uploads every hard-linked file (previously all but the first were stored as link entries, which the import endpoint skips) and treats paths starting with `@` as files (previously they were opened as archives to include).
 
 - Retries use full jitter and treat `Retry-After` as a minimum delay instead of clamping it to the client backoff cap.
 

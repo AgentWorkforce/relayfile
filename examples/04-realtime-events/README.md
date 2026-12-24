@@ -13,7 +13,7 @@ Watch for file changes in a workspace using event polling.
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with the Compose plugin
-- Node.js 22+, `tsx`
+- Node.js 18+, `tsx`
 
 Start the local stack from the repo root before running this example:
 
