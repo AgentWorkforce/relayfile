@@ -13,7 +13,7 @@ The simplest relayfile example: connect to a workspace and read its contents.
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with the Compose plugin
-- Node.js 18+, `tsx`
+- Node.js 22+, `tsx`
 
 Start the local stack from the repo root before running this example:
 

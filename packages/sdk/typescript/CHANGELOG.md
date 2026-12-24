@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Requires Node.js 22 or newer** (`engines.node` was `>=18`). `tar` is upgraded from 7.x to `^8.0.2` to clear the advisories against `tar` < 8.0.2, which have no patched 7.x release, and tar 8 itself requires Node 22. Node 18 and 20 are both past end of life.
+- `seedWorkspaceTar` behaves as before: a listed file that no longer exists, or a symlink whose target is gone, still fails the seed with the file system's `ENOENT` error before anything is uploaded. tar 8 on its own would only warn and upload an archive without that file, so the seeder turns that warning back into a failure.
+
 ### Added
 
 - File reads now use a configurable, byte-capped content-addressed cache (`readCache.maxBytes`, 32 MiB by default; `readCache: false` disables it), revalidate by echoing the server's opaque `ETag` verbatim in `If-None-Match`, and serve `304` responses from cached content. Only responses carrying both an `ETag` and a `contentHash` are cached (others always go to the server), and per-path metadata such as `revision` is kept separate from the deduplicated content bytes.

@@ -15,7 +15,7 @@ Poll pending writebacks and push changes back to the external provider (GitHub).
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with the Compose plugin
-- Node.js 18+, `tsx`
+- Node.js 22+, `tsx`
 
 Start the local stack from the repo root before running this example:
 
