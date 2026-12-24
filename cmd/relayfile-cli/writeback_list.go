@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/agentworkforce/relayfile/internal/mountscope"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 const writebackListUsage = "usage: relayfile writeback list --state pending|dead [--workspace WS] [--json]"
@@ -113,7 +114,7 @@ func readPendingWritebackItems(workspaceID, localDir string) ([]writebackListIte
 			ReadOnly    bool   `json:"readonly"`
 		} `json:"files"`
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relayfile-mount-state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relayfile-mount-state.json")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []writebackListItem{}, nil
@@ -237,7 +238,7 @@ func writebackListReservedTopLevel(scopedChild bool, localRoot, name string) boo
 }
 
 func hashLocalWritebackFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- a regular file found by walking the user's own mount; only its hash is used
 	if err != nil {
 		return "", err
 	}

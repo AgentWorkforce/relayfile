@@ -26,6 +26,7 @@ import (
 	"github.com/agentworkforce/relayfile/internal/mountlease"
 	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/mountsync"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 const (
@@ -1127,7 +1128,7 @@ func startCheckpointMountProcess(ctx context.Context, config checkpointMountConf
 		return errors.New("resolve relayfile executable")
 	}
 	args := checkpointMountArgs(config)
-	cmd := exec.CommandContext(ctx, executable, append([]string{"mount"}, args...)...)
+	cmd := exec.CommandContext(ctx, executable, append([]string{"mount"}, args...)...) // #nosec G204 -- re-executes this binary (os.Executable) with arguments built by checkpointMountArgs
 	cmd.Env = checkpointSubprocessEnv(os.Environ())
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1330,46 +1331,24 @@ func checkpointHash(value string) string {
 }
 
 func ensureCheckpointLifecycleDir() error {
-	dir := checkpointLifecycleDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
-		return errors.New("checkpoint lifecycle directory is not a private real directory")
-	}
-	return nil
+	return ensureCheckpointDir(checkpointLifecycleDir(), "lifecycle")
 }
 
 func ensureCheckpointVerificationDir() error {
-	dir := checkpointVerificationDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
-		return errors.New("checkpoint verification directory is not a private real directory")
-	}
-	return nil
+	return ensureCheckpointDir(checkpointVerificationDir(), "verification")
 }
 
 func ensureCheckpointHandbackDir() error {
-	dir := checkpointHandbackDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	return ensureCheckpointDir(checkpointHandbackDir(), "handback")
+}
+
+func ensureCheckpointDir(dir, kind string) error {
+	if err := safefs.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
-		return errors.New("checkpoint handback directory is not a private real directory")
+		return fmt.Errorf("checkpoint %s directory is not a private real directory", kind)
 	}
 	return nil
 }
@@ -1420,7 +1399,7 @@ func loadCheckpointHandbackIfExists(handbackID string) (checkpointHandbackLifecy
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return state, false, errors.New("handback lifecycle is missing, non-regular, or not private")
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return state, false, err
 	}
@@ -1468,7 +1447,7 @@ func loadCheckpointVerificationIfExists(verificationID string) (checkpointVerifi
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return state, false, errors.New("verification lifecycle is missing, non-regular, or not private")
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return state, false, err
 	}
@@ -1549,7 +1528,7 @@ func loadCheckpointLifecycle(resumeID string) (checkpointLifecycleState, error) 
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return state, errors.New("resume lifecycle not found or not private")
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return state, err
 	}
@@ -1621,7 +1600,7 @@ func listCheckpointLifecycles() ([]checkpointLifecycleState, error) {
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 			return nil, fmt.Errorf("lifecycle %s is not a private regular file", entry.Name())
 		}
-		payload, err := os.ReadFile(path)
+		payload, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 		if err != nil {
 			return nil, err
 		}
@@ -1656,7 +1635,7 @@ func acquireCheckpointLifecycleLockContext(waitCtx context.Context, localRoot st
 	}
 	payload, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "nonce": nonce})
 	for {
-		file, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		file, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- hashed name in the private lifecycle directory, created exclusively
 		if err == nil {
 			if _, err := file.Write(payload); err != nil {
 				_ = file.Close()
@@ -1668,7 +1647,7 @@ func acquireCheckpointLifecycleLockContext(waitCtx context.Context, localRoot st
 				return nil, err
 			}
 			return func() {
-				current, _ := os.ReadFile(lockPath)
+				current, _ := safefs.ReadUnder(checkpointLifecycleDir(), filepath.Base(lockPath))
 				if subtle.ConstantTimeCompare(current, payload) == 1 {
 					_ = os.Remove(lockPath)
 				}
@@ -1680,7 +1659,7 @@ func acquireCheckpointLifecycleLockContext(waitCtx context.Context, localRoot st
 		var owner struct {
 			PID int `json:"pid"`
 		}
-		current, _ := os.ReadFile(lockPath)
+		current, _ := safefs.ReadUnder(checkpointLifecycleDir(), filepath.Base(lockPath))
 		if json.Unmarshal(current, &owner) == nil && processAlive(owner.PID) {
 			if !wait {
 				return nil, fmt.Errorf("checkpoint lifecycle is active in pid %d", owner.PID)

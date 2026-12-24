@@ -16,7 +16,6 @@ import (
 	"io"
 	"log"
 	"math"
-	mathrand "math/rand/v2"
 	"mime"
 	"net/http"
 	"net/url"
@@ -38,11 +37,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentworkforce/relayfile/internal/delegatedauth"
+	"github.com/agentworkforce/relayfile/internal/jitter"
 	"github.com/agentworkforce/relayfile/internal/mountlease"
 	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/mountstate"
 	"github.com/agentworkforce/relayfile/internal/mountsync"
 	"github.com/agentworkforce/relayfile/internal/relayfile"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 	"github.com/agentworkforce/relayfile/internal/writeback"
 	"github.com/fsnotify/fsnotify"
 	"nhooyr.io/websocket"
@@ -1317,6 +1318,13 @@ func agentRelayBinary() (bin string, origin string) {
 	return "agent-relay", "PATH"
 }
 
+// agentRelayCommand builds a call to the agent-relay CLI. Arguments go
+// straight to the process, never through a shell.
+func agentRelayCommand(ctx context.Context, args ...string) *exec.Cmd {
+	bin, _ := agentRelayBinary()
+	return exec.CommandContext(ctx, bin, args...) // #nosec G204 -- the binary is agent-relay from PATH or the user's own override variable
+}
+
 func agentRelayCLIProbeError(bin, origin string, args []string, detail string) error {
 	probed := strings.Join(append([]string{"agent-relay"}, args...), " ")
 	hint := fmt.Sprintf("Run `npm install -g agent-relay@%s`, or point %s at the agent-relay CLI.", minAgentRelayCLIVersion, agentRelayCLIOverrideEnv)
@@ -1338,7 +1346,7 @@ func ensureAgentRelayCLICompatible() error {
 	bin, origin := agentRelayBinary()
 	ctx, cancel := context.WithTimeout(context.Background(), agentRelayCLIProbeTimeout)
 	defer cancel()
-	versionOutput, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	versionOutput, err := agentRelayCommand(ctx, "--version").CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(versionOutput))
 		if detail == "" {
@@ -1364,7 +1372,7 @@ func ensureAgentRelayCLICompatible() error {
 		{"workspace", "switch", "--help"},
 	} {
 		probeCtx, probeCancel := context.WithTimeout(context.Background(), agentRelayCLIProbeTimeout)
-		output, err := exec.CommandContext(probeCtx, bin, args...).CombinedOutput()
+		output, err := agentRelayCommand(probeCtx, args...).CombinedOutput()
 		probeCancel()
 		if err != nil {
 			detail := strings.TrimSpace(string(output))
@@ -1437,8 +1445,7 @@ func runAgentRelayJSON(args []string, out any) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	bin, _ := agentRelayBinary()
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := agentRelayCommand(ctx, args...)
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		return fmt.Errorf("agent-relay %s timed out; run 'agent-relay cloud login' and try again", strings.Join(args, " "))
@@ -1467,10 +1474,9 @@ func runAgentRelayLogin(stdin io.Reader, stdout io.Writer, noOpen bool) error {
 		// cloud preflight does for --no-open.
 		args = append(args, "--device")
 	}
-	bin, _ := agentRelayBinary()
 	// No deadline: this is the interactive browser login, and the user may
 	// legitimately take minutes at the consent screen.
-	cmd := exec.CommandContext(context.Background(), bin, args...)
+	cmd := agentRelayCommand(context.Background(), args...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
@@ -1606,7 +1612,7 @@ func activeWorkspaceKeyFromAgentRelayStore() string {
 		}
 		dir = filepath.Join(home, ".agentworkforce", "relay")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "workspaces.json"))
+	data, err := os.ReadFile(filepath.Join(dir, "workspaces.json")) // #nosec G304 -- fixed filename in the user's own agent-relay home
 	if err != nil {
 		return ""
 	}
@@ -1979,7 +1985,7 @@ func writeIntegrationCatalogCache(entry integrationCatalogCacheEntry) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomically(integrationCatalogCachePath(entry.APIURL), payload, 0o644)
+	return writeFileAtomically(integrationCatalogCachePath(entry.APIURL), payload, 0o600)
 }
 
 func invalidateIntegrationCatalogCache() {
@@ -2215,24 +2221,25 @@ func classifyMountRootKind(info os.FileInfo) string {
 }
 
 func ensureMirrorLayout(localDir string) error {
-	if err := os.MkdirAll(localDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(localDir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, mountscope.DigestsTopLevel), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localDir, mountscope.DigestsTopLevel)); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, mountscope.SkillsTopLevel), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localDir, mountscope.SkillsTopLevel)); err != nil {
 		return err
 	}
 	skillPath := filepath.Join(localDir, mountscope.SkillsTopLevel, "activity-summary.md")
 	skillContent := []byte(activitySummarySkillMarkdown)
-	if current, err := os.ReadFile(skillPath); err == nil {
+	if current, err := safefs.ReadUnder(localDir, mountscope.SkillsTopLevel, "activity-summary.md"); err == nil {
 		if !bytes.Equal(current, skillContent) {
 			if err := writeFileAtomically(skillPath, skillContent, 0o644); err != nil {
 				return err
 			}
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, safefs.ErrOutsideRoot) {
+		// A symlink pointing out of the mount is replaced, not read through.
 		if err := writeFileAtomically(skillPath, skillContent, 0o644); err != nil {
 			return err
 		}
@@ -2365,7 +2372,7 @@ func removeGeneratedScopedCatalogArtifact(path string, expected []byte) error {
 		}
 		return err
 	}
-	payload, err := os.ReadFile(quarantinePath)
+	payload, err := os.ReadFile(quarantinePath) // #nosec G304 -- unique name this function just generated; the content is only compared with a constant
 	if err != nil {
 		return fmt.Errorf("inspect quarantined generated artifact %s: %w", quarantinePath, err)
 	}
@@ -2397,16 +2404,16 @@ func removeGeneratedScopedCatalogArtifact(path string, expected []byte) error {
 // Scoped children must not receive mirror-root artifacts such as digests or
 // skills because those paths would become remote content inside the subtree.
 func ensureMountRuntimeLayout(localDir string) error {
-	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localDir, mountscope.RuntimeTopLevel)); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "integrations"), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localDir, mountscope.RuntimeTopLevel, "integrations")); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "disconnected"), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localDir, mountscope.RuntimeTopLevel, "disconnected")); err != nil {
 		return err
 	}
-	return os.MkdirAll(filepath.Join(localDir, mountscope.RuntimeTopLevel, "conflicts"), 0o755)
+	return safefs.MkdirShared(filepath.Join(localDir, mountscope.RuntimeTopLevel, "conflicts"))
 }
 
 const activitySummarySkillMarkdown = `# activity-summary
@@ -4653,7 +4660,7 @@ func hasExistingMountState(record workspaceRecord, localDir string) (bool, error
 }
 
 func privateMountStateMatchesRecord(statePath string, record workspaceRecord, localDir string) (belongs, attributable bool, err error) {
-	payload, err := os.ReadFile(statePath)
+	payload, err := safefs.ReadUnder(filepath.Dir(statePath), filepath.Base(statePath))
 	if err != nil {
 		return false, false, fmt.Errorf("read private mount state identity %s: %w", statePath, err)
 	}
@@ -4779,7 +4786,7 @@ func acquireMountStartLock(localDir string) (func(), error) {
 		return nil, fmt.Errorf("mount-start lock directory %s is not owned securely by the current user", lockDir)
 	}
 	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- hashed name in a lock directory verified above to be private to this user
 	if err != nil {
 		return nil, fmt.Errorf("open mount-start lock: %w", err)
 	}
@@ -5459,7 +5466,7 @@ func writeWritebackPushReceipt(mountRoot string, receipt writebackPushReceipt) e
 	}
 	outboxRoot := filepath.Join(mountRoot, ".relay", "outbox")
 	for _, dir := range []string{"pending", "acked", "failed"} {
-		if err := os.MkdirAll(filepath.Join(outboxRoot, dir), 0o755); err != nil {
+		if err := safefs.MkdirShared(filepath.Join(outboxRoot, dir)); err != nil {
 			return err
 		}
 	}
@@ -5722,7 +5729,7 @@ func runWritebackRetry(args []string, stdout io.Writer) error {
 		return fmt.Errorf("unknown dead-letter op %q: workspace %s has no local mirror", op, workspaceID)
 	}
 	recordPath := filepath.Join(deadLetterDirFor(record.LocalDir), op+".json")
-	payload, err := os.ReadFile(recordPath)
+	payload, err := safefs.ReadUnder(deadLetterDirFor(record.LocalDir), op+".json")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("unknown dead-letter op %q", op)
@@ -5847,7 +5854,7 @@ func readDeadLetterRecords(localDir string) ([]deadLetterRecord, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), ".error.json") {
 			continue
 		}
-		payload, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		payload, err := safefs.ReadUnder(dir, entry.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -5964,7 +5971,7 @@ func buildWritebackStatusReport(workspaceID, localDir string) (writebackStatusRe
 }
 
 func readWritebackState(localDir string) (syncStateFile, error) {
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return syncStateFile{}, nil
@@ -6100,7 +6107,7 @@ func readMountRemoteRoot(localDir string) string {
 	if strings.TrimSpace(localDir) == "" {
 		return "/"
 	}
-	data, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	data, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return "/"
 	}
@@ -6218,7 +6225,7 @@ func refreshDeadLetterMirror(record workspaceRecord, serverOverride, tokenOverri
 	}
 
 	dir := deadLetterDirFor(record.LocalDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safefs.MkdirShared(dir); err != nil {
 		return err
 	}
 
@@ -6584,8 +6591,7 @@ func runWorkspaceUse(args []string, stdout io.Writer) error {
 	if err := ensureAgentRelayCLICompatible(); err != nil {
 		return err
 	}
-	agentRelayBin, _ := agentRelayBinary()
-	cmd := exec.Command(agentRelayBin, "workspace", "switch", fs.Arg(0))
+	cmd := agentRelayCommand(context.Background(), "workspace", "switch", fs.Arg(0))
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
 	if err := cmd.Run(); err != nil {
@@ -7052,7 +7058,7 @@ func installWorkspaceView(localDir, target string, replace bool) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(localDir), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(localDir)); err != nil {
 		return err
 	}
 	return os.Symlink(target, localDir)
@@ -7279,11 +7285,11 @@ func readWritebackStateBestEffort(localDir string) syncStateFile {
 }
 
 func readLocalMountCursorHealth(localDir string) (stuckCount int, backlogDraining bool) {
-	for _, path := range []string{
-		filepath.Join(localDir, ".relayfile-mount-state.json"),
-		filepath.Join(localDir, mountsync.DefaultMountStateDirName, "state.json"),
+	for _, name := range []string{
+		".relayfile-mount-state.json",
+		filepath.Join(mountsync.DefaultMountStateDirName, "state.json"),
 	} {
-		payload, err := os.ReadFile(path)
+		payload, err := safefs.ReadUnder(localDir, name)
 		if err != nil {
 			continue
 		}
@@ -8253,7 +8259,7 @@ func oneShotBusyRetryDelay(attempt int, retryAfter time.Duration) time.Duration 
 	if delay > oneShotBusyRetryMaxDelay {
 		delay = oneShotBusyRetryMaxDelay
 	}
-	delay += time.Duration(mathrand.Int64N(int64(delay)/4 + 1))
+	delay += jitter.UpTo(delay / 4)
 	if delay > oneShotBusyRetryMaxDelay {
 		delay = oneShotBusyRetryMaxDelay
 	}
@@ -8645,7 +8651,9 @@ Flags:
   --run CMD            shell command to execute per matching event.
                        Use {{path}}, {{type}}, {{provider}}, {{revision}},
                        {{event}} (full JSON), and {{event_file}} (path to a
-                       temp file holding the full JSON) as placeholders. The
+                       temp file holding the full JSON) as placeholders.
+                       Values are passed as shell variables, so text in an
+                       event cannot run as a command. The
                        full event is also piped to the command's stdin. Prefer
                        stdin or {{event_file}} over {{event}} for large events:
                        a multi-MiB {{event}} can exceed the OS argument limit.
@@ -8967,7 +8975,7 @@ func runListen(args []string, stdout io.Writer) error {
 		if !everConnected && result.status != http.StatusTooManyRequests && result.status != http.StatusServiceUnavailable {
 			return fmt.Errorf("connect to event stream: %w", err)
 		}
-		delay := time.Duration(mathrand.Float64() * float64(backoff))
+		delay := jitter.UpTo(backoff)
 		if result.retryAfter > delay {
 			delay = result.retryAfter
 		}
@@ -9148,12 +9156,12 @@ func spawnBackgroundListenProcess(originalArgs []string, logFile string) error {
 		return err
 	}
 	childArgs := append([]string{"listen"}, backgroundListenChildArgs(originalArgs)...)
-	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- fixed path in the user's config directory
 	if err != nil {
 		return err
 	}
 	defer logHandle.Close()
-	cmd := exec.Command(executable, childArgs...)
+	cmd := exec.Command(executable, childArgs...) // #nosec G204 -- re-executes this binary (os.Executable) with the user's own arguments
 	cmd.Stdout = logHandle
 	cmd.Stderr = logHandle
 	if err := configureDetachedProcess(cmd); err != nil {
@@ -9169,19 +9177,82 @@ func spawnBackgroundListenProcess(originalArgs []string, logFile string) error {
 	return nil
 }
 
-func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eventFile string) string {
-	return strings.NewReplacer(
-		"{{path}}", evt.Path,
-		"{{type}}", evt.Type,
-		"{{provider}}", evt.Provider,
-		"{{revision}}", evt.Revision,
-		"{{event_file}}", eventFile,
-		"{{event}}", string(raw),
-	).Replace(tmpl)
+// listenTemplateVars maps each --run placeholder to the environment variable
+// that carries its value.
+var listenTemplateVars = []struct{ placeholder, env string }{
+	{"{{path}}", "RELAYFILE_EVENT_PATH"},
+	{"{{type}}", "RELAYFILE_EVENT_TYPE"},
+	{"{{provider}}", "RELAYFILE_EVENT_PROVIDER"},
+	{"{{revision}}", "RELAYFILE_EVENT_REVISION"},
+	{"{{event_file}}", "RELAYFILE_EVENT_FILE"},
+	{"{{event}}", "RELAYFILE_EVENT_JSON"},
 }
 
-// maxRunListenCommandBytes caps the size of the expanded `--run` command
-// string. A single argv entry is limited by the OS (Linux MAX_ARG_STRLEN is
+// listenExpandTemplate turns a --run template into a shell command plus the
+// environment it needs. Event values come from remote providers (an issue
+// title can end up in a path), so they never become part of the shell source:
+// each placeholder is replaced with a quoted reference to a variable, and the
+// shell does not re-parse the result of expanding a variable. The quoting
+// matches the quotes already open at the placeholder, so templates can keep
+// writing '... {{path}} ...'.
+//
+// The quote tracking is a simple scan. If it misjudges unusual nesting the
+// value may be quoted wrongly, but it still cannot run as code.
+func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eventFile string) (string, []string) {
+	values := map[string]string{
+		"RELAYFILE_EVENT_PATH":     evt.Path,
+		"RELAYFILE_EVENT_TYPE":     evt.Type,
+		"RELAYFILE_EVENT_PROVIDER": evt.Provider,
+		"RELAYFILE_EVENT_REVISION": evt.Revision,
+		"RELAYFILE_EVENT_FILE":     eventFile,
+		"RELAYFILE_EVENT_JSON":     string(raw),
+	}
+	var out strings.Builder
+	var env []string
+	used := map[string]bool{}
+	var quote byte
+scan:
+	for i := 0; i < len(tmpl); {
+		for _, v := range listenTemplateVars {
+			if !strings.HasPrefix(tmpl[i:], v.placeholder) {
+				continue
+			}
+			ref := "${" + v.env + "}"
+			switch quote {
+			case '"':
+				out.WriteString(ref)
+			case '\'':
+				out.WriteString(`'"` + ref + `"'`)
+			default:
+				out.WriteString(`"` + ref + `"`)
+			}
+			if !used[v.env] {
+				used[v.env] = true
+				env = append(env, v.env+"="+values[v.env])
+			}
+			i += len(v.placeholder)
+			continue scan
+		}
+		c := tmpl[i]
+		if c == '\\' && quote != '\'' && i+1 < len(tmpl) {
+			out.WriteString(tmpl[i : i+2])
+			i += 2
+			continue
+		}
+		switch {
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case quote == c:
+			quote = 0
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String(), env
+}
+
+// maxRunListenCommandBytes caps the combined size of the expanded `--run`
+// command and the event values it uses. A single argv or environment entry is limited by the OS (Linux MAX_ARG_STRLEN is
 // 128 KiB); inlining a multi-MiB event via {{event}} would otherwise make the
 // `sh -c` exec fail with E2BIG. Well under that limit, with headroom.
 const maxRunListenCommandBytes = 100 * 1024
@@ -9224,15 +9295,20 @@ func runListenCommand(rootCtx context.Context, runCmd string, evt listenEvent, r
 		return
 	}
 
-	expanded := listenExpandTemplate(runCmd, evt, raw, eventFile)
-	if len(expanded) > maxRunListenCommandBytes {
+	expanded, env := listenExpandTemplate(runCmd, evt, raw, eventFile)
+	size := len(expanded)
+	for _, entry := range env {
+		size += len(entry)
+	}
+	if size > maxRunListenCommandBytes {
 		fmt.Fprintf(os.Stderr,
 			"run skipped for %s: expanded --run command is %d bytes (limit %d) — the event is too large to inline via {{event}}. Read it from the handler's stdin, or reference {{event_file}} instead.\n",
-			evt.Path, len(expanded), maxRunListenCommandBytes)
+			evt.Path, size, maxRunListenCommandBytes)
 		return
 	}
 
-	cmd := exec.CommandContext(rootCtx, "sh", "-c", expanded)
+	cmd := exec.CommandContext(rootCtx, "sh", "-c", expanded) // #nosec G204 -- running the user's own --run command is the feature; event values reach it only as environment variables
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin = bytes.NewReader(raw)
 	cmd.Stdout = stdout
 	cmd.Stderr = os.Stderr
@@ -9368,7 +9444,7 @@ func supervisorInstallSystemd(executable string, listenArgs []string, logFile st
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(unitPath)); err != nil {
 		return fmt.Errorf("create systemd user unit dir: %w", err)
 	}
 
@@ -9394,7 +9470,7 @@ StandardError=append:%s
 WantedBy=default.target
 `, execStart, logFile, logFile)
 
-	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+	if err := safefs.WritePrivate(unitPath, []byte(unit)); err != nil {
 		return fmt.Errorf("write unit file: %w", err)
 	}
 	fmt.Fprintf(stdout, "Wrote %s\n", unitPath)
@@ -9403,7 +9479,7 @@ WantedBy=default.target
 		{"--user", "daemon-reload"},
 		{"--user", "enable", "--now", supervisorServiceName},
 	} {
-		cmd := exec.Command("systemctl", args...)
+		cmd := exec.Command("systemctl", args...) // #nosec G204 -- every argument is one of the constants above
 		cmd.Stdout = stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -9415,12 +9491,16 @@ WantedBy=default.target
 	return nil
 }
 
+func launchctlPlistCommand(verb, plistPath string) *exec.Cmd {
+	return exec.Command("launchctl", verb, "-w", plistPath) // #nosec G204 -- fixed binary; verb is load or unload, and plistPath is a fixed name under the user's LaunchAgents directory
+}
+
 func supervisorInstallLaunchd(executable string, listenArgs []string, logFile string, stdout io.Writer) error {
 	plistPath, err := supervisorLaunchdPlistPath()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(plistPath)); err != nil {
 		return fmt.Errorf("create LaunchAgents dir: %w", err)
 	}
 
@@ -9454,16 +9534,16 @@ func supervisorInstallLaunchd(executable string, listenArgs []string, logFile st
 </plist>
 `, supervisorLaunchdLabel, argElems.String(), plistEscapeXML(logFile), plistEscapeXML(logFile))
 
-	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+	if err := safefs.WritePrivate(plistPath, []byte(plist)); err != nil {
 		return fmt.Errorf("write plist: %w", err)
 	}
 	fmt.Fprintf(stdout, "Wrote %s\n", plistPath)
 
 	// Unload first in case an old version is loaded.
-	unload := exec.Command("launchctl", "unload", "-w", plistPath)
+	unload := launchctlPlistCommand("unload", plistPath)
 	_ = unload.Run()
 
-	load := exec.Command("launchctl", "load", "-w", plistPath)
+	load := launchctlPlistCommand("load", plistPath)
 	load.Stdout = stdout
 	load.Stderr = os.Stderr
 	if err := load.Run(); err != nil {
@@ -9486,14 +9566,10 @@ func supervisorUninstall(stdout io.Writer) error {
 }
 
 func supervisorUninstallSystemd(stdout io.Writer) error {
-	for _, args := range [][]string{
-		{"--user", "disable", "--now", supervisorServiceName},
-	} {
-		cmd := exec.Command("systemctl", args...)
-		cmd.Stdout = stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Run() // best-effort; unit may not be loaded
-	}
+	cmd := exec.Command("systemctl", "--user", "disable", "--now", supervisorServiceName)
+	cmd.Stdout = stdout
+	cmd.Stderr = os.Stderr
+	_ = cmd.Run() // best-effort; unit may not be loaded
 	unitPath, err := supervisorSystemdUnitPath()
 	if err != nil {
 		return err
@@ -9511,7 +9587,7 @@ func supervisorUninstallLaunchd(stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	unload := exec.Command("launchctl", "unload", "-w", plistPath)
+	unload := launchctlPlistCommand("unload", plistPath)
 	unload.Stdout = stdout
 	unload.Stderr = os.Stderr
 	_ = unload.Run() // best-effort
@@ -9788,10 +9864,10 @@ func runRead(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	outputPath := strings.TrimSpace(*output)
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(outputPath)); err != nil {
 		return err
 	}
-	return os.WriteFile(outputPath, content, 0o644)
+	return os.WriteFile(outputPath, content, 0o644) // #nosec G306 -- the user chose this destination with --output; like any download it follows their umask
 }
 
 func runSeed(args []string, stdout io.Writer) error {
@@ -9906,10 +9982,10 @@ func runExport(args []string, stdout io.Writer) error {
 		_, err = stdout.Write(body)
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(*output), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(*output)); err != nil {
 		return err
 	}
-	return os.WriteFile(*output, body, 0o644)
+	return os.WriteFile(*output, body, 0o644) // #nosec G306 -- the user chose this destination with --output; like any download it follows their umask
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) error {
@@ -10072,7 +10148,7 @@ func readPersistedStallReason(localDir string) string {
 	if localDir == "" {
 		return ""
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return ""
 	}
@@ -10307,14 +10383,21 @@ func runLogs(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// openBrowser opens a link returned by the server. The platform openers also
+// launch files and registered applications, so only absolute web URLs pass.
 func openBrowser(targetURL string) error {
+	parsed, err := url.Parse(targetURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return errors.New("refusing to open a link that is not an http(s) URL")
+	}
+	targetURL = parsed.String()
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", targetURL).Start()
+		return exec.Command("open", targetURL).Start() // #nosec G204 -- fixed binary; the argument was checked above to be an http(s) URL
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start() // #nosec G204 -- fixed binary; the argument was checked above to be an http(s) URL
 	default:
-		return exec.Command("xdg-open", targetURL).Start()
+		return exec.Command("xdg-open", targetURL).Start() // #nosec G204 -- fixed binary; the argument was checked above to be an http(s) URL
 	}
 }
 
@@ -10465,7 +10548,7 @@ func collectSeedFiles(root string, stdout io.Writer) ([]bulkWriteFile, error) {
 	}
 	files := make([]bulkWriteFile, 0, len(paths))
 	for idx, path := range paths {
-		content, err := os.ReadFile(path)
+		content, err := os.ReadFile(path) // #nosec G304 -- a regular file found by walking the directory the user asked to seed
 		if err != nil {
 			return nil, err
 		}
@@ -10999,8 +11082,7 @@ func readMountedJSON(remotePath string, out any) bool {
 	if !ok || strings.TrimSpace(record.LocalDir) == "" {
 		return false
 	}
-	localPath := filepath.Join(record.LocalDir, filepath.FromSlash(strings.TrimPrefix(remotePath, "/")))
-	payload, err := os.ReadFile(localPath)
+	payload, err := safefs.ReadUnder(record.LocalDir, filepath.FromSlash(strings.TrimPrefix(remotePath, "/")))
 	if err != nil {
 		return false
 	}
@@ -11540,7 +11622,7 @@ func withDelegatedCredentialsLock(path string, fn func() error) error {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- sibling of the credential file the operator configured
 	if err != nil {
 		return err
 	}
@@ -11632,7 +11714,7 @@ func workspacesPath() string {
 }
 
 func ensureConfigDir() error {
-	return os.MkdirAll(configDir(), 0o755)
+	return safefs.MkdirPrivate(configDir())
 }
 
 func saveCredentials(creds credentials) error {
@@ -11767,7 +11849,7 @@ func saveWorkspaceCatalog(catalog workspaceCatalog) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return writeFileAtomically(workspacesPath(), payload, 0o644)
+	return writeFileAtomically(workspacesPath(), payload, 0o600)
 }
 
 func setDefaultWorkspace(name string) (workspaceRecord, error) {
@@ -12462,7 +12544,7 @@ func buildSyncStateSnapshot(status syncStatusResponse, workspaceID, mode string,
 	if strings.TrimSpace(localDir) != "" {
 		localState = readWritebackStateBestEffort(localDir)
 		pendingConflicts = countFilesInDir(filepath.Join(localDir, ".relay", "conflicts"))
-		deniedPaths = countLines(filepath.Join(localDir, ".relay", "permissions-denied.log"))
+		deniedPaths = countLines(localDir, ".relay", "permissions-denied.log")
 	}
 	snapshot := syncStateFile{
 		WorkspaceID:                  workspaceID,
@@ -12536,7 +12618,7 @@ func readBootstrapStatus(localDir string) *syncStateBootstrap {
 	if localDir == "" {
 		return nil
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return nil
 	}
@@ -12557,7 +12639,7 @@ func readGuardCounters(localDir string) *syncStateGuards {
 	if localDir == "" {
 		return nil
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return nil
 	}
@@ -12714,7 +12796,7 @@ func countDirtyTrackedFiles(localDir string) int {
 			Dirty bool `json:"dirty"`
 		} `json:"files"`
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relayfile-mount-state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relayfile-mount-state.json")
 	if err != nil {
 		return 0
 	}
@@ -12751,8 +12833,8 @@ func countFilesInDir(dir string) int {
 	return count
 }
 
-func countLines(path string) int {
-	payload, err := os.ReadFile(path)
+func countLines(root string, elem ...string) int {
+	payload, err := safefs.ReadUnder(root, elem...)
 	if err != nil || len(payload) == 0 {
 		return 0
 	}
@@ -12808,7 +12890,7 @@ func readDaemonPIDStateFile(pidFile string) (daemonPIDState, bool) {
 	if strings.TrimSpace(pidFile) == "" {
 		return daemonPIDState{}, false
 	}
-	payload, err := os.ReadFile(pidFile)
+	payload, err := os.ReadFile(pidFile) // #nosec G304 -- the mount default or the operator's --pid-file; only the parsed fields are used
 	if err != nil {
 		return daemonPIDState{}, false
 	}
@@ -13515,7 +13597,11 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 func writeFileAtomically(path string, payload []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	mkdir := safefs.MkdirShared
+	if perm&0o077 == 0 {
+		mkdir = safefs.MkdirPrivate
+	}
+	if err := mkdir(filepath.Dir(path)); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
@@ -13906,7 +13992,7 @@ func writeDeadLetterWriteback(localDir string, sample writebackFailureSample, at
 		return err
 	}
 	dir := deadLetterDirFor(localDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safefs.MkdirShared(dir); err != nil {
 		return err
 	}
 	payloadPath := filepath.Join(dir, opID+".json")
@@ -14269,7 +14355,7 @@ const (
 
 // startupSplaySample draws the uniform sample for the startup splay; tests pin
 // it so a wait can be asserted without depending on a random draw.
-var startupSplaySample = mathrand.Float64
+var startupSplaySample = jitter.Float64
 
 func clampStartupJitter(value time.Duration) time.Duration {
 	if value < 0 {
@@ -14347,12 +14433,12 @@ func spawnBackgroundMountProcess(originalArgs, resolvedRemotePaths []string, loc
 	filteredArgs := resolvedBackgroundMountArgs(originalArgs, resolvedRemotePaths)
 	childArgs := append([]string{"mount"}, filteredArgs...)
 	childArgs = append(childArgs, "--daemonized", "--pid-file", pidFile, "--log-file", logFile)
-	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logHandle, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644) // #nosec G302 G304 -- .relay/mount.log is a documented mount file that agents read; its path is the mount default or the operator's --log-file
 	if err != nil {
 		return err
 	}
 	defer logHandle.Close()
-	cmd := exec.Command(executable, childArgs...)
+	cmd := exec.Command(executable, childArgs...) // #nosec G204 -- re-executes this binary (os.Executable) with the user's own arguments
 	cmd.Stdout = logHandle
 	cmd.Stderr = logHandle
 	if err := configureDetachedProcess(cmd); err != nil {
@@ -14397,7 +14483,7 @@ func writeDaemonPIDStateIfAbsent(path string, state daemonPIDState) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("empty daemon pid file path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(path)); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(state, "", "  ")
@@ -14405,7 +14491,7 @@ func writeDaemonPIDStateIfAbsent(path string, state daemonPIDState) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) // #nosec G302 G304 -- the pid file is a documented mount file read by other local tools; its path is the mount default or the operator's --pid-file
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil
@@ -14948,7 +15034,7 @@ func runMountLoopWithAuthLock(rootCtx context.Context, syncer *mountsync.Syncer,
 		return initialErr
 	}
 
-	timer := time.NewTimer(jitteredIntervalWithSample(interval, intervalJitter, mathrand.Float64()))
+	timer := time.NewTimer(jitteredIntervalWithSample(interval, intervalJitter, jitter.Float64()))
 	defer timer.Stop()
 	wsTicker := time.NewTicker(mountsync.DefaultWebSocketMaintenanceEvery)
 	defer wsTicker.Stop()
@@ -15008,7 +15094,7 @@ func runMountLoopWithAuthLock(rootCtx context.Context, syncer *mountsync.Syncer,
 					writeSnapshot()
 				}
 			}
-			timer.Reset(jitteredIntervalWithSample(interval, intervalJitter, mathrand.Float64()))
+			timer.Reset(jitteredIntervalWithSample(interval, intervalJitter, jitter.Float64()))
 		}
 	}
 }

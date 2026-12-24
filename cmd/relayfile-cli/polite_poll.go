@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
-	mathrand "math/rand/v2"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/jitter"
 )
 
 // Polling discipline for the mount daemon's status / ingress pollers.
@@ -217,8 +218,8 @@ func applyJitter(d time.Duration, fraction float64) time.Duration {
 	if fraction > 1 {
 		fraction = 1
 	}
-	// mathrand.Float64() is in [0, 1); map to [-fraction, +fraction].
-	delta := (mathrand.Float64()*2 - 1) * fraction
+	// jitter.Float64() is in [0, 1); map to [-fraction, +fraction].
+	delta := (jitter.Float64()*2 - 1) * fraction
 	out := time.Duration(float64(d) * (1 + delta))
 	if out < time.Millisecond {
 		return time.Millisecond
