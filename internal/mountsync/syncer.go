@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand"
 	"mime"
 	"net"
 	"net/http"
@@ -35,9 +34,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/agentworkforce/relayfile/internal/digest"
+	"github.com/agentworkforce/relayfile/internal/jitter"
 	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/mountstate"
 	"github.com/agentworkforce/relayfile/internal/relayfile"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 	"github.com/fsnotify/fsnotify"
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
@@ -2531,22 +2532,22 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 			scopes = parseScopesFromJWT(httpClient.token)
 		}
 	}
-	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+	if err := safefs.MkdirShared(localRoot); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(localRoot, ".relay"), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Join(localRoot, ".relay")); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(conflictsDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(conflictsDir); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(resolvedConflictsDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(resolvedConflictsDir); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(mountShadowDir, 0o755); err != nil {
+	if err := safefs.MkdirPrivate(mountShadowDir); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(deadLetterDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(deadLetterDir); err != nil {
 		return nil, err
 	}
 	if opts.ValidateState && !statePath.Override {
@@ -2559,7 +2560,7 @@ func NewSyncer(client RemoteClient, opts SyncerOptions) (*Syncer, error) {
 		}
 	}
 	for _, dir := range []string{outboxDir, filepath.Join(outboxDir, "pending"), filepath.Join(outboxDir, "acked"), filepath.Join(outboxDir, "failed")} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := safefs.MkdirShared(dir); err != nil {
 			return nil, err
 		}
 	}
@@ -3728,7 +3729,7 @@ func (s *Syncer) assertManagedCheckpointRoot() error {
 	if err != nil || !private.Mode().IsRegular() {
 		return fmt.Errorf("%w: private mount state is missing", ErrCheckpointUnmanagedRoot)
 	}
-	payload, err := os.ReadFile(s.publicStatePath)
+	payload, err := safefs.ReadUnder(s.localRoot, ".relay", filepath.Base(s.publicStatePath))
 	if err != nil {
 		return fmt.Errorf("%w: public mount identity is missing", ErrCheckpointUnmanagedRoot)
 	}
@@ -5513,11 +5514,11 @@ func (s *Syncer) materializeSchemaInvalid(
 }
 
 func (s *Syncer) writeSchemaInvalidArtifact(remotePath string, ts time.Time, content []byte) (string, error) {
-	if err := os.MkdirAll(s.conflictsDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(s.conflictsDir); err != nil {
 		return "", err
 	}
 	artifactPath := schemaInvalidArtifactPath(s.conflictsDir, remotePath, ts)
-	if err := os.MkdirAll(filepath.Dir(artifactPath), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(artifactPath)); err != nil {
 		return "", err
 	}
 	return artifactPath, writeFileAtomic(artifactPath, content, 0o644)
@@ -6536,7 +6537,7 @@ func websocketReconnectDelay(failures int) time.Duration {
 			break
 		}
 	}
-	return time.Duration(rand.Float64() * float64(delay))
+	return jitter.UpTo(delay)
 }
 
 // listenerHealthLocked returns listener state independently of LastEventAt.
@@ -11521,7 +11522,7 @@ func (s *Syncer) markReadDenied(remotePath string) error {
 func (s *Syncer) logDenial(action, filePath, reason string) {
 	entry := fmt.Sprintf("[%s] %s %s: %s\n",
 		time.Now().Format(time.RFC3339), action, filePath, reason)
-	f, err := os.OpenFile(s.denialLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(s.denialLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644) // #nosec G302 -- documented mount file that agents read to learn why a path was refused; it holds paths and reasons, not contents
 	if err != nil {
 		return
 	}
@@ -12133,10 +12134,10 @@ func (s *Syncer) savePrivateState() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.stateFile), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(s.stateFile)); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(s.stateFile, data, 0o644); err != nil {
+	if err := writeFileAtomic(s.stateFile, data, 0o600); err != nil {
 		return err
 	}
 	return nil
@@ -12501,11 +12502,11 @@ func (s *Syncer) listConflictArtifacts() (map[string]int, int, error) {
 }
 
 func (s *Syncer) writeConflictArtifact(remotePath, baseRevision string, content []byte) (string, error) {
-	if err := os.MkdirAll(s.conflictsDir, 0o755); err != nil {
+	if err := safefs.MkdirShared(s.conflictsDir); err != nil {
 		return "", err
 	}
 	artifactPath := conflictArtifactPath(s.conflictsDir, remotePath, baseRevision)
-	if err := os.MkdirAll(filepath.Dir(artifactPath), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(artifactPath)); err != nil {
 		return "", err
 	}
 	return artifactPath, writeFileAtomic(artifactPath, content, 0o644)
@@ -12541,10 +12542,10 @@ func (s *Syncer) recordShadowContent(remotePath, revision string, content []byte
 	if info, statErr := os.Stat(artifactPath); statErr == nil && info.Size() == int64(len(content)) {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(artifactPath), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(artifactPath)); err != nil {
 		return
 	}
-	if err := writeFileAtomic(artifactPath, content, 0o644); err != nil {
+	if err := writeFileAtomic(artifactPath, content, 0o600); err != nil {
 		return
 	}
 	// Prune shadow entries for this path at other revisions — only the
@@ -12570,7 +12571,8 @@ func (s *Syncer) readShadowContent(remotePath, revision string) ([]byte, bool) {
 	if !mountRolloutMergeEligible(remotePath) || strings.TrimSpace(revision) == "" {
 		return nil, false
 	}
-	content, err := os.ReadFile(shadowArtifactPath(s.mountShadowDir, remotePath, revision))
+	path := shadowArtifactPath(s.mountShadowDir, remotePath, revision)
+	content, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return nil, false
 	}
@@ -12642,7 +12644,7 @@ func (s *Syncer) resolveConflictArtifacts(remotePath string) {
 			continue
 		}
 		target := filepath.Join(s.resolvedConflictsDir, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := safefs.MkdirShared(filepath.Dir(target)); err != nil {
 			continue
 		}
 		if err := os.Rename(match, target); err != nil {
@@ -13812,7 +13814,7 @@ func (c *HTTPClient) retryDelay(attempt int, retryAfterHeader string) time.Durat
 	if delay > maxDelay {
 		delay = maxDelay
 	}
-	jittered := time.Duration(rand.Float64() * float64(delay))
+	jittered := jitter.UpTo(delay)
 	if retryAfter > jittered {
 		return retryAfter
 	}

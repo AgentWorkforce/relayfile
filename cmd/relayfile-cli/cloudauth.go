@@ -214,7 +214,7 @@ func readAgentRelayStoredAuthFile() (agentRelayStoredAuth, error) {
 	if err != nil {
 		return agentRelayStoredAuth{}, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- the user's own agent-relay session file, located from their home directory or environment
 	if err != nil {
 		return agentRelayStoredAuth{}, err
 	}

@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `relayfile` bin shim no longer carries its own copies of binary resolution or the Cloud sign-in preflight; both moved into `@relayfile/sdk/relay-cli` (a new dependency of this package) so the `relayfile` command and `agent-relay file` share one implementation and cannot diverge. `relayfile --version` still answers without any binary lookup, and every command keeps its existing behavior, stdio, and exit codes.
 
+### Security
+
+- `relayfile listen --run` no longer splices event values into the shell command. `{{path}}`, `{{event}}` and the other placeholders now expand to quoted `RELAYFILE_EVENT_*` variables, so text in a remote event cannot run as a command. Existing templates keep working inside single, double or no quotes and in here-documents, except one with a quoted delimiter (`<<'EOF'`), where the shell expands nothing. A template that hands a value to a second shell (`sh -c '… {{path}}'`), to `eval` or to shell arithmetic (`$(( ))`) is still unsafe; read the event from stdin there.
+- Integration connect links open only when they are `http(s)` URLs.
+- CLI config, the private mount state file, the listen log and the installed service definition are now readable by their owner only. The mount directory and its `.relay/` contents keep their documented modes.
+- Files under a mount's `.relay/` directory and digests are no longer read through symlinks that point outside the mount.
+
 ### Fixed
 
 - `relayfile-mount --once` now treats a per-cycle deadline during an incomplete bootstrap as resumable: it reports `mount bootstrapping: bootstrap incomplete (in progress)` and exits 0 so a later bounded run can resume. A root-context deadline remains a nonzero failure.

@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 // SchemaPath is the canonical location of the dead-letter sidecar schema
@@ -24,10 +26,10 @@ const SchemaPath = "relay/dead-letter-error.schema.json"
 type ErrorCode string
 
 const (
-	CodeSchemaViolation     ErrorCode = "schema_violation"
-	CodeProvider4xx         ErrorCode = "provider_4xx"
-	CodeProvider5xxExhaust  ErrorCode = "provider_5xx_exhausted"
-	CodeTimeout             ErrorCode = "timeout"
+	CodeSchemaViolation    ErrorCode = "schema_violation"
+	CodeProvider4xx        ErrorCode = "provider_4xx"
+	CodeProvider5xxExhaust ErrorCode = "provider_5xx_exhausted"
+	CodeTimeout            ErrorCode = "timeout"
 )
 
 // ErrorContext is the structured payload written to `<file>.error.json`.
@@ -74,7 +76,7 @@ func WriteDeadLetter(payloadPath string, original []byte, errCtx ErrorContext) e
 	}
 
 	dir := filepath.Dir(payloadPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safefs.MkdirShared(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 	if err := atomicWrite(payloadPath, original); err != nil {
@@ -149,15 +151,19 @@ func ListDead(root string) ([]DeadEntry, error) {
 		if strings.HasSuffix(path, ".error.json") {
 			return nil
 		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
 		sidecarPath := path + ".error.json"
-		sidecarBytes, err := os.ReadFile(sidecarPath)
+		sidecarBytes, err := safefs.ReadUnder(root, rel+".error.json")
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read sidecar %s: %w", sidecarPath, err)
 		}
-		payload, err := os.ReadFile(path)
+		payload, err := safefs.ReadUnder(root, rel)
 		if err != nil {
 			return fmt.Errorf("read payload %s: %w", path, err)
 		}

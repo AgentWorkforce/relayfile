@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/agentworkforce/relayfile/internal/jitter"
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
 )
@@ -110,7 +110,7 @@ func (w *WSInvalidator) Run(ctx context.Context) {
 			return
 		}
 
-		delay := time.Duration(rand.Float64() * float64(backoff))
+		delay := jitter.UpTo(backoff)
 		var dialErr *wsDialError
 		if errors.As(err, &dialErr) && dialErr.retryAfter > delay {
 			delay = dialErr.retryAfter

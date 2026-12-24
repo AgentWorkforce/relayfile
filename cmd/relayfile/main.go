@@ -98,8 +98,24 @@ func main() {
 	logAuthMode(auth)
 
 	log.Printf("relayfile listening on %s", addr)
-	if err := http.ListenAndServe(addr, server); err != nil {
+	if err := newHTTPServer(addr, server).ListenAndServe(); err != nil {
 		log.Fatalf("server failed: %v", err)
+	}
+}
+
+// newHTTPServer bounds every phase of a connection so slow or idle clients
+// cannot hold server resources indefinitely. Reads and writes get minutes
+// rather than seconds because bulk uploads and workspace exports are large.
+// WebSocket connections are unaffected: net/http clears these deadlines when a
+// connection is hijacked.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      15 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
 	}
 }
 
@@ -160,7 +176,7 @@ func introspectionSecretFromEnv() (string, error) {
 	if file == "" {
 		return strings.TrimSpace(direct), nil
 	}
-	raw, err := os.ReadFile(file)
+	raw, err := os.ReadFile(file) // #nosec G304 -- the operator names the secret file in the server environment
 	if err != nil {
 		return "", fmt.Errorf("read RELAYCONTROL_INTROSPECT_SECRET_FILE: %w", err)
 	}
