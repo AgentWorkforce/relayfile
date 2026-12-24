@@ -29,9 +29,7 @@ func (r *refusingStdin) Read([]byte) (int, error) {
 }
 
 // chdirForTest changes the working directory for the duration of a test and
-// restores it afterwards. testing.T.Chdir would be tidier, but it landed in Go
-// 1.24 and this module targets go 1.22 (see go.mod) — CI builds with that
-// toolchain, so using it fails the build there while passing on a newer local one.
+// restores it afterwards.
 func chdirForTest(t *testing.T, dir string) {
 	t.Helper()
 	previous, err := os.Getwd()

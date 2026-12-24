@@ -4751,6 +4751,18 @@ func TestGithubWorkingTreeTarSeedPreScanYieldsAndTouchesProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSyncer failed: %v", err)
 	}
+	lockYielded := make(chan struct{})
+	waiterDone := make(chan struct{})
+	released := make(chan struct{})
+	var yieldOnce sync.Once
+	// Set before the apply goroutine starts, so this Syncer copies the hook
+	// under mu before it unlocks. Other Syncers never see it.
+	syncer.yieldFullPullForTest = func() {
+		yieldOnce.Do(func() {
+			close(released)
+			<-waiterDone
+		})
+	}
 
 	var tarBytes bytes.Buffer
 	tw := tar.NewWriter(&tarBytes)
@@ -4792,11 +4804,12 @@ func TestGithubWorkingTreeTarSeedPreScanYieldsAndTouchesProgress(t *testing.T) {
 		applyDone <- applyErr
 	}()
 	<-lockHeld
-	lockYielded := make(chan struct{})
 	go func() {
+		<-released
 		syncer.mu.Lock()
 		close(lockYielded)
 		syncer.mu.Unlock()
+		close(waiterDone)
 	}()
 	close(startApply)
 	select {
