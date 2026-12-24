@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Dropped the optional peer dependencies `@ai-sdk/anthropic`, `@langchain/anthropic` and `@langchain/langgraph`; the package never imports them.
+
 ### Added
 - Initial release of `@relayfile/agents` — thin agent-framework adapters for Relayfile.
   - `connect()` — one-call workspace bootstrap with credential resolution (`agent-relay cloud login` or env overrides) + `joinWorkspace` + #306 ID plumbing.

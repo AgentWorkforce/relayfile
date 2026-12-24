@@ -43,25 +43,13 @@
     "zod": "^3.23.8"
   },
   "peerDependencies": {
-    "@ai-sdk/anthropic": ">=1",
-    "@langchain/anthropic": ">=0.3",
     "@langchain/core": ">=0.3",
-    "@langchain/langgraph": ">=0.2",
     "@openai/agents": ">=0",
     "@relayfile/sdk": "^0.10.56",
     "ai": ">=4"
   },
   "peerDependenciesMeta": {
-    "@ai-sdk/anthropic": {
-      "optional": true
-    },
-    "@langchain/anthropic": {
-      "optional": true
-    },
     "@langchain/core": {
-      "optional": true
-    },
-    "@langchain/langgraph": {
       "optional": true
     },
     "@openai/agents": {
@@ -73,7 +61,6 @@
   },
   "devDependencies": {
     "@langchain/core": "^0.3.25",
-    "@langchain/langgraph": "^0.2.31",
     "@openai/agents": "^0.0.13",
     "@relayfile/sdk": "0.10.56",
     "@types/node": "^20.19.43",
