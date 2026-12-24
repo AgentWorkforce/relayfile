@@ -82,6 +82,14 @@ releases page matches the registry:
 gh release edit v0.10.27 --latest   # the stable version, not the next-tag one
 ```
 
+## Lifecycle hooks do not run
+
+The repo's `.npmrc` sets `ignore-scripts=true`, so `prepack` and
+`prepublishOnly` never fire, and an `npm pack` or `npm publish` by hand would
+ship whatever is in `dist/` or `bin/` at that moment, including nothing. Release
+through `publish.yml`, which builds every package explicitly before it packs.
+If you must pack locally, run `npm run build` first.
+
 ## Consumers
 
 Downstream `^x.y.z` ranges resolve by semver across **all** published versions —
