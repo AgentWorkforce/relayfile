@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,9 +20,11 @@ import (
 	"time"
 
 	"github.com/agentworkforce/relayfile/internal/delegatedauth"
+	"github.com/agentworkforce/relayfile/internal/jitter"
 	"github.com/agentworkforce/relayfile/internal/mountlease"
 	"github.com/agentworkforce/relayfile/internal/mountscope"
 	"github.com/agentworkforce/relayfile/internal/mountsync"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -475,7 +476,7 @@ func runScopedPollingMountsWithRunner(
 		scoped.localDir = scope.LocalDir
 		scoped.scopedChild = true
 		scoped.stateFile = cfg.stateFile
-		if err := os.MkdirAll(scoped.localDir, 0o755); err != nil {
+		if err := safefs.MkdirShared(scoped.localDir); err != nil {
 			return fmt.Errorf("create scoped local dir for %s: %w", scope.RemotePath, err)
 		}
 		scopedMounts = append(scopedMounts, scopedMount{cfg: scoped})
@@ -804,8 +805,7 @@ func runSinglePollingMount(rootCtx context.Context, cfg mountConfig) error {
 		defer watcher.Close()
 	}
 
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	timer := time.NewTimer(jitteredIntervalWithSample(cfg.interval, cfg.intervalJitter, rng.Float64()))
+	timer := time.NewTimer(jitteredIntervalWithSample(cfg.interval, cfg.intervalJitter, jitter.Float64()))
 	defer timer.Stop()
 	wsTicker := time.NewTicker(mountsync.DefaultWebSocketMaintenanceEvery)
 	defer wsTicker.Stop()
@@ -852,7 +852,7 @@ func runSinglePollingMount(rootCtx context.Context, cfg mountConfig) error {
 					log.Printf("real-time state refresh failed: %v", err)
 				}
 			}
-			timer.Reset(jitteredIntervalWithSample(cfg.interval, cfg.intervalJitter, rng.Float64()))
+			timer.Reset(jitteredIntervalWithSample(cfg.interval, cfg.intervalJitter, jitter.Float64()))
 		}
 	}
 }
@@ -882,7 +882,7 @@ func readMountCredsToken(path string) (string, error) {
 	if path == "" {
 		return "", errors.New("path is required")
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := os.ReadFile(path) // #nosec G304 -- the operator names the credentials file through a flag or environment variable
 	if err != nil {
 		return "", err
 	}
@@ -1282,7 +1282,7 @@ func readBootstrapResumeState(localDir string) bootstrapResumeState {
 	if strings.TrimSpace(localDir) == "" {
 		return bootstrapResumeState{}
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return bootstrapResumeState{}
 	}
@@ -1326,7 +1326,7 @@ func bootstrapAlreadyComplete(localDir string) bool {
 	if strings.TrimSpace(localDir) == "" {
 		return false
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return false
 	}
@@ -1347,7 +1347,7 @@ func readBootstrapProgress(localDir string) (synced, total int, ok bool) {
 	if strings.TrimSpace(localDir) == "" {
 		return 0, 0, false
 	}
-	payload, err := os.ReadFile(filepath.Join(localDir, ".relay", "state.json"))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "state.json")
 	if err != nil {
 		return 0, 0, false
 	}
@@ -1561,7 +1561,7 @@ const (
 
 // startupSplaySample draws the uniform sample for the startup splay; tests pin
 // it so a wait can be asserted without depending on a random draw.
-var startupSplaySample = rand.Float64
+var startupSplaySample = jitter.Float64
 
 func clampStartupJitter(value time.Duration) time.Duration {
 	if value < 0 {

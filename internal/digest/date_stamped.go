@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 const (
@@ -123,11 +125,11 @@ func WriteDateStamped(ctx context.Context, mountRoot string, src ChangeEventSour
 	}
 
 	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(localPath)); err != nil {
 		return DateStampedWriteResult{}, err
 	}
 
-	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) // #nosec G302 G304 -- digests are mount contents that other users may read; the name is a formatted date under the mount root, created exclusively so an existing file or symlink is never opened
 	if errors.Is(err, os.ErrExist) {
 		return DateStampedWriteResult{Path: path, Report: rep, Written: false}, nil
 	}

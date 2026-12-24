@@ -133,7 +133,7 @@ func Load(path string) (Bundle, error) {
 	if path == "" {
 		return Bundle{}, errors.New("credential path is required")
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := os.ReadFile(path) // #nosec G304 -- the credential file is chosen by the operator through a flag, environment variable or the config directory
 	if err != nil {
 		return Bundle{}, err
 	}

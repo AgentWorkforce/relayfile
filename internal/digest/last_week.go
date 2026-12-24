@@ -133,11 +133,7 @@ func WriteLastWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 	}
 
 	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return LastWeekWriteResult{}, err
-	}
-
-	existing, readErr := os.ReadFile(localPath)
+	existing, readErr := readDigestFile(mountRoot, path)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return LastWeekWriteResult{}, readErr
 	}
@@ -150,29 +146,7 @@ func WriteLastWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 	}
 
 	tmpDir := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(yesterdayTempDir))
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return LastWeekWriteResult{}, err
-	}
-	tmp, err := os.CreateTemp(tmpDir, ".last-week-*.md.tmp")
-	if err != nil {
-		return LastWeekWriteResult{}, err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return LastWeekWriteResult{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return LastWeekWriteResult{}, err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = os.Remove(tmpName)
-		return LastWeekWriteResult{}, err
-	}
-	if err := os.Rename(tmpName, localPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := publishDigestFile(localPath, tmpDir, ".last-week-*.md.tmp", content); err != nil {
 		return LastWeekWriteResult{}, err
 	}
 	return LastWeekWriteResult{

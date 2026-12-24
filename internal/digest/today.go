@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -153,34 +152,7 @@ func WriteToday(ctx context.Context, mountRoot string, src ChangeEventSource, pr
 	}
 
 	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return TodayWriteResult{}, err
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(localPath), ".today-*.md.tmp")
-	if err != nil {
-		return TodayWriteResult{}, err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return TodayWriteResult{}, err
-	}
-	// os.CreateTemp makes 0600; digests must be readable by other
-	// processes (mount/FUSE/agents). Match the writeFileAtomic 0644
-	// convention before the rename publishes the file.
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return TodayWriteResult{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return TodayWriteResult{}, err
-	}
-	if err := os.Rename(tmpName, localPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := publishDigestFile(localPath, filepath.Dir(localPath), ".today-*.md.tmp", content); err != nil {
 		return TodayWriteResult{}, err
 	}
 	return TodayWriteResult{Path: path, Report: rep, Written: true}, nil

@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 // stateMu serializes every read-modify-write of a mount state file in this
@@ -206,7 +208,7 @@ func readForWriteLocked(statePath string) (Document, error) {
 // reachable, and refusing to rewrite a corrupt one would strand the mount with
 // it forever with no way back.
 func readDocumentLocked(statePath string) (Document, error) {
-	payload, err := os.ReadFile(statePath)
+	payload, err := safefs.ReadUnder(filepath.Dir(statePath), filepath.Base(statePath))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Document{}, nil
@@ -226,7 +228,7 @@ func writeDocumentLocked(statePath string, document Document) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+	if err := safefs.MkdirShared(filepath.Dir(statePath)); err != nil {
 		return err
 	}
 	return writeFileAtomic(statePath, payload, 0o644)
