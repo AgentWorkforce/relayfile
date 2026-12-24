@@ -43,7 +43,7 @@ func (s *Syncer) tombstoneFile(remotePath string) string {
 // loadTombstone returns the marker for remotePath, or (nil, nil) when none
 // exists.
 func (s *Syncer) loadTombstone(remotePath string) (*pendingDeleteTombstone, error) {
-	data, err := os.ReadFile(s.tombstoneFile(remotePath))
+	data, err := safefs.ReadUnder(s.tombstoneDir(), filepath.Base(s.tombstoneFile(remotePath)))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

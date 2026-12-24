@@ -88,6 +88,15 @@ func TestRunListenCommandSkipsOversizedEvent(t *testing.T) {
 	}
 }
 
+func TestRunListenCommandIgnoresUnusedUnsafeValues(t *testing.T) {
+	evt := listenEvent{Path: "/a\x00b", Revision: strings.Repeat("r", maxRunListenCommandBytes)}
+	for _, tmpl := range []string{`cat`, `cat {{event_file}}`} {
+		if got := runListenTemplate(t, tmpl, evt, `{"a":1}`); got != `{"a":1}` {
+			t.Errorf("%s = %q", tmpl, got)
+		}
+	}
+}
+
 func TestOpenBrowserRejectsNonWebTargets(t *testing.T) {
 	for _, target := range []string{"", "file:///etc/passwd", "/Applications/Calculator.app", "-a Calculator", "ssh://host", "https:opaque", "javascript:alert(1)"} {
 		if err := openBrowser(target); err == nil {

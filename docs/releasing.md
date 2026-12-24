@@ -88,7 +88,9 @@ The repo's `.npmrc` sets `ignore-scripts=true`, so `prepack` and
 `prepublishOnly` never fire, and an `npm pack` or `npm publish` by hand would
 ship whatever is in `dist/` or `bin/` at that moment, including nothing. Release
 through `publish.yml`, which builds every package explicitly before it packs.
-If you must pack locally, run `npm run build` first.
+If you must pack locally, run `npm run build` first. The platform packages
+(`packages/cli-*`, `packages/mount-*`) also need their binary copied into `bin/`;
+follow the "Prepare" steps in `publish.yml`.
 
 ## Consumers
 

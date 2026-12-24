@@ -1188,7 +1188,7 @@ func waitCheckpointMountReady(config checkpointMountConfig, timeout time.Duratio
 	for {
 		pidState, ok := readDaemonPIDState(config.LocalRoot)
 		if ok && pidState.Registered && pidState.WorkspaceID == config.WorkspaceID && processAlive(pidState.PID) && pidState.CheckpointConfig != nil {
-			payload, err := os.ReadFile(filepath.Join(config.LocalRoot, ".relay", "state.json"))
+			payload, err := safefs.ReadUnder(config.LocalRoot, ".relay", "state.json")
 			var state syncStateFile
 			if err == nil && json.Unmarshal(payload, &state) == nil && state.WorkspaceID == config.WorkspaceID && state.Mode == defaultMountMode && state.RemoteRoot == mountscope.FirstPath(config.RemotePaths, "/") && state.Daemon != nil && state.Daemon.PID == pidState.PID && state.LastSuccessfulReconcileAt != "" && state.LastError == nil && state.PendingConflicts == 0 {
 				return nil

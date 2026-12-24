@@ -2,6 +2,7 @@ package safefs
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -112,10 +113,21 @@ func TestPrivateModes(t *testing.T) {
 
 	file := filepath.Join(base, "state.json")
 	mustWrite(t, file, "old")
+	reader, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
 	if err := WritePrivate(file, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
 	if got := mode(t, file); got != 0o600 {
 		t.Errorf("WritePrivate mode = %o", got)
+	}
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "old" {
+		t.Errorf("earlier reader saw %q, %v; want the old contents", got, err)
+	}
+	if entries, err := os.ReadDir(base); err != nil || len(entries) != 3 {
+		t.Errorf("temporary file left behind: %v, %v", entries, err)
 	}
 }

@@ -2317,7 +2317,7 @@ func prepareScopedCatalogRoot(localDir string) error {
 					filepath.Join(artifact.dir, entry.Name()),
 				)
 			}
-			payload, err := os.ReadFile(filepath.Join(artifact.dir, entry.Name()))
+			payload, err := safefs.ReadUnder(artifact.dir, entry.Name())
 			if err != nil {
 				return fmt.Errorf("inspect generated scoped catalog artifact %s: %w", filepath.Join(artifact.dir, entry.Name()), err)
 			}
@@ -9224,11 +9224,12 @@ func listenExpandTemplate(tmpl string, evt listenEvent, raw json.RawMessage, eve
 		"RELAYFILE_EVENT_FILE":     eventFile,
 		"RELAYFILE_EVENT_JSON":     string(raw),
 	}
-	// Everything but the full event is small, so it is always available to
-	// the command. The event is added only when the template asks for it.
+	// Set only what the template uses. A value the OS cannot carry in the
+	// environment (too long, or containing a NUL) must not stop a handler that
+	// reads the event from stdin or {{event_file}} instead.
 	var env []string
 	for _, v := range listenTemplateVars {
-		if v.placeholder != "{{event}}" || strings.Contains(tmpl, v.placeholder) {
+		if strings.Contains(tmpl, v.placeholder) || strings.Contains(tmpl, v.env) {
 			env = append(env, v.env+"="+values[v.env])
 		}
 	}
@@ -10433,7 +10434,7 @@ func runLogs(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	payload, err := os.ReadFile(mountLogFile(record.LocalDir))
+	payload, err := safefs.ReadUnder(record.LocalDir, ".relay", "mount.log")
 	if err != nil {
 		return err
 	}
@@ -12926,7 +12927,7 @@ func readDaemonPID(localDir string) int {
 	if localDir == "" {
 		return 0
 	}
-	payload, err := os.ReadFile(mountPIDFile(localDir))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "mount.pid")
 	if err != nil {
 		return 0
 	}
@@ -13560,7 +13561,7 @@ func loadSavedConnection(localDir, provider string) integrationConnectionState {
 	if localDir == "" || strings.TrimSpace(provider) == "" {
 		return integrationConnectionState{}
 	}
-	payload, err := os.ReadFile(integrationConnectionPath(localDir, provider))
+	payload, err := safefs.ReadUnder(localDir, ".relay", "integrations", provider+".json")
 	if err != nil {
 		return integrationConnectionState{}
 	}
@@ -14126,7 +14127,7 @@ func readDeadLetterErrorSidecar(localDir, opID string) (deadLetterErrorDetail, b
 	if strings.TrimSpace(localDir) == "" || opID == "" {
 		return deadLetterErrorDetail{}, false, nil
 	}
-	payload, err := os.ReadFile(deadLetterErrorPathFor(localDir, opID))
+	payload, err := safefs.ReadUnder(deadLetterDirFor(localDir), filepath.Base(deadLetterErrorPathFor(localDir, opID)))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return deadLetterErrorDetail{}, false, nil

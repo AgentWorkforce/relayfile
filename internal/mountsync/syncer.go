@@ -3729,7 +3729,7 @@ func (s *Syncer) assertManagedCheckpointRoot() error {
 	if err != nil || !private.Mode().IsRegular() {
 		return fmt.Errorf("%w: private mount state is missing", ErrCheckpointUnmanagedRoot)
 	}
-	payload, err := os.ReadFile(s.publicStatePath)
+	payload, err := safefs.ReadUnder(s.localRoot, ".relay", filepath.Base(s.publicStatePath))
 	if err != nil {
 		return fmt.Errorf("%w: public mount identity is missing", ErrCheckpointUnmanagedRoot)
 	}
@@ -12571,7 +12571,8 @@ func (s *Syncer) readShadowContent(remotePath, revision string) ([]byte, bool) {
 	if !mountRolloutMergeEligible(remotePath) || strings.TrimSpace(revision) == "" {
 		return nil, false
 	}
-	content, err := os.ReadFile(shadowArtifactPath(s.mountShadowDir, remotePath, revision))
+	path := shadowArtifactPath(s.mountShadowDir, remotePath, revision)
+	content, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return nil, false
 	}

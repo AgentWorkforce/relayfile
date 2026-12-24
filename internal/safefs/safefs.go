@@ -15,10 +15,7 @@ import (
 	"path/filepath"
 )
 
-const (
-	privateDirMode  os.FileMode = 0o700
-	privateFileMode os.FileMode = 0o600
-)
+const privateDirMode os.FileMode = 0o700
 
 // ErrOutsideRoot reports a path that resolves outside the directory it was
 // required to stay in, either lexically or through a symlink.
@@ -45,13 +42,33 @@ func MkdirShared(path string) error {
 	return os.MkdirAll(path, 0o755) // #nosec G301 -- the mount contract requires 0755 so agents running as another user can traverse the workspace
 }
 
-// WritePrivate writes data to path, readable by the owner only. The mode is
-// applied even when the file already exists.
+// WritePrivate atomically replaces path with data, readable by the owner only.
+// It never writes into an existing file, so a reader that opened an older,
+// wider version does not see the new contents.
 func WritePrivate(path string, data []byte) error {
-	if err := os.WriteFile(path, data, privateFileMode); err != nil {
+	// os.CreateTemp makes files with mode 0600.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, privateFileMode)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // ReadUnder reads root/elem..., refusing anything that resolves outside root.

@@ -898,11 +898,7 @@ func (b *JSONFileStateBackend) Save(state *persistedState) error {
 			return err
 		}
 	}
-	tmp := b.Path + ".tmp"
-	if err := safefs.WritePrivate(tmp, data); err != nil {
-		return err
-	}
-	return os.Rename(tmp, b.Path)
+	return safefs.WritePrivate(b.Path, data)
 }
 
 // LoadErr returns the error, if any, returned by the state backend when the

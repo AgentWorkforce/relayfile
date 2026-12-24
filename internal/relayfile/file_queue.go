@@ -188,11 +188,7 @@ func (q *fileEnvelopeQueue) saveLocked() error {
 	if err := safefs.MkdirPrivate(filepath.Dir(q.path)); err != nil {
 		return err
 	}
-	tmp := q.path + ".tmp"
-	if err := safefs.WritePrivate(tmp, data); err != nil {
-		return err
-	}
-	return os.Rename(tmp, q.path)
+	return safefs.WritePrivate(q.path, data)
 }
 
 func (q *fileWritebackQueue) TryEnqueue(task WritebackQueueItem) bool {
@@ -306,9 +302,5 @@ func (q *fileWritebackQueue) saveLocked() error {
 	if err := safefs.MkdirPrivate(filepath.Dir(q.path)); err != nil {
 		return err
 	}
-	tmp := q.path + ".tmp"
-	if err := safefs.WritePrivate(tmp, data); err != nil {
-		return err
-	}
-	return os.Rename(tmp, q.path)
+	return safefs.WritePrivate(q.path, data)
 }
