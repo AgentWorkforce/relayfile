@@ -1,6 +1,6 @@
 {
   "name": "@relayfile/agents",
-  "version": "0.10.56",
+  "version": "0.10.80",
   "description": "Thin agent-framework adapters for Relayfile. One connect() call, ready tools, proven writeback lifecycle.",
   "license": "Apache-2.0",
   "type": "module",
@@ -45,7 +45,7 @@
   "peerDependencies": {
     "@langchain/core": ">=0.3",
     "@openai/agents": ">=0",
-    "@relayfile/sdk": "^0.10.56",
+    "@relayfile/sdk": "^0.10.80",
     "ai": ">=4"
   },
   "peerDependenciesMeta": {
@@ -62,7 +62,7 @@
   "devDependencies": {
     "@langchain/core": "^0.3.25",
     "@openai/agents": "^0.0.13",
-    "@relayfile/sdk": "0.10.56",
+    "@relayfile/sdk": "0.10.80",
     "@types/node": "^20.19.43",
     "ai": "^4.0.20",
     "typescript": "^5.5.4"
