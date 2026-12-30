@@ -3,12 +3,12 @@ package mountsync
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/agentworkforce/relayfile/internal/digest"
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 // CloseScheduler drives workspace-local closing-window writes for
@@ -180,8 +180,7 @@ func localDateOnly(t time.Time, tz *time.Location) time.Time {
 }
 
 func (s *CloseScheduler) readMarker() time.Time {
-	localPath := filepath.Join(filepath.Clean(s.MountRoot), filepath.FromSlash(digest.YesterdayMarkerPath))
-	data, err := os.ReadFile(localPath)
+	data, err := safefs.ReadUnder(s.MountRoot, filepath.FromSlash(digest.YesterdayMarkerPath))
 	if err != nil {
 		return time.Time{}
 	}

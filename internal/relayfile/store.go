@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 var (
@@ -892,15 +894,11 @@ func (b *JSONFileStateBackend) Save(state *persistedState) error {
 	}
 	dir := filepath.Dir(b.Path)
 	if dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := safefs.MkdirPrivate(dir); err != nil {
 			return err
 		}
 	}
-	tmp := b.Path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, b.Path)
+	return safefs.WritePrivate(b.Path, data)
 }
 
 // LoadErr returns the error, if any, returned by the state backend when the

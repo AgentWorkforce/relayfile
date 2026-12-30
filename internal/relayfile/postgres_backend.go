@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const (
@@ -60,7 +60,7 @@ func (b *PostgresStateBackend) Load() (*persistedState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresOperationTimeout)
 	defer cancel()
 
-	query := fmt.Sprintf("SELECT snapshot FROM %s WHERE state_key = $1", postgresQuoteIdentifier(b.tableName))
+	query := fmt.Sprintf("SELECT snapshot FROM %s WHERE state_key = $1", pq.QuoteIdentifier(b.tableName))
 	var payload string
 	err := b.db.QueryRowContext(ctx, query, b.stateKey).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -95,7 +95,7 @@ func (b *PostgresStateBackend) Save(state *persistedState) error {
 		INSERT INTO %s (state_key, snapshot, updated_at)
 		VALUES ($1, $2, NOW())
 		ON CONFLICT (state_key)
-		DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = NOW()`, postgresQuoteIdentifier(b.tableName))
+		DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = NOW()`, pq.QuoteIdentifier(b.tableName))
 	_, err = b.db.ExecContext(ctx, query, b.stateKey, string(payload))
 	return err
 }
@@ -125,7 +125,7 @@ func (b *PostgresStateBackend) ensureReady() error {
 				state_key TEXT PRIMARY KEY,
 				snapshot TEXT NOT NULL,
 				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-			)`, postgresQuoteIdentifier(b.tableName))
+			)`, pq.QuoteIdentifier(b.tableName))
 		if _, err := db.ExecContext(ctx, query); err != nil {
 			_ = db.Close()
 			b.initErr = err
@@ -192,7 +192,7 @@ func (q *postgresQueueCore) ensureReady() error {
 				queue_key TEXT NOT NULL,
 				payload TEXT NOT NULL,
 				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-			)`, postgresQuoteIdentifier(q.tableName))
+			)`, pq.QuoteIdentifier(q.tableName))
 		if _, err := db.ExecContext(ctx, createTableQuery); err != nil {
 			_ = db.Close()
 			q.initErr = err
@@ -201,8 +201,8 @@ func (q *postgresQueueCore) ensureReady() error {
 		indexName := q.tableName + "_queue_key_id_idx"
 		createIndexQuery := fmt.Sprintf(
 			"CREATE INDEX IF NOT EXISTS %s ON %s (queue_key, id)",
-			postgresQuoteIdentifier(indexName),
-			postgresQuoteIdentifier(q.tableName),
+			pq.QuoteIdentifier(indexName),
+			pq.QuoteIdentifier(q.tableName),
 		)
 		if _, err := db.ExecContext(ctx, createIndexQuery); err != nil {
 			_ = db.Close()
@@ -235,7 +235,7 @@ func (q *postgresQueueCore) tryEnqueuePayload(payload string) bool {
 		}
 	}()
 
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE queue_key = $1", postgresQuoteIdentifier(q.tableName))
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE queue_key = $1", pq.QuoteIdentifier(q.tableName))
 	lockKey := postgresQueueLockKey(q.tableName, q.queueKey)
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
 		return false
@@ -247,7 +247,7 @@ func (q *postgresQueueCore) tryEnqueuePayload(payload string) bool {
 	if depth >= q.capacity {
 		return false
 	}
-	insertQuery := fmt.Sprintf("INSERT INTO %s (queue_key, payload, created_at) VALUES ($1, $2, NOW())", postgresQuoteIdentifier(q.tableName))
+	insertQuery := fmt.Sprintf("INSERT INTO %s (queue_key, payload, created_at) VALUES ($1, $2, NOW())", pq.QuoteIdentifier(q.tableName))
 	if _, err := tx.ExecContext(ctx, insertQuery, q.queueKey, payload); err != nil {
 		return false
 	}
@@ -306,7 +306,7 @@ func (q *postgresQueueCore) tryDequeuePayload(ctx context.Context) (string, bool
 		WHERE queue_key = $1
 		ORDER BY id ASC
 		LIMIT 1
-		FOR UPDATE SKIP LOCKED`, postgresQuoteIdentifier(q.tableName))
+		FOR UPDATE SKIP LOCKED`, pq.QuoteIdentifier(q.tableName))
 	var id int64
 	var payload string
 	err = tx.QueryRowContext(ctx, query, q.queueKey).Scan(&id, &payload)
@@ -316,7 +316,7 @@ func (q *postgresQueueCore) tryDequeuePayload(ctx context.Context) (string, bool
 	if err != nil {
 		return "", false
 	}
-	deleteQuery := fmt.Sprintf("DELETE FROM %s WHERE id = $1", postgresQuoteIdentifier(q.tableName))
+	deleteQuery := fmt.Sprintf("DELETE FROM %s WHERE id = $1", pq.QuoteIdentifier(q.tableName))
 	if _, err := tx.ExecContext(ctx, deleteQuery, id); err != nil {
 		return "", false
 	}
@@ -334,7 +334,7 @@ func (q *postgresQueueCore) depth() int {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresOperationTimeout)
 	defer cancel()
 
-	query := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE queue_key = $1", postgresQuoteIdentifier(q.tableName))
+	query := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE queue_key = $1", pq.QuoteIdentifier(q.tableName))
 	var depth int
 	if err := q.db.QueryRowContext(ctx, query, q.queueKey).Scan(&depth); err != nil {
 		return 0
@@ -349,7 +349,7 @@ func (q *postgresQueueCore) snapshotPayloads() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), postgresOperationTimeout)
 	defer cancel()
 
-	query := fmt.Sprintf("SELECT payload FROM %s WHERE queue_key = $1 ORDER BY id ASC", postgresQuoteIdentifier(q.tableName))
+	query := fmt.Sprintf("SELECT payload FROM %s WHERE queue_key = $1 ORDER BY id ASC", pq.QuoteIdentifier(q.tableName))
 	rows, err := q.db.QueryContext(ctx, query, q.queueKey)
 	if err != nil {
 		return nil
@@ -521,14 +521,6 @@ func (q *PostgresWritebackQueue) Close() error {
 		return nil
 	}
 	return q.core.close()
-}
-
-func postgresQuoteIdentifier(identifier string) string {
-	identifier = strings.TrimSpace(identifier)
-	if identifier == "" {
-		return "\"\""
-	}
-	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
 }
 
 func postgresQueueLockKey(tableName, queueKey string) int64 {

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 const (
@@ -89,7 +91,7 @@ func (s *Syncer) outboxCapabilitiesPath() string {
 
 func (s *Syncer) ensureOutboxDirs() error {
 	for _, dir := range []string{s.outboxDir, s.outboxPendingDir(), s.outboxAckedDir(), s.outboxFailedDir(), s.outboxAttentionDir()} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := safefs.MkdirShared(dir); err != nil {
 			return err
 		}
 	}
@@ -109,7 +111,7 @@ func (s *Syncer) ensureOutboxCapabilities() error {
 		return err
 	}
 	path := s.outboxCapabilitiesPath()
-	existing, err := os.ReadFile(path)
+	existing, err := safefs.ReadUnder(s.outboxDir, filepath.Base(path))
 	if err == nil {
 		// Compare decoded values rather than raw bytes so a field reorder or
 		// whitespace difference does not cause a spurious rewrite.
@@ -160,7 +162,7 @@ func (s *Syncer) saveOutboxRecord(record outboxRecord) error {
 }
 
 func (s *Syncer) readOutboxRecord(path string) (outboxRecord, error) {
-	data, err := os.ReadFile(path)
+	data, err := safefs.ReadUnder(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return outboxRecord{}, err
 	}

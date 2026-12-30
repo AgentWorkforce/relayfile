@@ -3,8 +3,6 @@ package digest
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -134,34 +132,7 @@ func WriteThisWeek(ctx context.Context, mountRoot string, src ChangeEventSource,
 		return ThisWeekWriteResult{}, errors.New("digest: mount root is required")
 	}
 
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return ThisWeekWriteResult{}, err
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(localPath), ".this-week-*.md.tmp")
-	if err != nil {
-		return ThisWeekWriteResult{}, err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return ThisWeekWriteResult{}, err
-	}
-	// os.CreateTemp makes 0600; match the 0644 convention used by the
-	// other window writers so the digest is readable by mount/agents.
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return ThisWeekWriteResult{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return ThisWeekWriteResult{}, err
-	}
-	if err := os.Rename(tmpName, localPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := publishDigestFile(mountRoot, path, digestsDir, ".this-week-*.md.tmp", content); err != nil {
 		return ThisWeekWriteResult{}, err
 	}
 	return ThisWeekWriteResult{Path: path, Report: rep, Written: true}, nil

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 // pendingDeleteTombstone is the on-disk marker placed under
@@ -41,7 +43,7 @@ func (s *Syncer) tombstoneFile(remotePath string) string {
 // loadTombstone returns the marker for remotePath, or (nil, nil) when none
 // exists.
 func (s *Syncer) loadTombstone(remotePath string) (*pendingDeleteTombstone, error) {
-	data, err := os.ReadFile(s.tombstoneFile(remotePath))
+	data, err := safefs.ReadUnder(s.tombstoneDir(), filepath.Base(s.tombstoneFile(remotePath)))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -59,7 +61,7 @@ func (s *Syncer) loadTombstone(remotePath string) (*pendingDeleteTombstone, erro
 
 // writeTombstone persists or refreshes a marker for remotePath.
 func (s *Syncer) writeTombstone(t *pendingDeleteTombstone) error {
-	if err := os.MkdirAll(s.tombstoneDir(), 0o755); err != nil {
+	if err := safefs.MkdirShared(s.tombstoneDir()); err != nil {
 		return err
 	}
 	data, err := json.Marshal(t)
@@ -157,7 +159,7 @@ func (s *Syncer) pruneStaleTombstones(stillMissing map[string]struct{}) {
 		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.tombstoneDir(), name))
+		data, err := safefs.ReadUnder(s.tombstoneDir(), name)
 		if err != nil {
 			continue
 		}

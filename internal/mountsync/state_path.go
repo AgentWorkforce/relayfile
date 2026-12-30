@@ -180,12 +180,12 @@ func moveRegularFile(src, dst string, perm os.FileMode) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	in, err := os.Open(src)
+	in, err := os.Open(src) // #nosec G304 -- src is a fixed legacy state filename in the mount root that the caller Lstat-ed as a regular file
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm) // #nosec G304 -- dst is a generated name in the private 0700 quarantine directory, created exclusively
 	if err != nil {
 		return err
 	}

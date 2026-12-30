@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 type fileEnvelopeQueue struct {
@@ -183,14 +185,10 @@ func (q *fileEnvelopeQueue) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(q.path), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(q.path)); err != nil {
 		return err
 	}
-	tmp := q.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, q.path)
+	return safefs.WritePrivate(q.path, data)
 }
 
 func (q *fileWritebackQueue) TryEnqueue(task WritebackQueueItem) bool {
@@ -301,12 +299,8 @@ func (q *fileWritebackQueue) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(q.path), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(q.path)); err != nil {
 		return err
 	}
-	tmp := q.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, q.path)
+	return safefs.WritePrivate(q.path, data)
 }

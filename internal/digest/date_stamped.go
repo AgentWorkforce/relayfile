@@ -122,12 +122,13 @@ func WriteDateStamped(ctx context.Context, mountRoot string, src ChangeEventSour
 		return DateStampedWriteResult{}, errors.New("digest: mount root is required")
 	}
 
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	dir, err := makeDigestDir(mountRoot, digestsDir)
+	if err != nil {
 		return DateStampedWriteResult{}, err
 	}
+	localPath := filepath.Join(dir, filepath.Base(path))
 
-	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) // #nosec G302 G304 -- digests are mount contents that other users may read; the name is a formatted date under the mount root, created exclusively so an existing file or symlink is never opened
 	if errors.Is(err, os.ErrExist) {
 		return DateStampedWriteResult{Path: path, Report: rep, Written: false}, nil
 	}

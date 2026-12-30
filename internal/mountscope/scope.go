@@ -122,7 +122,7 @@ func ReadPathsFile(filePath string) ([]string, error) {
 	if filePath == "" {
 		return nil, nil
 	}
-	payload, err := os.ReadFile(filePath)
+	payload, err := os.ReadFile(filePath) // #nosec G304 -- the operator names this file on their own command line
 	if err != nil {
 		return nil, err
 	}

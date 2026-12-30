@@ -26,6 +26,14 @@ npm run typecheck
 npm test
 ```
 
+Every directory with a `package-lock.json` has an `.npmrc` that sets
+`ignore-scripts=true`. npm therefore runs no install scripts from dependencies,
+and also skips our own lifecycle hooks (`prepack`, `prepublishOnly`,
+`postinstall` and any `pre*`/`post*` script). Nothing here needs a dependency's
+install script. If you add a step that has to run before another, call it
+explicitly rather than relying on a hook, and add the same `.npmrc` next to any
+new lockfile.
+
 Run these checks before you open a pull request. CI (see `.github/workflows/`)
 runs its own set of checks, which can differ slightly from this list; a green
 CI run is required before merge.

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 )
@@ -80,8 +80,7 @@ func RenderYesterday(ctx context.Context, src ChangeEventSource, w Window) (stri
 // readYesterdayMarker returns the date string recorded by the most recent
 // close write, or "" if no marker exists.
 func readYesterdayMarker(mountRoot string) string {
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(YesterdayMarkerPath))
-	data, err := os.ReadFile(localPath)
+	data, err := readDigestFile(mountRoot, YesterdayMarkerPath)
 	if err != nil {
 		return ""
 	}
@@ -94,33 +93,7 @@ func readYesterdayMarker(mountRoot string) string {
 // rotation. The marker lives under `.relay/`, so the mount watcher skips it
 // before it can be observed as a provider source event.
 func writeYesterdayMarker(mountRoot, date string) error {
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(YesterdayMarkerPath))
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(localPath), ".yesterday-marker-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write([]byte(date + "\n")); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, localPath); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return publishDigestFile(mountRoot, YesterdayMarkerPath, path.Dir(YesterdayMarkerPath), ".yesterday-marker-*.tmp", []byte(date+"\n"))
 }
 
 // WriteYesterday renders the closing-window digest and writes it to
@@ -146,12 +119,11 @@ func WriteYesterday(ctx context.Context, mountRoot string, src ChangeEventSource
 	}
 	localDateStr := w.Date.In(w.TZ).Format("2006-01-02")
 	path := YesterdayPath
-	localPath := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(path))
 
 	if w.Closing && readYesterdayMarker(mountRoot) == localDateStr {
 		// Close for this local day already happened; treat the artifact as
 		// immutable. Re-read so the caller still gets a populated result.
-		existing, readErr := os.ReadFile(localPath)
+		existing, readErr := readDigestFile(mountRoot, path)
 		switch {
 		case readErr == nil:
 			return YesterdayWriteResult{
@@ -175,11 +147,7 @@ func WriteYesterday(ctx context.Context, mountRoot string, src ChangeEventSource
 	if err != nil {
 		return YesterdayWriteResult{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return YesterdayWriteResult{}, err
-	}
-
-	if existing, err := os.ReadFile(localPath); err == nil {
+	if existing, err := readDigestFile(mountRoot, path); err == nil {
 		if bytes.Equal(existing, content) {
 			if w.Closing {
 				if err := writeYesterdayMarker(mountRoot, localDateStr); err != nil {
@@ -192,30 +160,7 @@ func WriteYesterday(ctx context.Context, mountRoot string, src ChangeEventSource
 		return YesterdayWriteResult{}, err
 	}
 
-	tmpDir := filepath.Join(filepath.Clean(mountRoot), filepath.FromSlash(yesterdayTempDir))
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return YesterdayWriteResult{}, err
-	}
-	tmp, err := os.CreateTemp(tmpDir, ".yesterday-*.md.tmp")
-	if err != nil {
-		return YesterdayWriteResult{}, err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return YesterdayWriteResult{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return YesterdayWriteResult{}, err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = os.Remove(tmpName)
-		return YesterdayWriteResult{}, err
-	}
-	if err := os.Rename(tmpName, localPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := publishDigestFile(mountRoot, path, yesterdayTempDir, ".yesterday-*.md.tmp", content); err != nil {
 		return YesterdayWriteResult{}, err
 	}
 	if w.Closing {

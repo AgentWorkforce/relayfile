@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 // ErrMountRootInvariantBroken is the typed error surfaced by both the daemon
@@ -124,12 +126,12 @@ func WriteIncidentReport(localRoot string, invariantErr *MountRootInvariantError
 		if dir == "" || dir == "." {
 			continue
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := safefs.MkdirShared(dir); err != nil {
 			lastErr = err
 			continue
 		}
 		dest := filepath.Join(dir, filename)
-		if err := os.WriteFile(dest, []byte(body), 0o644); err != nil {
+		if err := safefs.WritePrivate(dest, []byte(body)); err != nil {
 			lastErr = err
 			continue
 		}

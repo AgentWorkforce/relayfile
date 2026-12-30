@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 var ErrHeld = errors.New("relayfile workspace mount lease is already held")
@@ -164,7 +166,7 @@ func ensureLeaseDir(dir string) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("mount lease directory %s is not a private directory", dir)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := safefs.EnsurePrivateDir(dir); err != nil {
 		return fmt.Errorf("secure mount lease directory: %w", err)
 	}
 	return nil

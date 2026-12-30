@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 const segmentedStateVersion = 2
@@ -159,7 +161,7 @@ func (b *SegmentedFileStateBackend) Save(state *persistedState) error {
 	if err := os.RemoveAll(generationRoot); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(generationRoot, 0o755); err != nil {
+	if err := safefs.MkdirPrivate(generationRoot); err != nil {
 		return err
 	}
 
@@ -436,7 +438,7 @@ func applySegmentedRecords(root string, apply func([]byte) error) error {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(root, entry.Name()))
+		data, err := safefs.ReadUnder(root, entry.Name())
 		if err != nil {
 			return err
 		}
@@ -578,7 +580,7 @@ func (b *SegmentedFileStateBackend) blobPath(workspaceID, path, revision string)
 }
 
 func writeSegmentedFileAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := safefs.MkdirPrivate(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temporary, err := os.CreateTemp(filepath.Dir(path), ".segment-*")

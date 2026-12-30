@@ -5,11 +5,15 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 var postgresIntegrationCounter uint64
@@ -248,6 +252,126 @@ func TestPostgresIntegrationEnvelopeQueueCapacityUnderConcurrentEnqueue(t *testi
 	}
 }
 
+// Table names reach SQL as identifiers, so they have to survive quoting
+// exactly. Each case runs in its own schema and checks which tables exist.
+func TestPostgresIntegrationQuotesTableNames(t *testing.T) {
+	dsn := postgresIntegrationDSN(t)
+	for label, tableName := range map[string]string{
+		"mixed case":     "MixedCase",
+		"reserved word":  "select",
+		"embedded quote": `odd"name`,
+		"injection":      `x"; DROP TABLE bystander; --`,
+	} {
+		t.Run("state/"+label, func(t *testing.T) {
+			schemaDSN, db := postgresIntegrationSchema(t, dsn)
+			backend, err := NewPostgresStateBackend(schemaDSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pg := backend.(*PostgresStateBackend)
+			pg.tableName = tableName
+			defer pg.Close()
+			for _, rev := range []uint64{1, 2} {
+				if err := backend.Save(&persistedState{RevCounter: rev}); err != nil {
+					t.Fatalf("save: %v", err)
+				}
+			}
+			loaded, err := backend.Load()
+			if err != nil || loaded == nil || loaded.RevCounter != 2 {
+				t.Fatalf("load = %+v, %v", loaded, err)
+			}
+			postgresIntegrationWantNames(t, db, "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", "bystander", tableName)
+		})
+		t.Run("queue/"+label, func(t *testing.T) {
+			schemaDSN, db := postgresIntegrationSchema(t, dsn)
+			queue, err := NewPostgresEnvelopeQueue(schemaDSN, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pg := queue.(*PostgresEnvelopeQueue)
+			pg.core.tableName = tableName
+			defer queue.Close()
+			if !queue.TryEnqueue("env_a") || !queue.TryEnqueue("env_b") {
+				t.Fatalf("enqueue failed: %v", pg.core.ensureReady())
+			}
+			if queue.TryEnqueue("env_c") {
+				t.Fatal("enqueue succeeded past capacity")
+			}
+			if got := pg.SnapshotEnvelopeIDs(); len(got) != 2 || got[0] != "env_a" || got[1] != "env_b" {
+				t.Fatalf("snapshot = %v", got)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if got, ok := queue.Dequeue(ctx); !ok || got != "env_a" {
+				t.Fatalf("dequeue = %q, %v", got, ok)
+			}
+			if got := queue.Depth(); got != 1 {
+				t.Fatalf("depth = %d, want 1", got)
+			}
+			postgresIntegrationWantNames(t, db, "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", "bystander", tableName)
+			postgresIntegrationWantNames(t, db, "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname LIKE '%idx'", tableName+"_queue_key_id_idx")
+		})
+	}
+}
+
+// postgresIntegrationSchema creates a schema holding one table, "bystander",
+// and returns a DSN and connection that use it. The schema is dropped after
+// the test.
+func postgresIntegrationSchema(t *testing.T, dsn string) (string, *sql.DB) {
+	t.Helper()
+	schema := postgresIntegrationTableName("relayfile_quote_it")
+	if strings.Contains(dsn, "://") {
+		parsed, err := pq.ParseURL(dsn)
+		if err != nil {
+			t.Fatalf("parse dsn: %v", err)
+		}
+		dsn = parsed
+	}
+	dsn += " search_path=" + schema
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP SCHEMA IF EXISTS " + pq.QuoteIdentifier(schema) + " CASCADE"); err != nil {
+			t.Errorf("drop schema: %v", err)
+		}
+		_ = db.Close()
+	})
+	if _, err := db.Exec("CREATE SCHEMA " + pq.QuoteIdentifier(schema)); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	if _, err := db.Exec("CREATE TABLE bystander (id INT)"); err != nil {
+		t.Fatalf("create bystander table: %v", err)
+	}
+	return dsn, db
+}
+
+func postgresIntegrationWantNames(t *testing.T, db *sql.DB, query string, want ...string) {
+	t.Helper()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("names = %q, want %q", got, want)
+	}
+}
+
 func postgresIntegrationDSN(t *testing.T) string {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("RELAYFILE_TEST_POSTGRES_DSN"))
@@ -274,7 +398,7 @@ func postgresIntegrationDropTable(t *testing.T, dsn, tableName string) {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", postgresQuoteIdentifier(tableName))
+	query := fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(tableName))
 	if _, err := db.ExecContext(ctx, query); err != nil {
 		t.Fatalf("drop cleanup table %q failed: %v", tableName, err)
 	}

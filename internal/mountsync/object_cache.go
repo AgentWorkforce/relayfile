@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/agentworkforce/relayfile/internal/safefs"
 )
 
 var objectHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -68,7 +70,7 @@ func (c *objectCache) get(hash, encoding string) (RemoteFile, bool) {
 		return RemoteFile{}, false
 	}
 	path := filepath.Join(c.root, hash)
-	data, err := os.ReadFile(path)
+	data, err := safefs.ReadUnder(c.root, hash)
 	if err != nil {
 		return RemoteFile{}, false
 	}
